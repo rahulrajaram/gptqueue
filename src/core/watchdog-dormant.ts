@@ -36,10 +36,26 @@ const assertNever = (value: never): never => {
 
 // ---------------------------------------------------------------- config
 
+export type LeadRuntime = "claude" | "codex" | "pi";
+/**
+ * A lead entry: a mailbox name, or an object naming it with optional facts for
+ * other readers of the same file (a pane watcher). The watchdog itself uses
+ * only `name`; other keys are admitted and ignored.
+ */
+export interface LeadEntry {
+  readonly name: string;
+  /** tmux pane id, e.g. "%25". */
+  readonly pane?: string;
+  readonly runtime?: LeadRuntime;
+}
+
 export interface WatchdogGroup {
   /** The supervisor (super-orchestrator) mailbox that receives this group's reminders. */
   readonly soa: string;
+  /** Lead mailbox names, in config order. */
   readonly leads: readonly string[];
+  /** The admitted lead entries (same order as `leads`). */
+  readonly entries: readonly LeadEntry[];
   /** Escalation mailbox; null writes escalations to the log (and the operator alert sink) only. */
   readonly escalate_to: string | null;
 }
@@ -65,18 +81,42 @@ const isMinutes = (v: unknown): v is number => typeof v === "number" && Number.i
 const invalid = (reason: string): ConfigV2Admission => Object.freeze({ ok: false, error: "config_invalid", reason });
 
 type GroupAdmission = Readonly<{ ok: true; group: WatchdogGroup }> | Readonly<{ ok: false; reason: string }>;
+type EntryAdmission = Readonly<{ ok: true; entry: LeadEntry }> | Readonly<{ ok: false; reason: string }>;
+
+const RUNTIMES: ReadonlySet<string> = new Set<LeadRuntime>(["claude", "codex", "pi"]);
+const PANE = /^%\d+$/u;
+
+const admitEntry = (value: unknown, where: string): EntryAdmission => {
+  if (isName(value)) return { ok: true, entry: Object.freeze({ name: value }) };
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} must be a mailbox name or an object with a name` };
+  const e = value as Record<string, unknown>;
+  if (!isName(e.name)) return { ok: false, reason: `${where}.name must be a mailbox name` };
+  if (e.pane !== undefined && (typeof e.pane !== "string" || !PANE.test(e.pane))) return { ok: false, reason: `${where}.pane must be a tmux pane id like %25` };
+  if (e.runtime !== undefined && (typeof e.runtime !== "string" || !RUNTIMES.has(e.runtime))) return { ok: false, reason: `${where}.runtime must be claude, codex or pi` };
+  return {
+    ok: true,
+    entry: Object.freeze({ name: e.name, ...(e.pane === undefined ? {} : { pane: e.pane as string }), ...(e.runtime === undefined ? {} : { runtime: e.runtime as LeadRuntime }) }),
+  };
+};
 
 const admitGroup = (value: unknown, index: number): GroupAdmission => {
   const where = `groups[${index}]`;
   if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} is not an object` };
   const g = value as Record<string, unknown>;
   if (!isName(g.soa)) return { ok: false, reason: `${where}.soa must be a mailbox name` };
-  if (!Array.isArray(g.leads) || g.leads.length === 0 || !g.leads.every(isName)) return { ok: false, reason: `${where}.leads must be a non-empty list of mailbox names` };
+  if (!Array.isArray(g.leads) || g.leads.length === 0) return { ok: false, reason: `${where}.leads must be a non-empty list of lead entries` };
+  const admitted = g.leads.map((value, i) => admitEntry(value, `${where}.leads[${i}]`));
+  const refused = admitted.find((a): a is Extract<EntryAdmission, { ok: false }> => !a.ok);
+  if (refused) return { ok: false, reason: refused.reason };
+  // A lead listed twice in one group keeps its first entry.
+  const entries = admitted
+    .map((a) => (a as Extract<EntryAdmission, { ok: true }>).entry)
+    .filter((entry, i, all) => all.findIndex((other) => other.name === entry.name) === i);
   const escalateTo = g.escalate_to ?? null;
   if (escalateTo !== null && !isName(escalateTo)) return { ok: false, reason: `${where}.escalate_to must be a mailbox name or null` };
-  const leads = [...new Set(g.leads as string[])];
+  const leads = entries.map((e) => e.name);
   if (leads.includes(g.soa)) return { ok: false, reason: `${where}: the supervisor cannot be its own lead` };
-  return { ok: true, group: Object.freeze({ soa: g.soa, leads: Object.freeze(leads), escalate_to: escalateTo }) };
+  return { ok: true, group: Object.freeze({ soa: g.soa, leads: Object.freeze(leads), entries: Object.freeze(entries), escalate_to: escalateTo }) };
 };
 
 /** Admit a parsed schema-2 watchdog.json. Every lead belongs to exactly one group. */

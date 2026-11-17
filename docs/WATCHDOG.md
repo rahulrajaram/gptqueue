@@ -76,7 +76,7 @@ Schema 1 configs keep rules 1-5 unchanged.
 {
   "schema_version": 2,
   "groups": [
-    { "soa": "supervisor-a", "leads": ["lead-1", "lead-2"], "escalate_to": "manager" },
+    { "soa": "supervisor-a", "leads": ["lead-1", { "name": "lead-2", "pane": "%25", "runtime": "pi" }], "escalate_to": "manager" },
     { "soa": "lead-1", "leads": ["sub-lead"], "escalate_to": "supervisor-a" }
   ],
   "thresholds_min": { "dormant": 15, "escalate_after": 15, "assignment_max_age": 1440 },
@@ -85,6 +85,9 @@ Schema 1 configs keep rules 1-5 unchanged.
 }
 ```
 
+- **Lead entries:** a mailbox name, or an object `{ "name", "pane"?, "runtime"? }` (`pane` a tmux pane id
+  such as `%25`; `runtime` one of `claude`, `codex`, `pi`). The watchdog uses only `name`; the other facts,
+  and any further keys, are kept for other readers of the same file, such as a pane watcher.
 - **Groups:** each lead belongs to exactly one group. A supervisor may itself be a lead of another group,
   which is how nested hierarchies are expressed. `escalate_to: null` sends escalations to the log and the
   operator alert sink only.

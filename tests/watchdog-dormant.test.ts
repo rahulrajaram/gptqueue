@@ -32,8 +32,8 @@ const evidence = (over: Partial<LeadEvidence> = {}): LeadEvidence => ({ turn: nu
 const config: WatchdogConfigV2 = {
   schema_version: 2,
   groups: [
-    { soa: "soa-1", leads: ["lead-a", "lead-b"], escalate_to: "manager" },
-    { soa: "soa-2", leads: ["lead-c"], escalate_to: null },
+    { soa: "soa-1", leads: ["lead-a", "lead-b"], entries: [{ name: "lead-a" }, { name: "lead-b" }], escalate_to: "manager" },
+    { soa: "soa-2", leads: ["lead-c"], entries: [{ name: "lead-c" }], escalate_to: null },
   ],
   thresholds_min: { dormant: 15, escalate_after: 15, assignment_max_age: 1440 },
   max_actions_per_run: 20,
@@ -44,8 +44,17 @@ describe("schema 2 config admission", () => {
   it("admits a valid config and defaults escalate_to to null", () => {
     const raw = { ...config, groups: [{ soa: "soa-1", leads: ["lead-a"] }], thresholds_min: { dormant: 15, escalate_after: 15 } };
     const admitted = admitWatchdogConfigV2(raw);
-    expect(admitted).toEqual({ ok: true, config: { ...config, groups: [{ soa: "soa-1", leads: ["lead-a"], escalate_to: null }] } });
+    expect(admitted).toEqual({ ok: true, config: { ...config, groups: [{ soa: "soa-1", leads: ["lead-a"], entries: [{ name: "lead-a" }], escalate_to: null }] } });
     expect(admitted.ok && Object.isFrozen(admitted.config.groups[0])).toBe(true);
+  });
+
+  it("admits lead objects with an optional pane and runtime, ignoring other keys", () => {
+    const admitted = admitWatchdogConfigV2({ ...config, groups: [{ soa: "s", leads: [
+      { name: "a", pane: "%25", runtime: "pi", state_file: "/x/STATE.md" }, "b", { name: "c" },
+    ] }] });
+    expect(admitted.ok && admitted.config.groups[0]).toEqual({
+      soa: "s", leads: ["a", "b", "c"], entries: [{ name: "a", pane: "%25", runtime: "pi" }, { name: "b" }, { name: "c" }], escalate_to: null,
+    });
   });
 
   it("dedupes a lead repeated inside one group", () => {
@@ -60,6 +69,10 @@ describe("schema 2 config admission", () => {
     ["group without soa", { ...config, groups: [{ leads: ["a"] }] }],
     ["group without leads", { ...config, groups: [{ soa: "s", leads: [] }] }],
     ["non-string lead", { ...config, groups: [{ soa: "s", leads: ["a", 3] }] }],
+    ["lead object without a name", { ...config, groups: [{ soa: "s", leads: [{ pane: "%1" }] }] }],
+    ["bad pane id", { ...config, groups: [{ soa: "s", leads: [{ name: "a", pane: "25" }] }] }],
+    ["unknown runtime", { ...config, groups: [{ soa: "s", leads: [{ name: "a", runtime: "opencode" }] }] }],
+    ["a lead object in two groups", { ...config, groups: [{ soa: "s1", leads: [{ name: "a" }] }, { soa: "s2", leads: ["a"] }] }],
     ["bad escalate_to", { ...config, groups: [{ soa: "s", leads: ["a"], escalate_to: 4 }] }],
     ["supervisor as its own lead", { ...config, groups: [{ soa: "s", leads: ["s"] }] }],
     ["a lead in two groups", { ...config, groups: [{ soa: "s1", leads: ["a"] }, { soa: "s2", leads: ["a"] }] }],
