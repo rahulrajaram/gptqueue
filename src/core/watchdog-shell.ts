@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Redis } from "ioredis";
-import { SESSION_KEYS } from "./keys.js";
+import { CLAIM_KEYS, SESSION_KEYS } from "./keys.js";
 import { MailboxStore, type QueueFullReason } from "./mailbox-store.js";
 import { TurnStateStore } from "./turn-state.js";
 import { admitTaskLedgerEntry, taskLedgerKey } from "./task-ledger.js";
@@ -34,7 +34,23 @@ import {
   type RecipientCapacity,
   type WatchdogAction,
   type WatchdogConfig,
+  type WatchdogPlan,
+  type LeadState,
+  type FiredKeys,
+  ESCALATION_LOG_TARGET,
 } from "./watchdog.js";
+import {
+  admitWatchdogConfigV2,
+  candidateDormantFireKeys,
+  claimWork,
+  deriveDormancy,
+  inboxWork,
+  planDormantActions,
+  type DormancyReport,
+  type DormancyState,
+  type WatchdogConfigV2,
+  type WorkItem,
+} from "./watchdog-dormant.js";
 
 export const WATCHDOG_KEYS = { fired: SESSION_KEYS.watchdogFired, sent: SESSION_KEYS.watchdogSent } as const;
 /** W6: the last real pass's summary, read by `gptqueue-watchdog --status`. */
@@ -94,9 +110,15 @@ export interface ReportedAction {
   readonly status: ActionStatus;
   readonly error?: string;
 }
+/** A schema-1 lead (rules 1-5), or a schema-2 lead with its supervisor (rules 6-7). */
+export type ReportedLead =
+  | Readonly<{ lead: string; state: LeadState; sw4rm_state: Sw4rmState }>
+  | Readonly<{ lead: string; soa: string; state: DormancyState; sw4rm_state: Sw4rmState }>;
 export interface WatchdogReport {
   readonly at: string;
-  readonly leads: readonly Readonly<{ lead: string; state: LeadReport["state"]; sw4rm_state: Sw4rmState }>[];
+  /** The config schema this pass ran: 1 (rules 1-5) or 2 (dormant with work, rules 6-7). */
+  readonly schema: 1 | 2;
+  readonly leads: readonly ReportedLead[];
   readonly actions: readonly ReportedAction[];
   readonly deferred: number;
   /** Outstanding requests with no task-ledger record (sent before S2): not correlatable with replies, never acted on. */
@@ -151,7 +173,9 @@ export type WatchdogResult =
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-type ConfigLoad = Readonly<{ ok: true; config: WatchdogConfig }> | Readonly<{ ok: false; failure: WatchdogFailure }>;
+/** Either supported config schema. */
+export type AnyWatchdogConfig = WatchdogConfig | WatchdogConfigV2;
+type ConfigLoad = Readonly<{ ok: true; config: AnyWatchdogConfig }> | Readonly<{ ok: false; failure: WatchdogFailure }>;
 
 const loadConfig = async (path: string): Promise<ConfigLoad> => {
   let text: string;
@@ -167,7 +191,8 @@ const loadConfig = async (path: string): Promise<ConfigLoad> => {
   } catch (error) {
     return { ok: false, failure: { error: "config_invalid", reason: `${path}: ${message(error)}` } };
   }
-  const admitted = admitWatchdogConfig(parsed);
+  const v2 = typeof parsed === "object" && parsed !== null && (parsed as { schema_version?: unknown }).schema_version === 2;
+  const admitted = v2 ? admitWatchdogConfigV2(parsed) : admitWatchdogConfig(parsed);
   return admitted.ok ? admitted : { ok: false, failure: { error: "config_invalid", reason: `${path}: ${admitted.reason}` } };
 };
 
@@ -271,13 +296,13 @@ type PassClock = { expired: boolean };
 
 /** Claim, perform, complete. Returns false when another claim holds the key. */
 const perform = async (
-  redis: Redis, mailbox: MailboxStore, action: WatchdogAction, config: WatchdogConfig, question: string | null, stateHome: string, alerts: AlertsWiring, now: Date, clock: PassClock,
+  redis: Redis, mailbox: MailboxStore, action: WatchdogAction, rateCap: number, question: string | null, stateHome: string, alerts: AlertsWiring, now: Date, clock: PassClock,
   retention: WatchdogRetention, faults?: WatchdogOptions["faults"],
 ): Promise<boolean> => {
   const fireKey = WATCHDOG_KEYS.fired(action.fire_key);
   if ((await redis.set(fireKey, `${PENDING_PREFIX}${now.toISOString()}`, "EX", PENDING_TTL_SECONDS, "NX")) !== "OK") return false;
   try {
-    await effect(mailbox, action, config, question, stateHome, alerts, now, retention, faults);
+    await effect(mailbox, action, rateCap, question, stateHome, alerts, now, retention, faults);
   } catch (error) {
     // X2: an uncertain delivery keeps the claim; it expires and the idempotent send is retried, which
     // returns "duplicate" (no second entry, no second rate count) if the first attempt was enqueued.
@@ -293,12 +318,12 @@ const perform = async (
 };
 
 const effect = async (
-  mailbox: MailboxStore, action: WatchdogAction, config: WatchdogConfig, question: string | null, stateHome: string, alerts: AlertsWiring, now: Date,
+  mailbox: MailboxStore, action: WatchdogAction, rateCap: number, question: string | null, stateHome: string, alerts: AlertsWiring, now: Date,
   retention: WatchdogRetention, faults?: WatchdogOptions["faults"],
 ): Promise<void> => {
   switch (action.kind) {
     case "remind": {
-      const sent = await sendOnce(mailbox, action.to, action, now, faults, config.max_reminders_per_recipient_per_hour);
+      const sent = await sendOnce(mailbox, action.to, action, now, faults, rateCap);
       if (sent.status === "full") throw new NotEnqueuedError(`mailbox ${action.to} is full (${sent.reason ?? "full"})`);
       if (sent.status === "limited") throw new RateLimitedError(`recipient ${action.to} reached its hourly reminder cap`);
       break;
@@ -309,9 +334,11 @@ const effect = async (
       // Order (S6): (1) idempotent operator send, (2) sink delivery, which throws on any failure,
       // (3) the JSONL line last, so a retried escalation writes it exactly once; finalize follows.
       // A full operator mailbox is a recorded partial success (F3), not a failure.
-      const operatorMailbox: "ok" | "full" | "none" = config.operator === null
+      // An escalation's `to` is its mailbox (schema 1: the operator; schema 2: the group's escalate_to), or the log.
+      const escalateTo = action.to === ESCALATION_LOG_TARGET ? null : action.to;
+      const operatorMailbox: "ok" | "full" | "none" = escalateTo === null
         ? "none"
-        : (await sendOnce(mailbox, config.operator, action, now, faults)).status === "full" ? "full" : "ok"; // escalations are never rate limited
+        : (await sendOnce(mailbox, escalateTo, action, now, faults)).status === "full" ? "full" : "ok"; // escalations are never rate limited
       const delivered = await deliverAlert(alerts, action, question ?? action.text, now);
       const line = { at: now.toISOString(), rule: action.rule, lead: action.lead, task_id: action.task_id, to: action.to, fire_key: action.fire_key, text: action.text, question, operator_mailbox: operatorMailbox, ...delivered };
       // R1: the log is at-least-once (consumers dedupe by fire_key); this guard skips the common retry,
@@ -453,7 +480,82 @@ const readCapacity = async (redis: Redis, recipients: readonly string[], cap: nu
   return new Map(unique.map((r, i) => [r, { remaining: Math.max(0, cap - members[i]!.length), reserved: new Set(members[i]) }]));
 };
 
-const pass = async (options: WatchdogOptions, config: WatchdogConfig, redis: Redis, clock: PassClock): Promise<WatchdogResult> => {
+type Gathered = Readonly<{ leads: readonly ReportedLead[]; plan: WatchdogPlan; uncorrelated: number; questionOf: (action: WatchdogAction) => string | null }>;
+
+/** Schema 1: rules 1-5 over one root's leads. */
+const gatherV1 = async (redis: Redis, config: WatchdogConfig, now: Date): Promise<Gathered> => {
+  const { open: requests, uncorrelated } = await readOutstanding(redis, new Set(config.leads), now.getTime());
+  const turns = new TurnStateStore(redis);
+  const leads: LeadReport[] = await Promise.all(config.leads.map(async (lead) =>
+    Object.freeze({ lead, state: deriveLeadState(lead, await turns.read(lead), requests) })));
+  const fired = await readFired(redis, candidateFireKeys(leads));
+  // A pending claim (an effect in flight, or one that crashed) suppresses its action until the claim expires;
+  // it is excluded before the cap (N2).
+  // Reminders go only to a waiting lead's awaited agent (rule 1) or to root (rules 4 and 5).
+  const recipients = [...leads.flatMap(({ state }) => (state.kind === "waiting" ? [state.on] : [])), config.root];
+  const capacity = await readCapacity(redis, recipients, config.max_reminders_per_recipient_per_hour, now.getTime());
+  // W2: rate eligibility is applied before max_actions_per_run, like pending claims.
+  const plan = planActions(leads, config, fired.done, now, fired.pending, capacity);
+  const questionOf = (action: WatchdogAction): string | null => {
+    const state = leads.find((l) => l.lead === action.lead)?.state;
+    return action.rule === 3 && state?.kind === "waiting" ? state.subject : null;
+  };
+  return { leads: leads.map(({ lead, state }) => Object.freeze({ lead, state, sw4rm_state: sw4rmState(state) })), plan, uncorrelated, questionOf };
+};
+
+/** Report-only sw4rm mapping for schema-2 states. */
+const dormancySw4rm = (state: DormancyState): Sw4rmState => {
+  switch (state.kind) {
+    case "running": return "RUNNING";
+    case "dormant": return "WAITING";
+    case "quiet": return state.turn === "idle" ? "RUNNABLE" : "AGENT_STATE_UNSPECIFIED";
+    default: {
+      const unreachable: never = state;
+      throw new Error(`Unhandled dormancy state ${JSON.stringify(unreachable)}`);
+    }
+  }
+};
+
+/** Oldest unclaimed, unanswered task in one lead's inbox (gptqueue-system notices excluded). */
+const readInboxWork = async (redis: Redis, lead: string): Promise<WorkItem | null> => {
+  const tasks = (await redis.lrange(SESSION_KEYS.queue(lead), 0, -1)).map(inboxWork).filter((w): w is WorkItem => w !== null);
+  if (tasks.length === 0) return null;
+  // A task already answered by reply (F1) is done, even if it was never claimed.
+  const answered = await redis.mget(tasks.map((t) => SESSION_KEYS.taskAnswered(t.id)));
+  return tasks.filter((_, i) => answered[i] === null || answered[i] === undefined).sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null;
+};
+
+/** Oldest unacknowledged claim one lead holds. */
+const readClaimWork = async (redis: Redis, lead: string): Promise<WorkItem | null> => {
+  const ids = await redis.zrange(CLAIM_KEYS.index(lead), 0, -1);
+  if (ids.length === 0) return null;
+  const records = await redis.hmget(CLAIM_KEYS.claims, ...ids);
+  return ids.map((id, i) => claimWork(id, records[i] ?? null)).filter((w): w is WorkItem => w !== null)
+    .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null;
+};
+
+/** Schema 2: rules 6-7, dormant with work, over every group. */
+const gatherV2 = async (redis: Redis, config: WatchdogConfigV2, now: Date): Promise<Gathered> => {
+  const members = config.groups.flatMap((g) => g.leads.map((lead) => ({ lead, group: g })));
+  const { open: requests, uncorrelated } = await readOutstanding(redis, new Set(members.map((m) => m.lead)), now.getTime());
+  const turns = new TurnStateStore(redis);
+  const reports: DormancyReport[] = await Promise.all(members.map(async ({ lead, group }) => {
+    const [turn, inbox, claim] = await Promise.all([turns.read(lead), readInboxWork(redis, lead), readClaimWork(redis, lead)]);
+    const mine = requests.filter((r) => r.sender === lead || r.recipient === lead);
+    const state = deriveDormancy(lead, group.soa, { turn, inbox, claim, requests: mine }, now, config.thresholds_min.assignment_max_age);
+    return Object.freeze({ lead, soa: group.soa, escalate_to: group.escalate_to, state });
+  }));
+  const fired: Readonly<{ done: FiredKeys; pending: ReadonlySet<string> }> = await readFired(redis, candidateDormantFireKeys(reports));
+  // Reminders go only to a group's supervisor (rule 6); escalations are not capped.
+  const capacity = await readCapacity(redis, config.groups.map((g) => g.soa), config.max_reminders_per_recipient_per_hour, now.getTime());
+  const plan = planDormantActions(reports, config, fired.done, now, fired.pending, capacity);
+  return {
+    leads: reports.map(({ lead, soa, state }) => Object.freeze({ lead, soa, state, sw4rm_state: dormancySw4rm(state) })),
+    plan, uncorrelated, questionOf: () => null,
+  };
+};
+
+const pass = async (options: WatchdogOptions, config: AnyWatchdogConfig, redis: Redis, clock: PassClock): Promise<WatchdogResult> => {
   const now = (options.now ?? (() => new Date()))();
   try {
     await redis.connect();
@@ -467,23 +569,9 @@ const pass = async (options: WatchdogOptions, config: WatchdogConfig, redis: Red
       locked = (await redis.set(WATCHDOG_PASS_LOCK, token, "PX", PASS_LOCK_PX, "NX")) === "OK";
       if (!locked) return { exitCode: 0, output: Object.freeze({ skipped: "pass_in_progress" }) };
     }
-    const { open: requests, uncorrelated } = await readOutstanding(redis, new Set(config.leads), now.getTime());
-    const turns = new TurnStateStore(redis);
-    const leads: LeadReport[] = await Promise.all(config.leads.map(async (lead) =>
-      Object.freeze({ lead, state: deriveLeadState(lead, await turns.read(lead), requests) })));
-    const fired = await readFired(redis, candidateFireKeys(leads));
-    // A pending claim (an effect in flight, or one that crashed) suppresses its action until the claim expires;
-    // it is excluded before the cap (N2).
-    // Reminders go only to a waiting lead's awaited agent (rule 1) or to root (rules 4 and 5).
-    const recipients = [...leads.flatMap(({ state }) => (state.kind === "waiting" ? [state.on] : [])), config.root];
-    const capacity = await readCapacity(redis, recipients, config.max_reminders_per_recipient_per_hour, now.getTime());
-    // W2: rate eligibility is applied before max_actions_per_run, like pending claims.
-    const plan = planActions(leads, config, fired.done, now, fired.pending, capacity);
+    const gathered = config.schema_version === 2 ? await gatherV2(redis, config, now) : await gatherV1(redis, config, now);
+    const { plan, questionOf } = gathered;
     const due = plan.actions;
-    const questionOf = (action: WatchdogAction): string | null => {
-      const state = leads.find((l) => l.lead === action.lead)?.state;
-      return action.rule === 3 && state?.kind === "waiting" ? state.subject : null;
-    };
 
     const actions: ReportedAction[] = [];
     // Reading the setting writes nothing, so a dry run still reports its status.
@@ -498,7 +586,7 @@ const pass = async (options: WatchdogOptions, config: WatchdogConfig, redis: Red
       for (const action of due) {
         if (clock.expired) break;
         try {
-          const performed = await perform(redis, mailbox, action, config, questionOf(action), options.stateHome, alerts, now, clock, retention, options.faults);
+          const performed = await perform(redis, mailbox, action, config.max_reminders_per_recipient_per_hour, questionOf(action), options.stateHome, alerts, now, clock, retention, options.faults);
           actions.push(report(action, performed ? "done" : "skipped"));
         } catch (error) {
           // X3: the send script is the authority on the hourly cap; a refused reminder is unclaimed for a later pass.
@@ -517,10 +605,11 @@ const pass = async (options: WatchdogOptions, config: WatchdogConfig, redis: Red
       exitCode: 0,
       output: Object.freeze({
         at: now.toISOString(),
-        leads: leads.map(({ lead, state }) => Object.freeze({ lead, state, sw4rm_state: sw4rmState(state) })),
+        schema: config.schema_version,
+        leads: gathered.leads,
         actions,
         deferred: plan.deferred,
-        uncorrelated,
+        uncorrelated: gathered.uncorrelated,
         rate_limited: actions.filter((a) => a.status === "rate_limited").length,
         dry_run: options.dryRun,
         operator_alerts: alertsStatus,

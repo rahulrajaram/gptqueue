@@ -67,6 +67,52 @@ configured leads. Scheduling it (a timer) is an operator decision and is not ins
   operator mailbox when one is configured, and to the operator alert sink
   (`$XDG_CONFIG_HOME/gptqueue/operator-alerts.json`, mode 0600, dry run only).
 
+## Schema 2: dormant with work (several supervisors)
+
+A config with `"schema_version": 2` watches several supervisor groups and applies only rules 6 and 7.
+Schema 1 configs keep rules 1-5 unchanged.
+
+```json
+{
+  "schema_version": 2,
+  "groups": [
+    { "soa": "supervisor-a", "leads": ["lead-1", "lead-2"], "escalate_to": "manager" },
+    { "soa": "lead-1", "leads": ["sub-lead"], "escalate_to": "supervisor-a" }
+  ],
+  "thresholds_min": { "dormant": 15, "escalate_after": 15, "assignment_max_age": 1440 },
+  "max_actions_per_run": 20,
+  "max_reminders_per_recipient_per_hour": 6
+}
+```
+
+- **Groups:** each lead belongs to exactly one group. A supervisor may itself be a lead of another group,
+  which is how nested hierarchies are expressed. `escalate_to: null` sends escalations to the log and the
+  operator alert sink only.
+- **Dormant with work:** a lead is dormant when it is not inside a turn and holds open work. Open work is
+  the oldest of:
+  - **inbox:** an unclaimed `type: "task"` message that has not been answered by reply (gptqueue-system's
+    own notices and non-task messages do not count);
+  - **claim:** a claimed batch that was never acknowledged;
+  - **assignment:** a correlated task from the group's supervisor with no `in_reply_to` reply, younger than
+    `assignment_max_age` minutes (default 1440; 0 turns the signal off), and sent after the lead's latest
+    correlated request to that supervisor (a later request hands the turn back).
+
+  Dormancy starts at the later of the lead's idle start and the work's arrival. A lead with no turn state
+  (a runtime without turn hooks) is judged by its unclaimed inbox only. A lead inside a turn is never
+  dormant, and a lead with no open work is never reported, however long it idles.
+- **Rule 6:** after `dormant` minutes, a reminder task to the group's supervisor (rate limited per recipient
+  like every reminder).
+- **Rule 7:** if the same dormant episode continues `escalate_after` minutes after the reminder, an
+  escalation to `escalate_to` (not rate limited), the JSONL log and the alert sink.
+- **Once per item:** inbox and claim items are reported once per dormant episode (they disappear once
+  handled). Supervisors also send notices as tasks that never get a reply, so an assignment is reported at
+  most once per item, and a later episode on the same assignment is not escalated.
+- **Journal line:** a quiet schema-2 pass prints
+  `gptqueue watchdog: ok at=<iso> schema=2 leads=N running=R dormant=D quiet=Q uncorrelated=U`.
+- **Not covered:** the watchdog reads only gptqueue's Redis records. Pane content, the foreground command,
+  shared job queues and lead state files are outside it; a lead that acknowledged its work and stopped
+  without a reply, with nothing else open, is invisible here.
+
 ## Limits
 
 - **One turn state per agent name.** The turn state is a single record per agent name, and the newest

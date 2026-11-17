@@ -1,0 +1,274 @@
+/**
+ * Watchdog schema 2 ("dormant with work"), functional core. Pure.
+ *
+ * Schema 1 watches one root's leads with rules 1-5 (core/watchdog.ts). Schema 2
+ * watches several supervisor groups and applies one rule: a lead that is not
+ * inside a turn while it holds open work, for `dormant` minutes, is reported
+ * to its supervisor (rule 6); if it is still dormant on the same work
+ * `escalate_after` minutes after that reminder, it is escalated (rule 7).
+ * A lead with no open work is never reported, however long it idles.
+ *
+ * Open work, from gptqueue's own records only:
+ * - inbox: an unclaimed `type: "task"` message (not from gptqueue-system);
+ * - claim: a claimed batch that was never acknowledged;
+ * - assignment: a correlated task from the lead's supervisor with no
+ *   `in_reply_to` reply, younger than `assignment_max_age` minutes, and sent
+ *   after the lead's latest correlated request to that supervisor (a later
+ *   request hands the turn back to the supervisor).
+ *
+ * Supervisors also send notices as tasks that never get a reply, so an
+ * assignment is weaker evidence than an unclaimed task or a held claim: it is
+ * reported at most once (its fire keys name the item, not the dormant
+ * episode), and it ages out.
+ *
+ * Turn state is the progress signal: `running` is never dormant. A lead with
+ * no turn state (a runtime without turn hooks) can only be judged by its
+ * unclaimed inbox, because nothing shows whether it is working on a claim or
+ * an assignment.
+ */
+import { SYSTEM_SENDER } from "./keys.js";
+import type { TurnState } from "./turn-state.js";
+import { capPlan, DATA_PREFIX, ESCALATION_LOG_TARGET, NOTICE_SUFFIX, WATCHDOG_PREFIX, type FiredKeys, type OutstandingRequest, type RecipientCapacity, type WatchdogAction, type WatchdogPlan } from "./watchdog.js";
+
+const assertNever = (value: never): never => {
+  throw new Error(`Unhandled watchdog value: ${JSON.stringify(value)}`);
+};
+
+// ---------------------------------------------------------------- config
+
+export interface WatchdogGroup {
+  /** The supervisor (super-orchestrator) mailbox that receives this group's reminders. */
+  readonly soa: string;
+  readonly leads: readonly string[];
+  /** Escalation mailbox; null writes escalations to the log (and the operator alert sink) only. */
+  readonly escalate_to: string | null;
+}
+
+export interface WatchdogConfigV2 {
+  readonly schema_version: 2;
+  readonly groups: readonly WatchdogGroup[];
+  /** `assignment_max_age` defaults to 1440 (24 h); 0 disables the assignment signal. */
+  readonly thresholds_min: Readonly<{ dormant: number; escalate_after: number; assignment_max_age: number }>;
+  readonly max_actions_per_run: number;
+  readonly max_reminders_per_recipient_per_hour: number;
+}
+
+/** Supervisor tasks older than this (minutes) are no longer open work. */
+export const DEFAULT_ASSIGNMENT_MAX_AGE_MIN = 1440;
+
+export type ConfigV2Admission =
+  | Readonly<{ ok: true; config: WatchdogConfigV2 }>
+  | Readonly<{ ok: false; error: "config_invalid"; reason: string }>;
+
+const isName = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isMinutes = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const invalid = (reason: string): ConfigV2Admission => Object.freeze({ ok: false, error: "config_invalid", reason });
+
+type GroupAdmission = Readonly<{ ok: true; group: WatchdogGroup }> | Readonly<{ ok: false; reason: string }>;
+
+const admitGroup = (value: unknown, index: number): GroupAdmission => {
+  const where = `groups[${index}]`;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} is not an object` };
+  const g = value as Record<string, unknown>;
+  if (!isName(g.soa)) return { ok: false, reason: `${where}.soa must be a mailbox name` };
+  if (!Array.isArray(g.leads) || g.leads.length === 0 || !g.leads.every(isName)) return { ok: false, reason: `${where}.leads must be a non-empty list of mailbox names` };
+  const escalateTo = g.escalate_to ?? null;
+  if (escalateTo !== null && !isName(escalateTo)) return { ok: false, reason: `${where}.escalate_to must be a mailbox name or null` };
+  const leads = [...new Set(g.leads as string[])];
+  if (leads.includes(g.soa)) return { ok: false, reason: `${where}: the supervisor cannot be its own lead` };
+  return { ok: true, group: Object.freeze({ soa: g.soa, leads: Object.freeze(leads), escalate_to: escalateTo }) };
+};
+
+/** Admit a parsed schema-2 watchdog.json. Every lead belongs to exactly one group. */
+export const admitWatchdogConfigV2 = (value: unknown): ConfigV2Admission => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid("config is not an object");
+  const v = value as Record<string, unknown>;
+  if (v.schema_version !== 2) return invalid("schema_version must be 2");
+  if (!Array.isArray(v.groups) || v.groups.length === 0) return invalid("groups must be a non-empty list");
+  const admitted = v.groups.map(admitGroup);
+  const refused = admitted.find((a): a is Extract<GroupAdmission, { ok: false }> => !a.ok);
+  if (refused) return invalid(refused.reason);
+  const groups = admitted.map((a) => (a as Extract<GroupAdmission, { ok: true }>).group);
+  const all = groups.flatMap((g) => g.leads);
+  const twice = all.find((lead, i) => all.indexOf(lead) !== i);
+  if (twice !== undefined) return invalid(`lead ${twice} is listed in more than one group`);
+  const t = v.thresholds_min as Record<string, unknown> | undefined;
+  if (typeof t !== "object" || t === null || !isMinutes(t.dormant) || !isMinutes(t.escalate_after)) {
+    return invalid("thresholds_min needs non-negative dormant and escalate_after");
+  }
+  const maxAge = t.assignment_max_age ?? DEFAULT_ASSIGNMENT_MAX_AGE_MIN;
+  if (!isMinutes(maxAge)) return invalid("thresholds_min.assignment_max_age must be non-negative minutes");
+  const cap = v.max_actions_per_run;
+  if (typeof cap !== "number" || !Number.isInteger(cap) || cap < 1) return invalid("max_actions_per_run must be a positive integer");
+  const perRecipient = v.max_reminders_per_recipient_per_hour ?? 6;
+  if (typeof perRecipient !== "number" || !Number.isInteger(perRecipient) || perRecipient < 1 || perRecipient > 60) {
+    return invalid("max_reminders_per_recipient_per_hour must be an integer from 1 to 60");
+  }
+  return Object.freeze({
+    ok: true,
+    config: Object.freeze({
+      schema_version: 2,
+      groups: Object.freeze(groups),
+      thresholds_min: Object.freeze({ dormant: t.dormant, escalate_after: t.escalate_after, assignment_max_age: maxAge }),
+      max_actions_per_run: cap,
+      max_reminders_per_recipient_per_hour: perRecipient,
+    }),
+  });
+};
+
+// ---------------------------------------------------------------- inputs
+
+export type WorkKind = "inbox" | "claim" | "assignment";
+/** One item of open work; `at` is when it became open (sent, or claimed). */
+export type WorkItem = Readonly<{ kind: WorkKind; id: string; at: string; subject: string }>;
+
+/** Everything gptqueue records about one lead, as read by the shell. */
+export type LeadEvidence = Readonly<{
+  turn: TurnState | null;
+  /** Oldest unclaimed task in the lead's inbox (gptqueue-system's own notices excluded). */
+  inbox: WorkItem | null;
+  /** Oldest claim the lead holds without an acknowledgement. */
+  claim: WorkItem | null;
+  /** Correlated, unanswered requests that involve the lead (either direction). */
+  requests: readonly OutstandingRequest[];
+}>;
+
+/** Untrusted message fields are shortened before they enter a notice. */
+export const SUBJECT_MAX = 200;
+const clip = (s: string): string => (s.length > SUBJECT_MAX ? `${s.slice(0, SUBJECT_MAX)}…` : s);
+
+/** Pure: read one raw inbox entry; only parseable `task` messages from someone other than gptqueue-system count. */
+export const inboxWork = (raw: string): WorkItem | null => {
+  try {
+    const m = JSON.parse(raw) as Record<string, unknown>;
+    if (m.type !== "task" || m.from === SYSTEM_SENDER || !isName(m.id) || typeof m.timestamp !== "string" || Number.isNaN(Date.parse(m.timestamp))) return null;
+    const payload = m.payload as Record<string, unknown> | undefined;
+    const content = typeof payload?.content === "string" ? payload.content : "";
+    return Object.freeze({ kind: "inbox", id: m.id, at: new Date(Date.parse(m.timestamp)).toISOString(), subject: clip(content) });
+  } catch {
+    return null;
+  }
+};
+
+/** Pure: read one claim record from the claims hash. */
+export const claimWork = (claimId: string, raw: string | null): WorkItem | null => {
+  if (raw === null) return null;
+  try {
+    const c = JSON.parse(raw) as Record<string, unknown>;
+    if (typeof c.claimed_at !== "string" || Number.isNaN(Date.parse(c.claimed_at))) return null;
+    const tasks = Array.isArray(c.tasks) ? c.tasks.length : 0;
+    return Object.freeze({ kind: "claim", id: claimId, at: new Date(Date.parse(c.claimed_at)).toISOString(), subject: `${tasks} task(s) claimed, not acknowledged` });
+  } catch {
+    return null;
+  }
+};
+
+const ms = (iso: string): number => Date.parse(iso);
+const oldestWork = (items: readonly WorkItem[]): WorkItem | undefined =>
+  [...items].sort((a, b) => ms(a.at) - ms(b.at) || a.id.localeCompare(b.id))[0];
+
+/**
+ * Pure: the supervisor's open assignment to this lead, if any. An assignment
+ * sent before the lead's latest request to the supervisor has been handed back
+ * (the lead asked something since), so it is not the lead's open work.
+ */
+export const openAssignment = (lead: string, soa: string, requests: readonly OutstandingRequest[], now: Date, maxAgeMin: number): WorkItem | null => {
+  if (maxAgeMin <= 0) return null;
+  const oldestAllowed = now.getTime() - maxAgeMin * 60_000;
+  const handedBack = requests
+    .filter((r) => r.sender === lead && r.recipient === soa)
+    .reduce((latest, r) => Math.max(latest, ms(r.sent_at)), Number.NEGATIVE_INFINITY);
+  const open = requests
+    .filter((r) => r.sender === soa && r.recipient === lead && ms(r.sent_at) > handedBack && ms(r.sent_at) >= oldestAllowed)
+    .map((r): WorkItem => Object.freeze({ kind: "assignment", id: r.task_id, at: r.sent_at, subject: clip(r.subject) }));
+  return oldestWork(open) ?? null;
+};
+
+// ---------------------------------------------------------------- state
+
+export type DormancyState =
+  | Readonly<{ kind: "running"; since: string }>
+  /** Not inside a turn while holding open work since `since`. */
+  | Readonly<{ kind: "dormant"; turn: "idle" | "unknown"; work: WorkItem; since: string }>
+  /** Not inside a turn and no open work: never reported. */
+  | Readonly<{ kind: "quiet"; turn: "idle" | "unknown" }>;
+
+export type DormancyReport = Readonly<{ lead: string; soa: string; escalate_to: string | null; state: DormancyState }>;
+
+/** Pure: one lead's dormancy state. */
+export const deriveDormancy = (lead: string, soa: string, evidence: LeadEvidence, now: Date, assignmentMaxAgeMin: number = DEFAULT_ASSIGNMENT_MAX_AGE_MIN): DormancyState => {
+  const { turn } = evidence;
+  if (turn === null) {
+    // Without turn state only an unclaimed task proves nobody is working on it.
+    return evidence.inbox === null
+      ? Object.freeze({ kind: "quiet", turn: "unknown" })
+      : Object.freeze({ kind: "dormant", turn: "unknown", work: evidence.inbox, since: evidence.inbox.at });
+  }
+  switch (turn.phase) {
+    case "running":
+      return Object.freeze({ kind: "running", since: turn.since });
+    case "idle": {
+      const assignment = openAssignment(lead, soa, evidence.requests, now, assignmentMaxAgeMin);
+      const work = oldestWork([evidence.inbox, evidence.claim, assignment].filter((w): w is WorkItem => w !== null));
+      if (work === undefined) return Object.freeze({ kind: "quiet", turn: "idle" });
+      // Dormancy starts when both hold: the lead stopped, and the work was open.
+      const since = ms(work.at) > ms(turn.since) ? work.at : turn.since;
+      return Object.freeze({ kind: "dormant", turn: "idle", work, since });
+    }
+    default:
+      return assertNever(turn.phase);
+  }
+};
+
+// ---------------------------------------------------------------- plan
+
+type Dormant = Extract<DormancyState, { kind: "dormant" }>;
+/**
+ * Inbox and claim items are reported once per dormant episode (they vanish once
+ * handled); an assignment, which may be a notice that never gets a reply, once
+ * per item.
+ */
+const scope = (s: Dormant): string => (s.work.kind === "assignment" ? `${s.work.kind}:${s.work.id}` : `${s.work.kind}:${s.work.id}:${s.since}`);
+const remindKey = (lead: string, s: Dormant): string => `dormant:${lead}:${scope(s)}`;
+const escalateKey = (lead: string, s: Dormant): string => `dormant-escalate:${lead}:${scope(s)}`;
+
+/** Pure: every fire key `planDormantActions` may consult. */
+export const candidateDormantFireKeys = (reports: readonly DormancyReport[]): string[] =>
+  reports.flatMap(({ lead, state }) => (state.kind === "dormant" ? [remindKey(lead, state), escalateKey(lead, state)] : []));
+
+const minutesBetween = (fromIso: string, now: Date): number => (now.getTime() - ms(fromIso)) / 60_000;
+
+const withText = (a: Omit<WatchdogAction, "text">, directive: string, data: Readonly<Record<string, string>>): WatchdogAction =>
+  Object.freeze({ ...a, text: `${WATCHDOG_PREFIX}${directive}${NOTICE_SUFFIX} ${DATA_PREFIX}${JSON.stringify(data)}` });
+
+const reportActions = ({ lead, soa, escalate_to, state }: DormancyReport, config: WatchdogConfigV2, fired: FiredKeys, now: Date): WatchdogAction[] => {
+  if (state.kind !== "dormant") return [];
+  const dormantMin = Math.floor(minutesBetween(state.since, now));
+  const data = { lead, work_kind: state.work.kind, work_id: state.work.id, subject: state.work.subject, work_since: state.work.at, dormant_since: state.since, turn: state.turn };
+  const remindedAt = fired.get(remindKey(lead, state));
+  if (remindedAt === undefined) {
+    return dormantMin >= config.thresholds_min.dormant
+      ? [withText({ kind: "remind", rule: 6, to: soa, fire_key: remindKey(lead, state), lead, task_id: state.work.id, since: state.since },
+        `your lead ${lead} has been dormant for ${dormantMin} min while holding open work (described in the data below). Check on it, reassign the work, or tell ${lead} how to proceed.`, data)]
+      : [];
+  }
+  // Escalate only within the episode that was reminded: if the lead ran after the reminder (the dormancy
+  // restarted later), the supervisor acted, and a later episode on the same assignment is not escalated.
+  const sameEpisode = ms(state.since) <= ms(remindedAt);
+  return sameEpisode && minutesBetween(remindedAt, now) >= config.thresholds_min.escalate_after
+    ? [withText({ kind: "escalate", rule: 7, to: escalate_to ?? ESCALATION_LOG_TARGET, fire_key: escalateKey(lead, state), lead, task_id: state.work.id, since: state.since },
+      `lead ${lead} under supervisor ${soa} has been dormant for ${dormantMin} min while holding open work; a reminder to ${soa} changed nothing.`, { ...data, supervisor: soa, reminded_at: remindedAt })]
+    : [];
+};
+
+/** Pure: rules 6 and 7. Drops fired and pending keys, orders oldest condition first, applies the recipient cap, caps the run. */
+export const planDormantActions = (
+  reports: readonly DormancyReport[], config: WatchdogConfigV2, fired: FiredKeys, now: Date, pending: ReadonlySet<string> = new Set(),
+  capacity: RecipientCapacity = new Map(),
+): WatchdogPlan => {
+  const candidates = reports
+    .flatMap((r) => reportActions(r, config, fired, now))
+    .filter((a) => !fired.has(a.fire_key) && !pending.has(a.fire_key))
+    .sort((a, b) => ms(a.since) - ms(b.since) || a.fire_key.localeCompare(b.fire_key));
+  return capPlan(candidates, config.max_actions_per_run, capacity);
+};
