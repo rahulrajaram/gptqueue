@@ -70,6 +70,10 @@ describe("schema 2 config admission", () => {
     ["group without leads", { ...config, groups: [{ soa: "s", leads: [] }] }],
     ["non-string lead", { ...config, groups: [{ soa: "s", leads: ["a", 3] }] }],
     ["lead object without a name", { ...config, groups: [{ soa: "s", leads: [{ pane: "%1" }] }] }],
+    ["reserved supervisor name", { ...config, groups: [{ soa: SYSTEM_SENDER, leads: ["a"] }] }],
+    ["reserved lead name", { ...config, groups: [{ soa: "s", leads: [ESCALATION_LOG_TARGET] }] }],
+    ["reserved lead object name", { ...config, groups: [{ soa: "s", leads: [{ name: SYSTEM_SENDER }] }] }],
+    ["escalation to the log sentinel", { ...config, groups: [{ soa: "s", leads: ["a"], escalate_to: ESCALATION_LOG_TARGET }] }],
     ["bad pane id", { ...config, groups: [{ soa: "s", leads: [{ name: "a", pane: "25" }] }] }],
     ["unknown runtime", { ...config, groups: [{ soa: "s", leads: [{ name: "a", runtime: "opencode" }] }] }],
     ["a lead object in two groups", { ...config, groups: [{ soa: "s1", leads: [{ name: "a" }] }, { soa: "s2", leads: ["a"] }] }],
@@ -172,6 +176,11 @@ describe("deriveDormancy", () => {
     expect(state.kind === "dormant" && state.work.kind).toBe("assignment");
   });
 
+  it("clamps a future-dated message to now, so it cannot postpone the alert", () => {
+    expect(deriveDormancy("lead-a", "soa-1", evidence({ turn: turn("idle", 0), inbox: work("inbox", "m1", 500) }), now(60)))
+      .toMatchObject({ kind: "dormant", since: at(60), work: { at: at(60) } });
+  });
+
   it("without turn state, judges only the unclaimed inbox", () => {
     expect(deriveDormancy("lead-a", "soa-1", evidence({ inbox: work("inbox", "m1", 2) }), now(60)))
       .toEqual({ kind: "dormant", turn: "unknown", work: work("inbox", "m1", 2), since: at(2) });
@@ -243,6 +252,13 @@ describe("planDormantActions (rules 6 and 7)", () => {
     expect(planDormantActions([assigned(5)], config, fired, now(35)).actions).toMatchObject([{ rule: 7, fire_key: "dormant-escalate:lead-a:assignment:t1" }]);
     // The lead ran after the reminder and went dormant again on the same task: no new reminder, no escalation.
     expect(planDormantActions([assigned(40)], config, fired, now(500)).actions).toEqual([]);
+  });
+
+  it("escalates from the episode when the reminder's record is unreadable (read as the epoch)", () => {
+    const r = dormant("lead-a", "soa-1", "manager", 0);
+    const fired = new Map([[remindKey("lead-a", "m1", 0), new Date(0).toISOString()]]);
+    expect(planDormantActions([r], config, fired, now(29)).actions).toEqual([]);
+    expect(planDormantActions([r], config, fired, now(30)).actions).toMatchObject([{ kind: "escalate", rule: 7 }]);
   });
 
   it("skips pending claims and applies the recipient cap to reminders only", () => {

@@ -76,7 +76,11 @@ export type ConfigV2Admission =
   | Readonly<{ ok: true; config: WatchdogConfigV2 }>
   | Readonly<{ ok: false; error: "config_invalid"; reason: string }>;
 
+/** Names gptqueue reserves: its own sender, and the escalation log target (never a mailbox to deliver to). */
+export const RESERVED_NAMES: ReadonlySet<string> = new Set([SYSTEM_SENDER, ESCALATION_LOG_TARGET]);
 const isName = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+/** A configurable mailbox: a non-empty name that gptqueue does not reserve. */
+const isMailbox = (v: unknown): v is string => isName(v) && !RESERVED_NAMES.has(v);
 const isMinutes = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const invalid = (reason: string): ConfigV2Admission => Object.freeze({ ok: false, error: "config_invalid", reason });
 
@@ -87,10 +91,10 @@ const RUNTIMES: ReadonlySet<string> = new Set<LeadRuntime>(["claude", "codex", "
 const PANE = /^%\d+$/u;
 
 const admitEntry = (value: unknown, where: string): EntryAdmission => {
-  if (isName(value)) return { ok: true, entry: Object.freeze({ name: value }) };
+  if (isMailbox(value)) return { ok: true, entry: Object.freeze({ name: value }) };
   if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} must be a mailbox name or an object with a name` };
   const e = value as Record<string, unknown>;
-  if (!isName(e.name)) return { ok: false, reason: `${where}.name must be a mailbox name` };
+  if (!isMailbox(e.name)) return { ok: false, reason: `${where}.name must be a mailbox name (not a reserved name)` };
   if (e.pane !== undefined && (typeof e.pane !== "string" || !PANE.test(e.pane))) return { ok: false, reason: `${where}.pane must be a tmux pane id like %25` };
   if (e.runtime !== undefined && (typeof e.runtime !== "string" || !RUNTIMES.has(e.runtime))) return { ok: false, reason: `${where}.runtime must be claude, codex or pi` };
   return {
@@ -103,7 +107,7 @@ const admitGroup = (value: unknown, index: number): GroupAdmission => {
   const where = `groups[${index}]`;
   if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} is not an object` };
   const g = value as Record<string, unknown>;
-  if (!isName(g.soa)) return { ok: false, reason: `${where}.soa must be a mailbox name` };
+  if (!isMailbox(g.soa)) return { ok: false, reason: `${where}.soa must be a mailbox name (not a reserved name)` };
   if (!Array.isArray(g.leads) || g.leads.length === 0) return { ok: false, reason: `${where}.leads must be a non-empty list of lead entries` };
   const admitted = g.leads.map((value, i) => admitEntry(value, `${where}.leads[${i}]`));
   const refused = admitted.find((a): a is Extract<EntryAdmission, { ok: false }> => !a.ok);
@@ -113,7 +117,7 @@ const admitGroup = (value: unknown, index: number): GroupAdmission => {
     .map((a) => (a as Extract<EntryAdmission, { ok: true }>).entry)
     .filter((entry, i, all) => all.findIndex((other) => other.name === entry.name) === i);
   const escalateTo = g.escalate_to ?? null;
-  if (escalateTo !== null && !isName(escalateTo)) return { ok: false, reason: `${where}.escalate_to must be a mailbox name or null` };
+  if (escalateTo !== null && !isMailbox(escalateTo)) return { ok: false, reason: `${where}.escalate_to must be a mailbox name (not a reserved name) or null` };
   const leads = entries.map((e) => e.name);
   if (leads.includes(g.soa)) return { ok: false, reason: `${where}: the supervisor cannot be its own lead` };
   return { ok: true, group: Object.freeze({ soa: g.soa, leads: Object.freeze(leads), entries: Object.freeze(entries), escalate_to: escalateTo }) };
@@ -236,7 +240,12 @@ export type DormancyState =
 export type DormancyReport = Readonly<{ lead: string; soa: string; escalate_to: string | null; state: DormancyState }>;
 
 /** Pure: one lead's dormancy state. */
-export const deriveDormancy = (lead: string, soa: string, evidence: LeadEvidence, now: Date, assignmentMaxAgeMin: number = DEFAULT_ASSIGNMENT_MAX_AGE_MIN): DormancyState => {
+/** A sender sets a message's timestamp; a future one must not postpone the alert. */
+const clampToNow = (w: WorkItem | null, now: Date): WorkItem | null =>
+  w === null || ms(w.at) <= now.getTime() ? w : Object.freeze({ ...w, at: now.toISOString() });
+
+export const deriveDormancy = (lead: string, soa: string, raw: LeadEvidence, now: Date, assignmentMaxAgeMin: number = DEFAULT_ASSIGNMENT_MAX_AGE_MIN): DormancyState => {
+  const evidence: LeadEvidence = { ...raw, inbox: clampToNow(raw.inbox, now), claim: clampToNow(raw.claim, now) };
   const { turn } = evidence;
   if (turn === null) {
     // Without turn state only an unclaimed task proves nobody is working on it.
@@ -294,8 +303,12 @@ const reportActions = ({ lead, soa, escalate_to, state }: DormancyReport, config
   }
   // Escalate only within the episode that was reminded: if the lead ran after the reminder (the dormancy
   // restarted later), the supervisor acted, and a later episode on the same assignment is not escalated.
-  const sameEpisode = ms(state.since) <= ms(remindedAt);
-  return sameEpisode && minutesBetween(remindedAt, now) >= config.thresholds_min.escalate_after
+  // An unreadable fired record reads as the epoch: it cannot time the reminder, so the episode does
+  // (escalate at since + dormant + escalate_after) rather than staying silent.
+  const untimeable = ms(remindedAt) <= 0;
+  const reminded = untimeable ? new Date(ms(state.since) + config.thresholds_min.dormant * 60_000).toISOString() : remindedAt;
+  const sameEpisode = untimeable || ms(state.since) <= ms(remindedAt);
+  return sameEpisode && minutesBetween(reminded, now) >= config.thresholds_min.escalate_after
     ? [withText({ kind: "escalate", rule: 7, to: escalate_to ?? ESCALATION_LOG_TARGET, fire_key: escalateKey(lead, state), lead, task_id: state.work.id, since: state.since },
       `lead ${lead} under supervisor ${soa} has been dormant for ${dormantMin} min while holding open work; a reminder to ${soa} changed nothing.`, { ...data, supervisor: soa, reminded_at: remindedAt })]
     : [];

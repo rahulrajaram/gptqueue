@@ -41,6 +41,7 @@ export type ConfigAdmission =
   | Readonly<{ ok: false; error: "config_invalid"; reason: string }>;
 
 const isName = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isReserved = (v: unknown): boolean => v === SYSTEM_SENDER || v === ESCALATION_LOG_TARGET;
 const isMinutes = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const invalid = (reason: string): ConfigAdmission => Object.freeze({ ok: false, error: "config_invalid", reason });
 
@@ -49,10 +50,11 @@ export const admitWatchdogConfig = (value: unknown): ConfigAdmission => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid("config is not an object");
   const v = value as Record<string, unknown>;
   if (v.schema_version !== 1) return invalid("schema_version must be 1");
-  if (!isName(v.root)) return invalid("root must be a mailbox name");
-  if (!Array.isArray(v.leads) || v.leads.length === 0 || !v.leads.every(isName)) return invalid("leads must be a non-empty list of mailbox names");
+  if (!isName(v.root) || isReserved(v.root)) return invalid("root must be a mailbox name (not a reserved name)");
+  if (!Array.isArray(v.leads) || v.leads.length === 0 || !v.leads.every(isName) || v.leads.some(isReserved)) return invalid("leads must be a non-empty list of mailbox names (no reserved names)");
   const operator = v.operator ?? null;
-  if (operator !== null && !isName(operator)) return invalid("operator must be a mailbox name or null");
+  // The escalation sentinel is not deliverable: an operator by that name would silently get nothing.
+  if (operator !== null && (!isName(operator) || isReserved(operator))) return invalid("operator must be a mailbox name (not a reserved name) or null");
   const t = v.thresholds_min as Record<string, unknown> | undefined;
   if (typeof t !== "object" || t === null || !isMinutes(t.waiting) || !isMinutes(t.escalate_after) || !isMinutes(t.idle)) {
     return invalid("thresholds_min needs non-negative waiting, escalate_after and idle");
