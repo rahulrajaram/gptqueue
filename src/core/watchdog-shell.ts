@@ -516,9 +516,14 @@ const dormancySw4rm = (state: DormancyState): Sw4rmState => {
   }
 };
 
-/** Oldest unclaimed, unanswered task in one lead's inbox (gptqueue-system notices excluded). */
-const readInboxWork = async (redis: Redis, lead: string): Promise<WorkItem | null> => {
-  const tasks = (await redis.lrange(SESSION_KEYS.queue(lead), 0, -1)).map(inboxWork).filter((w): w is WorkItem => w !== null);
+/**
+ * Oldest unclaimed, unanswered task in one lead's inbox (gptqueue-system notices excluded).
+ * The envelope timestamp is the sender's; when the task's outstanding-reply key gives the
+ * server-side send time (`serverSentAt`, by task id), that time is used instead.
+ */
+const readInboxWork = async (redis: Redis, lead: string, serverSentAt: ReadonlyMap<string, string>): Promise<WorkItem | null> => {
+  const tasks = (await redis.lrange(SESSION_KEYS.queue(lead), 0, -1)).map(inboxWork).filter((w): w is WorkItem => w !== null)
+    .map((w) => { const at = serverSentAt.get(w.id); return at === undefined ? w : Object.freeze({ ...w, at }); });
   if (tasks.length === 0) return null;
   // A task already answered by reply (F1) is done, even if it was never claimed.
   const answered = await redis.mget(tasks.map((t) => SESSION_KEYS.taskAnswered(t.id)));
@@ -539,8 +544,10 @@ const gatherV2 = async (redis: Redis, config: WatchdogConfigV2, now: Date): Prom
   const members = config.groups.flatMap((g) => g.leads.map((lead) => ({ lead, group: g })));
   const { open: requests, uncorrelated } = await readOutstanding(redis, new Set(members.map((m) => m.lead)), now.getTime());
   const turns = new TurnStateStore(redis);
+  // Server-side send times (from the outstanding keys' TTL), keyed by task id, for tasks sent to a lead.
+  const serverSentAt = new Map(requests.map((r) => [r.task_id, r.sent_at] as const));
   const reports: DormancyReport[] = await Promise.all(members.map(async ({ lead, group }) => {
-    const [turn, inbox, claim] = await Promise.all([turns.read(lead), readInboxWork(redis, lead), readClaimWork(redis, lead)]);
+    const [turn, inbox, claim] = await Promise.all([turns.read(lead), readInboxWork(redis, lead, serverSentAt), readClaimWork(redis, lead)]);
     const mine = requests.filter((r) => r.sender === lead || r.recipient === lead);
     const state = deriveDormancy(lead, group.soa, { turn, inbox, claim, requests: mine }, now, config.thresholds_min.assignment_max_age);
     return Object.freeze({ lead, soa: group.soa, escalate_to: group.escalate_to, state });

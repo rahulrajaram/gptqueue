@@ -100,7 +100,9 @@ Schema 1 configs keep rules 1-5 unchanged.
     `assignment_max_age` minutes (default 1440; 0 turns the signal off), and sent after the lead's latest
     correlated request to that supervisor (a later request hands the turn back).
 
-  Dormancy starts at the later of the lead's idle start and the work's arrival. A lead with no turn state
+  Dormancy starts at the later of the lead's idle start and the work's arrival. An inbox task's arrival is
+  its server-side send time (from its outstanding-reply key), not the sender's envelope timestamp; only a
+  task without that key falls back to the envelope, never later than now. `dormant` is at least 1 minute. A lead with no turn state
   (a runtime without turn hooks) is judged by its unclaimed inbox only. A lead inside a turn is never
   dormant, and a lead with no open work is never reported, however long it idles.
 - **Rule 6:** after `dormant` minutes, a reminder task to the group's supervisor (rate limited per recipient

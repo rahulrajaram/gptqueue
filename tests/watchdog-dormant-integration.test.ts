@@ -153,6 +153,21 @@ describe("watchdog schema 2 (dormant with work) against Redis", () => {
     expect(report.actions).toEqual([expect.objectContaining({ kind: "remind", rule: 6, to: soa.name, status: "planned" })]);
   });
 
+  it("dates an inbox task by its server-side send time, not the sender's future timestamp", async () => {
+    const soa = await registered("wd2-soa");
+    const lead = name("wd2-skewed");
+    const id = randomUUID();
+    // The sender claims the task was sent 2 h in the future; the server enqueued it 20 min ago.
+    expect(await soa.client.sendMessage({ id, from: soa.name, to: lead, timestamp: new Date(Date.now() + 2 * 3600_000).toISOString(), type: "task", payload: { content: "x" } })).toBe(true);
+    await redis.pexpire(SESSION_KEYS.outstanding(soa.name, id), OUTSTANDING_TTL_MS - 20 * 60_000);
+    const configPath = await writeConfig([{ soa: soa.name, leads: [lead], escalate_to: null }]);
+    const report = reportOf(await run(configPath, join(dir, "state-skew"), true));
+    const state = report.leads[0]!.state;
+    expect(state).toMatchObject({ kind: "dormant", turn: "unknown", work: { kind: "inbox", id } });
+    expect(Date.now() - Date.parse((state as { since: string }).since)).toBeGreaterThan(19 * 60_000);
+    expect(report.actions.map((a) => a.rule)).toEqual([6]);
+  });
+
   it("an unacknowledged claim held while idle is open work", async () => {
     const soa = await registered("wd2-soa");
     const holder = await registered("wd2-holder");

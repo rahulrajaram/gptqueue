@@ -82,6 +82,7 @@ describe("schema 2 config admission", () => {
     ["a lead in two groups", { ...config, groups: [{ soa: "s1", leads: ["a"] }, { soa: "s2", leads: ["a"] }] }],
     ["missing threshold", { ...config, thresholds_min: { dormant: 15 } }],
     ["negative threshold", { ...config, thresholds_min: { dormant: -1, escalate_after: 15 } }],
+    ["dormant below 1 minute", { ...config, thresholds_min: { dormant: 0, escalate_after: 15 } }],
     ["bad assignment age", { ...config, thresholds_min: { dormant: 15, escalate_after: 15, assignment_max_age: "1d" } }],
     ["bad cap", { ...config, max_actions_per_run: 0 }],
     ["recipient rate 61", { ...config, max_reminders_per_recipient_per_hour: 61 }],
@@ -176,7 +177,7 @@ describe("deriveDormancy", () => {
     expect(state.kind === "dormant" && state.work.kind).toBe("assignment");
   });
 
-  it("clamps a future-dated message to now, so it cannot postpone the alert", () => {
+  it("never starts a dormancy in the future (fallback for a task without a server-side send time)", () => {
     expect(deriveDormancy("lead-a", "soa-1", evidence({ turn: turn("idle", 0), inbox: work("inbox", "m1", 500) }), now(60)))
       .toMatchObject({ kind: "dormant", since: at(60), work: { at: at(60) } });
   });

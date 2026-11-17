@@ -140,6 +140,8 @@ export const admitWatchdogConfigV2 = (value: unknown): ConfigV2Admission => {
   if (typeof t !== "object" || t === null || !isMinutes(t.dormant) || !isMinutes(t.escalate_after)) {
     return invalid("thresholds_min needs non-negative dormant and escalate_after");
   }
+  // At 0 a dormancy whose start is clamped to each pass's clock would re-fire under a fresh key every pass.
+  if (t.dormant < 1) return invalid("thresholds_min.dormant must be at least 1 minute");
   const maxAge = t.assignment_max_age ?? DEFAULT_ASSIGNMENT_MAX_AGE_MIN;
   if (!isMinutes(maxAge)) return invalid("thresholds_min.assignment_max_age must be non-negative minutes");
   const cap = v.max_actions_per_run;
@@ -240,7 +242,11 @@ export type DormancyState =
 export type DormancyReport = Readonly<{ lead: string; soa: string; escalate_to: string | null; state: DormancyState }>;
 
 /** Pure: one lead's dormancy state. */
-/** A sender sets a message's timestamp; a future one must not postpone the alert. */
+/**
+ * Last resort for a time that is still in the future (a sender's envelope timestamp with no
+ * server-side send time): never report a dormancy that starts after now. The shell prefers the
+ * server-side send time, so this applies only to tasks without an outstanding-reply key.
+ */
 const clampToNow = (w: WorkItem | null, now: Date): WorkItem | null =>
   w === null || ms(w.at) <= now.getTime() ? w : Object.freeze({ ...w, at: now.toISOString() });
 
