@@ -27,7 +27,7 @@
  * an assignment.
  */
 import { SYSTEM_SENDER } from "./keys.js";
-import type { TurnState } from "./turn-state.js";
+import type { BusyMarker, TurnState } from "./turn-state.js";
 import { capPlan, DATA_PREFIX, ESCALATION_LOG_TARGET, NOTICE_SUFFIX, WATCHDOG_PREFIX, type FiredKeys, type OutstandingRequest, type RecipientCapacity, type WatchdogAction, type WatchdogPlan } from "./watchdog.js";
 
 const assertNever = (value: never): never => {
@@ -177,6 +177,8 @@ export type LeadEvidence = Readonly<{
   claim: WorkItem | null;
   /** Correlated, unanswered requests that involve the lead (either direction). */
   requests: readonly OutstandingRequest[];
+  /** A live busy marker: the lead's work runs in a headless worker. Absent means none. */
+  busy?: BusyMarker | null;
 }>;
 
 /** Untrusted message fields are shortened before they enter a notice. */
@@ -238,11 +240,12 @@ export type DormancyState =
   /** `observed_by`: the external observer's label when the idle state came from one, not from hooks. */
   | Readonly<{ kind: "dormant"; turn: "idle" | "unknown"; work: WorkItem; since: string; observed_by?: string }>
   /** Not inside a turn and no open work: never reported. */
-  | Readonly<{ kind: "quiet"; turn: "idle" | "unknown" }>;
+  | Readonly<{ kind: "quiet"; turn: "idle" | "unknown" }>
+  /** Not inside a turn, but an observer reports a live headless worker: claims and assignments are its work. */
+  | Readonly<{ kind: "busy"; until: string; by: string; reason: string }>;
 
 export type DormancyReport = Readonly<{ lead: string; soa: string; escalate_to: string | null; state: DormancyState }>;
 
-/** Pure: one lead's dormancy state. */
 /**
  * Last resort for a time that is still in the future (a sender's envelope timestamp with no
  * server-side send time): never report a dormancy that starts after now. The shell prefers the
@@ -251,10 +254,18 @@ export type DormancyReport = Readonly<{ lead: string; soa: string; escalate_to: 
 const clampToNow = (w: WorkItem | null, now: Date): WorkItem | null =>
   w === null || ms(w.at) <= now.getTime() ? w : Object.freeze({ ...w, at: now.toISOString() });
 
+/**
+ * Pure: one lead's dormancy state. A live busy marker exempts claims and assignments (the worker
+ * holds them); an unclaimed inbox task still counts, since nobody is reading the mail.
+ */
 export const deriveDormancy = (lead: string, soa: string, raw: LeadEvidence, now: Date, assignmentMaxAgeMin: number = DEFAULT_ASSIGNMENT_MAX_AGE_MIN): DormancyState => {
   const evidence: LeadEvidence = { ...raw, inbox: clampToNow(raw.inbox, now), claim: clampToNow(raw.claim, now) };
   const { turn } = evidence;
+  const busy = evidence.busy ?? null;
+  const busyState = (): DormancyState | null =>
+    busy === null ? null : Object.freeze({ kind: "busy", until: busy.until, by: busy.source_label, reason: busy.reason });
   if (turn === null) {
+    if (evidence.inbox === null && busy !== null) return busyState()!;
     // Without turn state only an unclaimed task proves nobody is working on it.
     return evidence.inbox === null
       ? Object.freeze({ kind: "quiet", turn: "unknown" })
@@ -264,9 +275,10 @@ export const deriveDormancy = (lead: string, soa: string, raw: LeadEvidence, now
     case "running":
       return Object.freeze({ kind: "running", since: turn.since });
     case "idle": {
-      const assignment = openAssignment(lead, soa, evidence.requests, now, assignmentMaxAgeMin);
-      const work = oldestWork([evidence.inbox, evidence.claim, assignment].filter((w): w is WorkItem => w !== null));
-      if (work === undefined) return Object.freeze({ kind: "quiet", turn: "idle" });
+      const assignment = busy === null ? openAssignment(lead, soa, evidence.requests, now, assignmentMaxAgeMin) : null;
+      const claim = busy === null ? evidence.claim : null;
+      const work = oldestWork([evidence.inbox, claim, assignment].filter((w): w is WorkItem => w !== null));
+      if (work === undefined) return busyState() ?? Object.freeze({ kind: "quiet", turn: "idle" });
       // Dormancy starts when both hold: the lead stopped, and the work was open.
       const since = ms(work.at) > ms(turn.since) ? work.at : turn.since;
       const observedBy = turn.source === "external" && turn.source_label !== undefined ? { observed_by: turn.source_label } : {};
@@ -281,11 +293,12 @@ export const deriveDormancy = (lead: string, soa: string, raw: LeadEvidence, now
 
 type Dormant = Extract<DormancyState, { kind: "dormant" }>;
 /**
- * Inbox and claim items are reported once per dormant episode (they vanish once
- * handled); an assignment, which may be a notice that never gets a reply, once
- * per item.
+ * Every item is reported once (its fire keys name the item, not the dormant
+ * episode); escalation is limited to the episode that was reminded. Keying by
+ * the episode start would re-fire when the start moves (an observer's record
+ * expiring, a turn report landing late) without anything having changed.
  */
-const scope = (s: Dormant): string => (s.work.kind === "assignment" ? `${s.work.kind}:${s.work.id}` : `${s.work.kind}:${s.work.id}:${s.since}`);
+const scope = (s: Dormant): string => `${s.work.kind}:${s.work.id}`;
 const remindKey = (lead: string, s: Dormant): string => `dormant:${lead}:${scope(s)}`;
 const escalateKey = (lead: string, s: Dormant): string => `dormant-escalate:${lead}:${scope(s)}`;
 

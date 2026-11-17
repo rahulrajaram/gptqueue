@@ -105,6 +105,9 @@ export const SESSION_KEYS = {
   /** Latest turn phase (running/idle) reported by an agent's runtime hooks (string JSON with EX). */
   turnState: (agent: string) => `gptq:turn-state:${agent}`,
 
+  /** An observer's "busy until" marker for an agent whose work runs in a headless worker (string JSON with EX). */
+  turnBusy: (agent: string) => `gptq:turn-busy:${agent}`,
+
   /** Mail event id the last Stop-gate block for a runtime session cited (string with EX). */
   stopGate: (client: string, runtimeId: string) => `gptq:stop-gate:${sha256(JSON.stringify([client, runtimeId]))}`,
 

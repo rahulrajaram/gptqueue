@@ -16,7 +16,7 @@ import {
 } from "../src/core/watchdog-dormant.js";
 import { DATA_PREFIX, ESCALATION_LOG_TARGET, NOTICE_SUFFIX, WATCHDOG_PREFIX, type OutstandingRequest } from "../src/core/watchdog.js";
 import { SYSTEM_SENDER } from "../src/core/keys.js";
-import type { TurnState } from "../src/core/turn-state.js";
+import type { BusyMarker, TurnState } from "../src/core/turn-state.js";
 
 const T0 = Date.parse("2030-01-01T00:00:00.000Z");
 const at = (min: number): string => new Date(T0 + min * 60_000).toISOString();
@@ -154,6 +154,8 @@ describe("assignment age", () => {
 });
 
 describe("deriveDormancy", () => {
+  const busy: BusyMarker = { until: at(120), source_label: "sentinel", reason: "worker is running", set_at: at(0) };
+
   it("is running inside a turn, even with open work", () => {
     expect(deriveDormancy("lead-a", "soa-1", evidence({ turn: turn("running", 1), inbox: work("inbox", "m1", 0) }), now(60)))
       .toEqual({ kind: "running", since: at(1) });
@@ -161,6 +163,26 @@ describe("deriveDormancy", () => {
 
   it("is quiet when idle with no open work", () => {
     expect(deriveDormancy("lead-a", "soa-1", evidence({ turn: turn("idle", 0) }), now(60))).toEqual({ kind: "quiet", turn: "idle" });
+  });
+
+  it.each([
+    ["a claim", { claim: work("claim", "c1", 2) }],
+    ["an assignment", { requests: [req("soa-1", "lead-a", "t1", 1)] }],
+    ["no open work", {}],
+  ])("reports busy instead of dormant with %s and no inbox", (_label, openWork) => {
+    expect(deriveDormancy("lead-a", "soa-1", evidence({ turn: turn("idle", 0), busy, ...openWork }), now(60)))
+      .toEqual({ kind: "busy", until: busy.until, by: "sentinel", reason: busy.reason });
+  });
+
+  it("reports busy without turn state when there is no inbox", () => {
+    expect(deriveDormancy("lead-a", "soa-1", evidence({ busy }), now(60)))
+      .toEqual({ kind: "busy", until: busy.until, by: "sentinel", reason: busy.reason });
+  });
+
+  it.each([turn("idle", 5), null])("still counts an inbox task while busy (turn %j)", (state) => {
+    expect(deriveDormancy("lead-a", "soa-1", evidence({
+      turn: state, busy, inbox: work("inbox", "m1", 10), claim: work("claim", "c1", 2), requests: [req("soa-1", "lead-a", "t1", 1)],
+    }), now(60))).toEqual({ kind: "dormant", turn: state === null ? "unknown" : "idle", work: work("inbox", "m1", 10), since: at(10) });
   });
 
   it("is dormant from the later of idle start and the work's arrival", () => {
@@ -194,13 +216,13 @@ describe("planDormantActions (rules 6 and 7)", () => {
   const dormant = (lead: string, soa: string, escalateTo: string | null, sinceMin: number, id = "m1"): DormancyReport =>
     ({ lead, soa, escalate_to: escalateTo, state: { kind: "dormant", turn: "idle", work: work("inbox", id, sinceMin), since: at(sinceMin) } });
   const none = new Map<string, string>();
-  const remindKey = (lead: string, id: string, sinceMin: number) => `dormant:${lead}:inbox:${id}:${at(sinceMin)}`;
+  const remindKey = (lead: string, id: string) => `dormant:${lead}:inbox:${id}`;
 
   it("reminds the supervisor once the lead is dormant for the threshold", () => {
     const r = dormant("lead-a", "soa-1", "manager", 0);
     expect(planDormantActions([r], config, none, now(14)).actions).toEqual([]);
     const [action] = planDormantActions([r], config, none, now(15)).actions;
-    expect(action).toMatchObject({ kind: "remind", rule: 6, to: "soa-1", lead: "lead-a", task_id: "m1", fire_key: remindKey("lead-a", "m1", 0) });
+    expect(action).toMatchObject({ kind: "remind", rule: 6, to: "soa-1", lead: "lead-a", task_id: "m1", fire_key: remindKey("lead-a", "m1") });
     expect(action!.text.startsWith(WATCHDOG_PREFIX)).toBe(true);
     expect(action!.text).toContain(NOTICE_SUFFIX);
     const data = JSON.parse(action!.text.slice(action!.text.indexOf(DATA_PREFIX) + DATA_PREFIX.length)) as Record<string, string>;
@@ -209,36 +231,47 @@ describe("planDormantActions (rules 6 and 7)", () => {
 
   it("escalates after escalate_after more minutes, to the group's escalation mailbox", () => {
     const r = dormant("lead-a", "soa-1", "manager", 0);
-    const fired = new Map([[remindKey("lead-a", "m1", 0), at(15)]]);
+    const fired = new Map([[remindKey("lead-a", "m1"), at(15)]]);
     expect(planDormantActions([r], config, fired, now(29)).actions).toEqual([]);
     const [action] = planDormantActions([r], config, fired, now(30)).actions;
-    expect(action).toMatchObject({ kind: "escalate", rule: 7, to: "manager", fire_key: `dormant-escalate:lead-a:inbox:m1:${at(0)}` });
+    expect(action).toMatchObject({ kind: "escalate", rule: 7, to: "manager", fire_key: "dormant-escalate:lead-a:inbox:m1" });
     expect(action!.text).toContain("soa-1");
   });
 
   it("escalates to the log when the group has no escalation mailbox", () => {
     const r = dormant("lead-c", "soa-2", null, 0);
-    const fired = new Map([[remindKey("lead-c", "m1", 0), at(15)]]);
+    const fired = new Map([[remindKey("lead-c", "m1"), at(15)]]);
     expect(planDormantActions([r], config, fired, now(30)).actions[0]?.to).toBe(ESCALATION_LOG_TARGET);
   });
 
-  it("does nothing once both fired, and never for quiet or running leads", () => {
+  it("does nothing once both fired, and never for quiet, running or busy leads", () => {
     const r = dormant("lead-a", "soa-1", "manager", 0);
-    const fired = new Map([[remindKey("lead-a", "m1", 0), at(15)], [`dormant-escalate:lead-a:inbox:m1:${at(0)}`, at(30)]]);
+    const fired = new Map([[remindKey("lead-a", "m1"), at(15)], ["dormant-escalate:lead-a:inbox:m1", at(30)]]);
     expect(planDormantActions([r], config, fired, now(500)).actions).toEqual([]);
     const quiet: DormancyReport[] = [
       { lead: "lead-a", soa: "soa-1", escalate_to: "manager", state: { kind: "quiet", turn: "idle" } },
       { lead: "lead-b", soa: "soa-1", escalate_to: "manager", state: { kind: "quiet", turn: "unknown" } },
       { lead: "lead-c", soa: "soa-2", escalate_to: null, state: { kind: "running", since: at(0) } },
+      { lead: "lead-d", soa: "soa-2", escalate_to: null, state: { kind: "busy", until: at(20_000), by: "sentinel", reason: "worker" } },
     ];
     expect(planDormantActions(quiet, config, none, now(10_000))).toEqual({ actions: [], deferred: 0, rate_limited: [] });
     expect(candidateDormantFireKeys(quiet)).toEqual([]);
   });
 
-  it("treats a new dormant episode as new (its fire keys carry the start time)", () => {
-    const fired = new Map([[remindKey("lead-a", "m1", 0), at(15)]]);
-    const [action] = planDormantActions([dormant("lead-a", "soa-1", "manager", 40)], config, fired, now(55)).actions;
-    expect(action).toMatchObject({ rule: 6, fire_key: remindKey("lead-a", "m1", 40) });
+  it.each(["inbox", "claim"] as const)("does not re-remind or escalate a later episode on the same %s item", (kind) => {
+    const first = dormant("lead-a", "soa-1", "manager", 0);
+    if (first.state.kind !== "dormant") throw new Error("expected dormant fixture");
+    const report: DormancyReport = { ...first, state: { ...first.state, work: work(kind, "m1", 0) } };
+    const [reminder] = planDormantActions([report], config, none, now(15)).actions;
+    expect(reminder).toMatchObject({ rule: 6, fire_key: `dormant:lead-a:${kind}:m1` });
+    const fired = new Map([[reminder!.fire_key, at(15)]]);
+    const later: DormancyReport = { ...report, state: { ...report.state, kind: "dormant", turn: "idle", work: work(kind, "m1", 0), since: at(40) } };
+    expect(candidateDormantFireKeys([report])).toEqual([`dormant:lead-a:${kind}:m1`, `dormant-escalate:lead-a:${kind}:m1`]);
+    expect(candidateDormantFireKeys([later])).toEqual(candidateDormantFireKeys([report]));
+    expect(planDormantActions([later], config, fired, now(500)).actions).toEqual([]);
+    // A genuinely different item still gets a reminder.
+    expect(planDormantActions([dormant("lead-a", "soa-1", "manager", 40, "m2")], config, fired, now(55)).actions)
+      .toMatchObject([{ rule: 6, fire_key: remindKey("lead-a", "m2") }]);
   });
 
   it("reports an assignment once per item, and escalates only in the episode that was reminded", () => {
@@ -257,7 +290,7 @@ describe("planDormantActions (rules 6 and 7)", () => {
 
   it("escalates from the episode when the reminder's record is unreadable (read as the epoch)", () => {
     const r = dormant("lead-a", "soa-1", "manager", 0);
-    const fired = new Map([[remindKey("lead-a", "m1", 0), new Date(0).toISOString()]]);
+    const fired = new Map([[remindKey("lead-a", "m1"), new Date(0).toISOString()]]);
     expect(planDormantActions([r], config, fired, now(29)).actions).toEqual([]);
     expect(planDormantActions([r], config, fired, now(30)).actions).toMatchObject([{ kind: "escalate", rule: 7 }]);
   });
@@ -268,8 +301,8 @@ describe("planDormantActions (rules 6 and 7)", () => {
     const plan = planDormantActions(reports, config, none, now(20), new Set(), capacity);
     expect(plan.actions.map((a) => a.lead)).toEqual(["lead-a"]);
     expect(plan.rate_limited.map((a) => a.lead)).toEqual(["lead-b"]);
-    expect(planDormantActions(reports, config, none, now(20), new Set([remindKey("lead-a", "m1", 0)])).actions.map((a) => a.lead)).toEqual(["lead-b"]);
-    const fired = new Map([[remindKey("lead-a", "m1", 0), at(15)]]);
+    expect(planDormantActions(reports, config, none, now(20), new Set([remindKey("lead-a", "m1")])).actions.map((a) => a.lead)).toEqual(["lead-b"]);
+    const fired = new Map([[remindKey("lead-a", "m1"), at(15)]]);
     const none0 = new Map([["manager", { remaining: 0, reserved: new Set<string>() }]]);
     expect(planDormantActions([reports[0]!], config, fired, now(30), new Set(), none0).actions.map((a) => a.kind)).toEqual(["escalate"]);
   });

@@ -31,9 +31,10 @@ describe("W5: quiet journal", () => {
         { lead: "b", soa: "s", state: { kind: "quiet", turn: "idle" }, sw4rm_state: "RUNNABLE" },
         { lead: "c", soa: "s", state: { kind: "quiet", turn: "unknown" }, sw4rm_state: "AGENT_STATE_UNSPECIFIED" },
         { lead: "d", soa: "s", state: { kind: "dormant", turn: "idle", work: { kind: "inbox", id: "m", at: AT, subject: "x" }, since: AT }, sw4rm_state: "WAITING" },
+        { lead: "e", soa: "s", state: { kind: "busy", until: "2030-01-01T01:00:00.000Z", by: "sentinel", reason: "worker" }, sw4rm_state: "RUNNING" },
       ],
     });
-    expect(formatWatchdogOutput(ok(v2), false)).toBe(`gptqueue watchdog: ok at=${AT} schema=2 leads=4 running=1 dormant=1 quiet=2 uncorrelated=2`);
+    expect(formatWatchdogOutput(ok(v2), false)).toBe(`gptqueue watchdog: ok at=${AT} schema=2 leads=5 running=1 busy=1 dormant=1 quiet=2 uncorrelated=2`);
   });
 
   it.each([

@@ -508,6 +508,7 @@ const dormancySw4rm = (state: DormancyState): Sw4rmState => {
   switch (state.kind) {
     case "running": return "RUNNING";
     case "dormant": return "WAITING";
+    case "busy": return "RUNNING";
     case "quiet": return state.turn === "idle" ? "RUNNABLE" : "AGENT_STATE_UNSPECIFIED";
     default: {
       const unreachable: never = state;
@@ -547,9 +548,11 @@ const gatherV2 = async (redis: Redis, config: WatchdogConfigV2, now: Date): Prom
   // Server-side send times (from the outstanding keys' TTL), keyed by task id, for tasks sent to a lead.
   const serverSentAt = new Map(requests.map((r) => [r.task_id, r.sent_at] as const));
   const reports: DormancyReport[] = await Promise.all(members.map(async ({ lead, group }) => {
-    const [turn, inbox, claim] = await Promise.all([turns.read(lead), readInboxWork(redis, lead, serverSentAt), readClaimWork(redis, lead)]);
+    const [turn, inbox, claim, busy] = await Promise.all([
+      turns.read(lead), readInboxWork(redis, lead, serverSentAt), readClaimWork(redis, lead), turns.readBusy(lead, now),
+    ]);
     const mine = requests.filter((r) => r.sender === lead || r.recipient === lead);
-    const state = deriveDormancy(lead, group.soa, { turn, inbox, claim, requests: mine }, now, config.thresholds_min.assignment_max_age);
+    const state = deriveDormancy(lead, group.soa, { turn, inbox, claim, requests: mine, busy }, now, config.thresholds_min.assignment_max_age);
     return Object.freeze({ lead, soa: group.soa, escalate_to: group.escalate_to, state });
   }));
   const fired: Readonly<{ done: FiredKeys; pending: ReadonlySet<string> }> = await readFired(redis, candidateDormantFireKeys(reports));

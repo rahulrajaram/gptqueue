@@ -61,6 +61,40 @@ export interface TurnReport {
 export const EXTERNAL_TTL_RANGE_SECONDS = Object.freeze({ min: 60, max: 86_400 });
 export const EXTERNAL_LABEL = /^[a-z][a-z0-9-]{0,31}$/u;
 
+/** A busy marker: the agent is working through a headless worker until `until` (set by an observer). */
+export interface BusyMarker {
+  readonly until: string;
+  readonly source_label: string;
+  readonly reason: string;
+  readonly set_at: string;
+}
+/** Busy markers last at most a day; the observer re-sets them while the worker lives. */
+export const BUSY_MAX_SECONDS = 86_400;
+export const BUSY_REASON_MAX = 200;
+
+/** Pure: admit a stored busy marker; null when malformed or already past `now`. */
+export const admitBusyMarker = (raw: string | null, now: Date): BusyMarker | null => {
+  if (raw === null) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (!isTime(v.until) || !isTime(v.set_at) || typeof v.source_label !== "string" || !EXTERNAL_LABEL.test(v.source_label) || typeof v.reason !== "string") return null;
+    return Date.parse(v.until) > now.getTime()
+      ? Object.freeze({ until: v.until, source_label: v.source_label, reason: v.reason.slice(0, BUSY_REASON_MAX), set_at: v.set_at })
+      : null;
+  } catch {
+    return null;
+  }
+};
+
+/** Delete the marker only if `ARGV[1]` (the observer's label) set it. */
+const CLEAR_OWN_BUSY = `
+local raw = redis.call('GET', KEYS[1])
+if not raw then return 0 end
+local ok, v = pcall(cjson.decode, raw)
+if ok and type(v) == 'table' and v.source_label == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return -1
+`;
+
 /** Seven days: long enough for a weekend-idle agent, short enough that a retired name's state expires. */
 export const TURN_STATE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
@@ -128,6 +162,23 @@ return 1
 
 export class TurnStateStore {
   constructor(private readonly redis: Redis) {}
+
+  /** Set (or replace) an agent's busy marker until `until`; the key expires then. */
+  async setBusy(agent: string, marker: BusyMarker, now: Date): Promise<void> {
+    const seconds = Math.ceil((Date.parse(marker.until) - now.getTime()) / 1000);
+    if (seconds < 1 || seconds > BUSY_MAX_SECONDS) throw new Error(`busy-until must be within ${BUSY_MAX_SECONDS} s from now`);
+    await this.redis.set(SESSION_KEYS.turnBusy(agent), JSON.stringify(marker), "EX", seconds);
+  }
+
+  /** Clear the marker if this observer set it: "cleared", "absent", or "not_owner". */
+  async clearBusy(agent: string, label: string): Promise<"cleared" | "absent" | "not_owner"> {
+    const result = await this.redis.eval(CLEAR_OWN_BUSY, 1, SESSION_KEYS.turnBusy(agent), label);
+    return result === 1 ? "cleared" : result === 0 ? "absent" : "not_owner";
+  }
+
+  async readBusy(agent: string, now: Date): Promise<BusyMarker | null> {
+    return admitBusyMarker(await this.redis.get(SESSION_KEYS.turnBusy(agent)), now);
+  }
 
   /** The stored state, or null when absent or malformed (a malformed record is overwritten by the next report). */
   async read(agent: string): Promise<TurnState | null> {

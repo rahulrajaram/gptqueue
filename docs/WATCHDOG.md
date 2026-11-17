@@ -109,24 +109,42 @@ Schema 1 configs keep rules 1-5 unchanged.
   like every reminder).
 - **Rule 7:** if the same dormant episode continues `escalate_after` minutes after the reminder, an
   escalation to `escalate_to` (not rate limited), the JSONL log and the alert sink.
-- **Once per item:** inbox and claim items are reported once per dormant episode (they disappear once
-  handled). Supervisors also send notices as tasks that never get a reply, so an assignment is reported at
-  most once per item, and a later episode on the same assignment is not escalated.
+- **Once per item:** inbox, claim and assignment fire keys use the work kind and item id, without the
+  dormant start time. Each item is reminded at most once, even if turn state expires or a later dormant
+  episode starts on the same item. Escalation applies only to the episode that was reminded; a later
+  episode on the same item is not escalated.
 - **Journal line:** a quiet schema-2 pass prints
-  `gptqueue watchdog: ok at=<iso> schema=2 leads=N running=R dormant=D quiet=Q uncorrelated=U`.
+  `gptqueue watchdog: ok at=<iso> schema=2 leads=N running=R busy=B dormant=D quiet=Q uncorrelated=U`.
 - **External turn state** (runtimes without turn hooks): an observer such as a pane watcher reports a
   lead's phase with
   `gptqueue-turn-state --name AGENT --state idle|running --runtime pi|codex|claude --source LABEL --ttl SECONDS [--since ISO] [--redis-url URL]`.
   - It writes the same per-name record the hooks write, marked `source: "external"` with the label, so
     rule 6 and 7 judge that lead like any other; a reminder's data then carries `idle_observed_by`.
-  - Hooks are authoritative: an external report never replaces a hook record (exit 3, `refused`), and any
-    later hook report replaces an external one.
+  - Hooks are authoritative: an external report never replaces a hook record (exit 3, `refused`). Hooks
+    from releases with this change always replace an external record, even if their report was timed
+    before the observer's last write. Older hooks can drop that report as stale. During rollout, point
+    observers only at agents without hooks.
   - The record expires after `--ttl` (60 to 86400 s) unless refreshed, so a stopped observer leaves no
     state behind and the lead reads as having no turn state again.
   - `--since` is when the phase began (for example, when the pane last changed); default now, never later
     than now. A repeated report of the same phase keeps the original `since`.
-  - Output is one JSON line `{result, state}`. Exit codes: 0 written, 3 refused, 4 stale (older than the
-    stored record), 2 usage, 1 Redis unavailable.
+  - For work running through a headless worker, use
+    `gptqueue-turn-state --name AGENT --busy-until ISO --source LABEL [--reason TEXT] [--redis-url URL]`.
+    The deadline must be after now and at most 24 hours ahead; `--reason` is at most 200 characters.
+    This sets a separate, expiring busy marker without changing turn state. While it lives, claims and
+    supervisor assignments do not make the lead dormant. An unclaimed inbox task still counts. A lead
+    outside a turn with a busy marker and no inbox task reports `kind: "busy"` (`sw4rm_state: "RUNNING"`).
+    An observer can refresh the deadline while the worker lives.
+  - `gptqueue-turn-state --name AGENT --clear-busy --source LABEL [--redis-url URL]` clears the marker
+    only if the same source label set it. Another source gets exit 3 (`not_owner`) and leaves it intact;
+    an absent marker returns `absent` with exit 0.
+  - Pass exactly one of `--state`, `--busy-until` or `--clear-busy`. Names must be 1 to 128 characters,
+    without whitespace or control/format characters, and cannot be `gptqueue-system` or `escalation-log`.
+    TTLs are decimal whole seconds; `--since` and `--busy-until` require ISO-8601 times with a zone.
+  - Output is one JSON line: `{result, state}` for a written state, `{result: "busy", marker}` for a
+    busy marker, or `{result: "cleared" | "absent" | "not_owner"}` for a clear. Exit codes: 0 written or
+    cleared (including absent), 3 refused (hook record or another source's marker), 4 stale (older than
+    the stored record), 2 usage, 1 Redis unavailable.
 - **Not covered:** the watchdog reads only gptqueue's Redis records. Pane content, the foreground command,
   shared job queues and lead state files are outside it; a lead that acknowledged its work and stopped
   without a reply, with nothing else open, is invisible here.
