@@ -91,8 +91,20 @@ const CLEAR_OWN_BUSY = `
 local raw = redis.call('GET', KEYS[1])
 if not raw then return 0 end
 local ok, v = pcall(cjson.decode, raw)
-if ok and type(v) == 'table' and v.source_label == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+-- An unreadable marker has no owner; anyone may clear it.
+if not ok or type(v) ~= 'table' or v.source_label == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return -1
+`;
+
+/** Set the marker unless a readable one owned by another label exists; ARGV[1] label, ARGV[2] JSON, ARGV[3] seconds. */
+const SET_OWN_BUSY = `
+local raw = redis.call('GET', KEYS[1])
+if raw then
+  local ok, v = pcall(cjson.decode, raw)
+  if ok and type(v) == 'table' and type(v.source_label) == 'string' and v.source_label ~= ARGV[1] then return 0 end
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', tonumber(ARGV[3]))
+return 1
 `;
 
 /** Seven days: long enough for a weekend-idle agent, short enough that a retired name's state expires. */
@@ -163,11 +175,15 @@ return 1
 export class TurnStateStore {
   constructor(private readonly redis: Redis) {}
 
-  /** Set (or replace) an agent's busy marker until `until`; the key expires then. */
-  async setBusy(agent: string, marker: BusyMarker, now: Date): Promise<void> {
+  /**
+   * Set (or refresh) an agent's busy marker until `until`; the key expires then. A live marker set
+   * by another observer label is left alone ("not_owner"), like clearBusy.
+   */
+  async setBusy(agent: string, marker: BusyMarker, now: Date): Promise<"set" | "not_owner"> {
     const seconds = Math.ceil((Date.parse(marker.until) - now.getTime()) / 1000);
     if (seconds < 1 || seconds > BUSY_MAX_SECONDS) throw new Error(`busy-until must be within ${BUSY_MAX_SECONDS} s from now`);
-    await this.redis.set(SESSION_KEYS.turnBusy(agent), JSON.stringify(marker), "EX", seconds);
+    const result = await this.redis.eval(SET_OWN_BUSY, 1, SESSION_KEYS.turnBusy(agent), marker.source_label, JSON.stringify(marker), seconds);
+    return result === 1 ? "set" : "not_owner";
   }
 
   /** Clear the marker if this observer set it: "cleared", "absent", or "not_owner". */

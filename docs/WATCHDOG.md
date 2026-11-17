@@ -134,7 +134,8 @@ Schema 1 configs keep rules 1-5 unchanged.
     This sets a separate, expiring busy marker without changing turn state. While it lives, claims and
     supervisor assignments do not make the lead dormant. An unclaimed inbox task still counts. A lead
     outside a turn with a busy marker and no inbox task reports `kind: "busy"` (`sw4rm_state: "RUNNING"`).
-    An observer can refresh the deadline while the worker lives.
+    An observer can refresh the deadline while the worker lives; another source's live marker is left
+    alone (exit 3, `not_owner`).
   - `gptqueue-turn-state --name AGENT --clear-busy --source LABEL [--redis-url URL]` clears the marker
     only if the same source label set it. Another source gets exit 3 (`not_owner`) and leaves it intact;
     an absent marker returns `absent` with exit 0.

@@ -21,7 +21,8 @@
  * given time (at most 24 h ahead). While it lives, the watchdog does not count
  * the agent's claims or supervisor assignments as dormancy (an unclaimed inbox
  * task still counts). It is a separate key and never touches turn state.
- * --clear-busy removes the marker, only if the same --source set it.
+ * --clear-busy removes the marker, only if the same --source set it; --busy-until
+ * likewise refuses (exit 3, not_owner) to replace another source's live marker.
  *
  * Prints one JSON line. Exit codes: 0 written or cleared, 3 refused (a hook
  * record holds the name, or another observer owns the busy marker), 4 stale,
@@ -123,8 +124,8 @@ export const runTurnStateCommand = async (command: TurnStateCommand, redis: Redi
       const seconds = (Date.parse(command.until) - now.getTime()) / 1000;
       if (seconds <= 0 || seconds > BUSY_MAX_SECONDS) return { exitCode: 2, output: { result: "invalid", reason: `--busy-until must be after now and at most ${BUSY_MAX_SECONDS} s ahead` } };
       const marker = { until: command.until, source_label: command.label, reason: command.reason, set_at: now.toISOString() };
-      await store.setBusy(command.name, marker, now);
-      return { exitCode: 0, output: { result: "busy", marker } };
+      const set = await store.setBusy(command.name, marker, now);
+      return set === "set" ? { exitCode: 0, output: { result: "busy", marker } } : { exitCode: 3, output: { result: "not_owner" } };
     }
     case "clear": {
       const cleared = await store.clearBusy(command.name, command.label);

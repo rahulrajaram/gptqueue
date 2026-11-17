@@ -181,7 +181,10 @@ describe("external turn state store (Redis)", () => {
     };
     await store.report(lead, hook({ at: now.toISOString() }));
     const turnBefore = await redis.get(SESSION_KEYS.turnState(lead));
-    await store.setBusy(lead, marker, now);
+    expect(await store.setBusy(lead, marker, now)).toBe("set");
+    // Another observer cannot overwrite a live marker it does not own; the owner can refresh it.
+    expect(await store.setBusy(lead, { ...marker, source_label: "other-observer", until: new Date(now.getTime() + 60_000).toISOString() }, now)).toBe("not_owner");
+    expect(await store.setBusy(lead, marker, now)).toBe("set");
     const ttl = await redis.ttl(SESSION_KEYS.turnBusy(lead));
     expect(ttl).toBeGreaterThan(0);
     expect(ttl).toBeLessThanOrEqual(120);
@@ -194,6 +197,9 @@ describe("external turn state store (Redis)", () => {
     expect(await store.readBusy(lead, now)).toBeNull();
     expect(await store.clearBusy(lead, "sentinel")).toBe("absent");
     expect(await redis.get(SESSION_KEYS.turnState(lead))).toBe(turnBefore);
+    // An unreadable marker has no owner: anyone may replace or clear it.
+    await redis.set(SESSION_KEYS.turnBusy(lead), "{not json", "EX", 60);
+    expect(await store.clearBusy(lead, "other-observer")).toBe("cleared");
   });
 
   const BIN = join(import.meta.dirname, "..", "bin", "gptqueue-turn-state");
