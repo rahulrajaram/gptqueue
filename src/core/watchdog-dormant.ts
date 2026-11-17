@@ -235,7 +235,8 @@ export const openAssignment = (lead: string, soa: string, requests: readonly Out
 export type DormancyState =
   | Readonly<{ kind: "running"; since: string }>
   /** Not inside a turn while holding open work since `since`. */
-  | Readonly<{ kind: "dormant"; turn: "idle" | "unknown"; work: WorkItem; since: string }>
+  /** `observed_by`: the external observer's label when the idle state came from one, not from hooks. */
+  | Readonly<{ kind: "dormant"; turn: "idle" | "unknown"; work: WorkItem; since: string; observed_by?: string }>
   /** Not inside a turn and no open work: never reported. */
   | Readonly<{ kind: "quiet"; turn: "idle" | "unknown" }>;
 
@@ -268,7 +269,8 @@ export const deriveDormancy = (lead: string, soa: string, raw: LeadEvidence, now
       if (work === undefined) return Object.freeze({ kind: "quiet", turn: "idle" });
       // Dormancy starts when both hold: the lead stopped, and the work was open.
       const since = ms(work.at) > ms(turn.since) ? work.at : turn.since;
-      return Object.freeze({ kind: "dormant", turn: "idle", work, since });
+      const observedBy = turn.source === "external" && turn.source_label !== undefined ? { observed_by: turn.source_label } : {};
+      return Object.freeze({ kind: "dormant", turn: "idle", work, since, ...observedBy });
     }
     default:
       return assertNever(turn.phase);
@@ -299,7 +301,10 @@ const withText = (a: Omit<WatchdogAction, "text">, directive: string, data: Read
 const reportActions = ({ lead, soa, escalate_to, state }: DormancyReport, config: WatchdogConfigV2, fired: FiredKeys, now: Date): WatchdogAction[] => {
   if (state.kind !== "dormant") return [];
   const dormantMin = Math.floor(minutesBetween(state.since, now));
-  const data = { lead, work_kind: state.work.kind, work_id: state.work.id, subject: state.work.subject, work_since: state.work.at, dormant_since: state.since, turn: state.turn };
+  const data = {
+    lead, work_kind: state.work.kind, work_id: state.work.id, subject: state.work.subject, work_since: state.work.at, dormant_since: state.since, turn: state.turn,
+    ...(state.observed_by === undefined ? {} : { idle_observed_by: state.observed_by }),
+  };
   const remindedAt = fired.get(remindKey(lead, state));
   if (remindedAt === undefined) {
     return dormantMin >= config.thresholds_min.dormant

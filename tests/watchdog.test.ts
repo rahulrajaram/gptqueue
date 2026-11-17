@@ -22,7 +22,7 @@ const at = (min: number): string => new Date(T0 + min * 60_000).toISOString();
 const now = (min: number): Date => new Date(T0 + min * 60_000);
 
 const turn = (phase: TurnState["phase"], sinceMin: number, agent = "lead-a"): TurnState =>
-  ({ agent, phase, since: at(sinceMin), reported_at: at(sinceMin), runtime: "codex", session_id: "s-1", turn_id: null });
+  ({ agent, phase, since: at(sinceMin), reported_at: at(sinceMin), runtime: "codex", session_id: "s-1", turn_id: null, source: "hook" });
 const req = (sender: string, recipient: string, task: string, sentMin: number, subject = `subject ${task}`): OutstandingRequest =>
   ({ sender, recipient, task_id: task, sent_at: at(sentMin), subject });
 

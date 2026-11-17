@@ -1,0 +1,135 @@
+/** External turn state (an observer for runtimes without hooks) and the gptqueue-turn-state CLI. */
+import { testRedisUrl, privateRedisEnv } from "./helpers/test-redis.js";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { Redis } from "ioredis";
+import { admitTurnState, applyTurnReport, TurnStateStore, type TurnReport, type TurnState } from "../src/core/turn-state.js";
+import { parseTurnStateArgs } from "../src/core/turn-state-cli.js";
+import { deriveDormancy } from "../src/core/watchdog-dormant.js";
+import { SESSION_KEYS } from "../src/core/keys.js";
+import { assertPrivateTestRedis } from "./helpers/redis-test-utils.js";
+
+const REDIS_URL = testRedisUrl();
+assertPrivateTestRedis(REDIS_URL, "turn-state-external");
+
+const T = (s: number): string => new Date(Date.parse("2030-01-01T00:00:00.000Z") + s * 1000).toISOString();
+const hook = (o: Partial<TurnReport> = {}): TurnReport => ({ phase: "running", at: T(0), runtime: "pi", session_id: "pi-1", ...o });
+const ext = (o: Partial<TurnReport> = {}): TurnReport =>
+  ({ phase: "idle", at: T(0), runtime: "pi", session_id: "external:sentinel", external: { label: "sentinel", ttlSeconds: 900 }, ...o });
+const changed = (r: ReturnType<typeof applyTurnReport>): TurnState => {
+  if (r.kind !== "changed" && r.kind !== "refreshed") throw new Error(`not written: ${r.kind}`);
+  return r.state;
+};
+
+describe("external turn state model", () => {
+  it("records an external report as source external with its label; since is the phase start", () => {
+    const state = changed(applyTurnReport(null, "lead", ext({ at: T(0) }), T(900)));
+    expect(state).toMatchObject({ phase: "idle", since: T(0), reported_at: T(900), source: "external", source_label: "sentinel" });
+  });
+
+  it("never replaces a hook record, however old", () => {
+    const hooked = changed(applyTurnReport(null, "lead", hook({ at: T(0) })));
+    expect(applyTurnReport(hooked, "lead", ext({ at: T(5000) }), T(9000))).toEqual({ kind: "refused", state: hooked });
+  });
+
+  it("is replaced by any later hook report, even one timed before the observer's last look", () => {
+    const observed = changed(applyTurnReport(null, "lead", ext({ at: T(0) }), T(900)));
+    const next = changed(applyTurnReport(observed, "lead", hook({ phase: "running", at: T(600) })));
+    expect(next).toMatchObject({ phase: "running", since: T(600), source: "hook" });
+    expect(next.source_label).toBeUndefined();
+  });
+
+  it("keeps its since when the same phase is reported again, and changes on a new phase", () => {
+    const first = changed(applyTurnReport(null, "lead", ext({ at: T(0) }), T(900)));
+    const again = applyTurnReport(first, "lead", ext({ at: T(600) }), T(1200));
+    expect(again).toEqual({ kind: "refreshed", state: { ...first, reported_at: T(1200) } });
+    expect(changed(applyTurnReport(first, "lead", ext({ phase: "running", at: T(1200) }), T(1200)))).toMatchObject({ phase: "running", since: T(1200) });
+    expect(applyTurnReport(first, "lead", ext({ at: T(0) }), T(100))).toEqual({ kind: "stale" });
+  });
+
+  it.each([
+    ["a bad label", ext({ external: { label: "Sentinel!", ttlSeconds: 900 } })],
+    ["a TTL under a minute", ext({ external: { label: "sentinel", ttlSeconds: 30 } })],
+    ["a TTL over a day", ext({ external: { label: "sentinel", ttlSeconds: 86_401 } })],
+    ["a phase that starts after it was observed", ext({ at: T(1000) })],
+  ])("refuses %s", (_label, r) => {
+    expect(applyTurnReport(null, "lead", r, T(900))).toEqual({ kind: "invalid" });
+  });
+
+  it("reads records written before sources existed as hook records", () => {
+    expect(admitTurnState({ agent: "a", phase: "idle", since: T(0), runtime: "claude", session_id: "s" })).toMatchObject({ source: "hook" });
+    expect(admitTurnState({ agent: "a", phase: "idle", since: T(0), runtime: "claude", session_id: "s", source: "external" })).toBeNull();
+  });
+
+  it("lets the watchdog judge a hookless lead's open work, and names the observer", () => {
+    const observed = changed(applyTurnReport(null, "lead", ext({ at: T(0) }), T(900)));
+    const state = deriveDormancy("lead", "soa", {
+      turn: observed, inbox: null, claim: { kind: "claim", id: "c1", at: T(60), subject: "1 task(s)" }, requests: [],
+    }, new Date(Date.parse(T(2000))));
+    expect(state).toMatchObject({ kind: "dormant", turn: "idle", since: T(60), observed_by: "sentinel" });
+  });
+});
+
+describe("gptqueue-turn-state arguments", () => {
+  const ok = ["--name", "lead", "--state", "idle", "--runtime", "pi", "--source", "sentinel", "--ttl", "900"];
+  it("parses a full command", () => {
+    expect(parseTurnStateArgs([...ok, "--since", "2030-01-01T00:00:00Z"], {})).toEqual({
+      ok: true, args: { name: "lead", phase: "idle", runtime: "pi", label: "sentinel", ttlSeconds: 900, since: "2030-01-01T00:00:00.000Z", redisUrl: "redis://127.0.0.1:6379" },
+    });
+  });
+  it.each([
+    ["no name", ok.slice(2)],
+    ["a bad state", ["--name", "l", "--state", "busy", "--runtime", "pi", "--source", "s", "--ttl", "900"]],
+    ["a bad runtime", ["--name", "l", "--state", "idle", "--runtime", "opencode", "--source", "s", "--ttl", "900"]],
+    ["a bad ttl", ["--name", "l", "--state", "idle", "--runtime", "pi", "--source", "s", "--ttl", "15m"]],
+    ["a bad since", [...ok, "--since", "yesterday"]],
+    ["an unknown flag", [...ok, "--force"]],
+  ])("rejects %s", (_label, argv) => {
+    expect(parseTurnStateArgs(argv, {}).ok).toBe(false);
+  });
+});
+
+describe("external turn state store (Redis)", () => {
+  let redis: Redis;
+  const names: string[] = [];
+  beforeAll(() => { redis = new Redis(REDIS_URL); });
+  afterAll(async () => {
+    if (names.length > 0) await redis.del(...names.map((n) => SESSION_KEYS.turnState(n)));
+    redis.disconnect();
+  });
+  const name = () => { const n = `ts-ext-${randomUUID().slice(0, 8)}`; names.push(n); return n; };
+
+  it("writes with the observer's TTL and refuses to touch a hook record", async () => {
+    const store = new TurnStateStore(redis);
+    const a = name();
+    const now = new Date().toISOString();
+    expect((await store.report(a, ext({ at: now, external: { label: "sentinel", ttlSeconds: 120 } }), now)).kind).toBe("changed");
+    const ttl = await redis.ttl(SESSION_KEYS.turnState(a));
+    expect(ttl).toBeGreaterThan(100);
+    expect(ttl).toBeLessThanOrEqual(120);
+    const b = name();
+    await store.report(b, hook({ at: now }));
+    expect((await store.report(b, ext({ at: now }), now)).kind).toBe("refused");
+    expect((await store.read(b))?.source).toBe("hook");
+  });
+
+  const BIN = join(import.meta.dirname, "..", "bin", "gptqueue-turn-state");
+  const BUILT = existsSync(join(import.meta.dirname, "..", "dist", "core", "turn-state-cli.js"));
+  it.skipIf(!BUILT)("the CLI writes, refuses over a hook record (exit 3) and rejects bad usage (exit 2)", async () => {
+    const env = privateRedisEnv(process.env, REDIS_URL);
+    const lead = name();
+    const run = (args: string[]) => spawnSync(process.execPath, [BIN, ...args, "--redis-url", REDIS_URL], { encoding: "utf8", env });
+    const first = run(["--name", lead, "--state", "idle", "--runtime", "pi", "--source", "sentinel", "--ttl", "900"]);
+    expect(first.status).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({ result: "changed", state: { source: "external", source_label: "sentinel", phase: "idle" } });
+    const hooked = name();
+    await new TurnStateStore(redis).report(hooked, hook({ at: new Date().toISOString() }));
+    const refused = run(["--name", hooked, "--state", "idle", "--runtime", "pi", "--source", "sentinel", "--ttl", "900"]);
+    expect(refused.status).toBe(3);
+    expect(JSON.parse(refused.stdout).result).toBe("refused");
+    expect(run(["--name", lead, "--state", "nap"]).status).toBe(2);
+  });
+});

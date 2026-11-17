@@ -114,6 +114,19 @@ Schema 1 configs keep rules 1-5 unchanged.
   most once per item, and a later episode on the same assignment is not escalated.
 - **Journal line:** a quiet schema-2 pass prints
   `gptqueue watchdog: ok at=<iso> schema=2 leads=N running=R dormant=D quiet=Q uncorrelated=U`.
+- **External turn state** (runtimes without turn hooks): an observer such as a pane watcher reports a
+  lead's phase with
+  `gptqueue-turn-state --name AGENT --state idle|running --runtime pi|codex|claude --source LABEL --ttl SECONDS [--since ISO] [--redis-url URL]`.
+  - It writes the same per-name record the hooks write, marked `source: "external"` with the label, so
+    rule 6 and 7 judge that lead like any other; a reminder's data then carries `idle_observed_by`.
+  - Hooks are authoritative: an external report never replaces a hook record (exit 3, `refused`), and any
+    later hook report replaces an external one.
+  - The record expires after `--ttl` (60 to 86400 s) unless refreshed, so a stopped observer leaves no
+    state behind and the lead reads as having no turn state again.
+  - `--since` is when the phase began (for example, when the pane last changed); default now, never later
+    than now. A repeated report of the same phase keeps the original `since`.
+  - Output is one JSON line `{result, state}`. Exit codes: 0 written, 3 refused, 4 stale (older than the
+    stored record), 2 usage, 1 Redis unavailable.
 - **Not covered:** the watchdog reads only gptqueue's Redis records. Pane content, the foreground command,
   shared job queues and lead state files are outside it; a lead that acknowledged its work and stopped
   without a reply, with nothing else open, is invisible here.
