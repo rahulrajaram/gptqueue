@@ -281,15 +281,23 @@ const socketOwnerPids = async (procRoot: string, inode: string, signal?: AbortSi
     if (await sameUidProcess(procRoot, pid, signal) !== true) continue;
     // Classify the complete argv before touching descriptor tables of unrelated
     // same-user services. Unknown evidence cannot prove a noncandidate.
-    const argv = await readProcessArgv(procRoot, pid, signal);
+    let argv = await readProcessArgv(procRoot, pid, signal);
     if (argv === null) {
       if (await readProcessStat(procRoot, pid, signal) === null) continue;
       throw new Error(`cannot classify live process ${pid}: missing argv`);
     }
     if (argv.length === 0 || !argv[0]) {
-      const exitedStat = await readProcessStat(procRoot, pid, signal);
-      if (exitedStat === null || isExitedState(exitedStat)) continue;
-      throw new Error(`cannot classify process ${pid}: empty argv`);
+      const before = await readProcessStat(procRoot, pid, signal);
+      if (before === null || isExitedState(before)) continue;
+      // A live process can briefly expose an empty cmdline. Retry once and
+      // classify only fresh argv from the same process.
+      argv = await readProcessArgv(procRoot, pid, signal);
+      const after = await readProcessStat(procRoot, pid, signal);
+      if (after === null || isExitedState(after)) continue;
+      if (after.startTicks !== before.startTicks) {
+        throw new Error(`cannot classify process ${pid}: identity changed during argv retry`);
+      }
+      if (!argv?.[0]) throw new Error(`cannot classify process ${pid}: empty argv`);
     }
     if (!isCodexAppServerArgv(argv)) continue;
     const fdDir = join(procRoot, String(pid), "fd");
