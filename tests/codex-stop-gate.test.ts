@@ -57,11 +57,13 @@ describe("Codex Stop gate decisions", () => {
   });
 
   it("blocks once on a failed inbox check, then lets the stop through without claiming idle", () => {
-    const failed = { ok: false } as const;
+    const failed = { ok: false, code: "redis_unavailable", message: "ECONNREFUSED" } as const;
     const first = decideCodexStop(input({ probe: failed }));
-    expect(first.kind === "block" && first.record).toEqual({ reason: "error" });
+    expect(first).toMatchObject({ kind: "block", record: { reason: "error" },
+      reason: expect.stringContaining("redis_unavailable: ECONNREFUSED") });
     const second = decideCodexStop(input({ probe: failed, stopHookActive: true, prior: { reason: "error" } }));
-    expect(second).toMatchObject({ kind: "allow", idle: false });
+    expect(second).toMatchObject({ kind: "allow", idle: false,
+      systemMessage: expect.stringContaining("redis_unavailable: ECONNREFUSED") });
   });
 });
 

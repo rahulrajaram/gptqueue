@@ -14,6 +14,7 @@
  */
 import type { Redis } from "ioredis";
 import { z } from "zod";
+import { probeFailure, type ProbeErrorCode } from "../claude/inbox-probe.js";
 import { InboxEvents } from "../core/inbox-events.js";
 import { SESSION_KEYS } from "../core/keys.js";
 import { CodexSocketClient } from "./codex-socket.js";
@@ -25,7 +26,7 @@ type BlockRecord =
 
 type WakeProbe =
   | Readonly<{ ok: true; messageIds: readonly string[] }>
-  | Readonly<{ ok: false }>;
+  | Readonly<{ ok: false; code: ProbeErrorCode; message: string }>;
 
 export type CodexStopInput = Readonly<{
   agent: string;
@@ -38,7 +39,7 @@ export type CodexStopDecision =
   | Readonly<{ kind: "block"; reason: string; record: BlockRecord }>
   | Readonly<{ kind: "allow"; systemMessage: string | null; idle: boolean }>;
 
-/** How long a block's mail event id is remembered for the block-once rule. */
+/** How long a block's message IDs is remembered for the block-once rule. */
 export const STOP_GATE_TTL_SECONDS = 24 * 60 * 60;
 
 const CONSUME = "Consume with claim_tasks (max_batch up to 16), act on each task, then acknowledge_tasks with the claim_id.";
@@ -48,12 +49,12 @@ export const decideCodexStop = (input: CodexStopInput): CodexStopDecision => {
   const { probe } = input;
   if (!probe.ok) {
     if (input.stopHookActive && input.prior?.reason === "error") {
-      return { kind: "allow", systemMessage: `${who}: inbox check still failing; stopping without inbox confirmation.`, idle: false };
+      return { kind: "allow", systemMessage: `${who}: inbox check still failing (${probe.code}: ${probe.message}); stopping without inbox confirmation.`, idle: false };
     }
     return {
       kind: "block",
       record: { reason: "error" },
-      reason: `${who}: the inbox check FAILED. The inbox state is unknown, not empty. Retry with get_queue_status or claim_tasks, or say that gptqueue is unreachable, then stop.`,
+      reason: `${who}: the inbox check FAILED (${probe.code}: ${probe.message}). The inbox state is unknown, not empty. Retry with get_queue_status or claim_tasks, or say that gptqueue is unreachable, then stop.`,
     };
   }
   const pending = probe.messageIds;
@@ -148,11 +149,12 @@ const gate = async (event: CodexStopEvent, redis: Redis, now: () => Date): Promi
 
   const priorKey = SESSION_KEYS.stopGate("codex", event.session_id);
   const prior = await redis.get(priorKey).then((raw) => parseJson(raw, priorSchema), () => null);
-  // The dispatcher recovers expired claims and then applies this same predicate.
-  // Stop only sees already-unclaimed mail and never acquires a claim itself.
+  // Leave expired claims to the dispatcher's recovery pass. That pass
+  // requeues them before applying this same wake predicate, so quiet claims
+  // stay quiet and eligible claims can wake after the active turn ends.
   const probe = await new InboxEvents(redis).pending(agent).then<WakeProbe, WakeProbe>(
     (messages) => ({ ok: true, messageIds: messages.map(({ id }) => id) }),
-    () => ({ ok: false }),
+    probeFailure,
   );
   const decision = decideCodexStop({ agent, probe, stopHookActive: event.stop_hook_active === true, prior });
   switch (decision.kind) {

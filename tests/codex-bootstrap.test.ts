@@ -188,9 +188,10 @@ describe("get_runtime_status while unbound (WK-6)", () => {
   const retrying: CodexBindingState = { readiness: "unbound_retrying", binding_attempts: 31,
     next_attempt_at: "2026-10-06T05:00:30.000Z", last_attempt_at: "2026-10-06T05:00:00.000Z", last_binding_outcome: "daemon_unavailable" };
   it("reports unbound_retrying with the next attempt time, and nothing once a runtime is bound", () => {
-    const unbound = { status: "ok", agent, activation_ready: false, runtime: null };
+    const unbound = { status: "ok", agent, activation_ready: false, wake_capable: false,
+      wake_unavailable_reason: "runtime_unbound", runtime: null };
     expect(withBindingState(unbound, retrying)).toEqual({ ...unbound, readiness: "unbound_retrying", binding_attempts: 31,
-      next_attempt_at: "2026-10-06T05:00:30.000Z", last_attempt_at: "2026-10-06T05:00:00.000Z", wake_unavailable_reason: "daemon_unavailable", last_binding_outcome: "daemon_unavailable" });
+      next_attempt_at: "2026-10-06T05:00:30.000Z", last_attempt_at: "2026-10-06T05:00:00.000Z", last_binding_outcome: "daemon_unavailable" });
     const bound = { status: "ok", agent, activation_ready: true, runtime: { runtime_id: own } };
     expect(withBindingState(bound, retrying)).toEqual(bound);
     expect(withBindingState(unbound, undefined)).toEqual(unbound);

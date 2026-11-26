@@ -158,8 +158,6 @@ export const withBindingState = (
   // A runtime recorded without a live dispatcher is an incomplete bind, not readiness.
   ? { ...status, readiness: status.readiness === "awaiting_adoption" ? "awaiting_adoption" : status.runtime ? "binding_incomplete" : "unbound_retrying",
     binding_attempts: state.binding_attempts, next_attempt_at: state.next_attempt_at, last_attempt_at: state.last_attempt_at,
-    wake_unavailable_reason: state.last_binding_outcome === "bound" ? status.wake_unavailable_reason
-      : state.last_binding_outcome ?? status.wake_unavailable_reason,
     last_binding_outcome: state.last_binding_outcome }
   : status;
 
