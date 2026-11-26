@@ -6,7 +6,7 @@ import { defaultCodexSocketPath, CodexSocketClient } from "../registered-shell/c
 import { SESSION_KEYS } from "./keys.js";
 import { explicitRedisEndpoint, parseLoadedListResult, type ProcPinRef } from "./retire-thread.js";
 
-const USAGE = "usage: gptqueue inspect-codex-sidecar <pid> <mailbox> --redis-url <url> [--socket <path>]";
+const USAGE = "usage: gptqueue inspect-codex-sidecar <pid> <mailbox> --redis-url <url> [--socket <path>] [--probe-runtime]";
 const LIMIT = 128;
 const TIMEOUT_MS = 20_000;
 const registrySchema = z.object({
@@ -25,9 +25,9 @@ type SidecarReads = Readonly<{
   rpc: (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<Record<string, unknown>>;
 }>;
 
-/** Positively correlate one unbound live sidecar to one exact loaded thread. Reads only. */
+/** Inspect a pinned sidecar, optionally checking exact-thread MCP status. */
 export const inspectCodexSidecar = async (
-  pid: number, mailbox: string, reads: SidecarReads, signal: AbortSignal,
+  pid: number, mailbox: string, reads: SidecarReads, signal: AbortSignal, probeRuntime = false,
 ) => {
   const { redis } = reads;
   const owner = async () => {
@@ -67,15 +67,16 @@ export const inspectCodexSidecar = async (
     const cursors = new Set<string>();
     do {
       signal.throwIfAborted();
-      const page = parseLoadedListResult(await reads.rpc("thread/loaded/list",
-        { limit: 32, ...(cursor === null ? {} : { cursor }) }, signal), 32);
+      const raw = await reads.rpc("thread/loaded/list",
+        { limit: 32, ...(cursor === null ? {} : { cursor }) }, signal);
+      const page = parseLoadedListResult(raw, 32);
       if (typeof page === "string") throw new Error(page);
       for (const id of page.ids) {
         if (ids.has(id) || !id) throw new Error("duplicate or invalid loaded thread ID");
         ids.add(id);
       }
       if (ids.size > LIMIT) throw new Error("loaded thread inventory exceeds limit");
-      if (page.complete) return [...ids].sort();
+      if (page.complete || raw.nextCursor === null) return [...ids].sort();
       cursor = page.cursor;
       if (!cursor || cursors.has(cursor) || cursors.size >= LIMIT) throw new Error("loaded thread inventory is incomplete");
       cursors.add(cursor);
@@ -92,13 +93,30 @@ export const inspectCodexSidecar = async (
 
   const before = await owner();
   const initialIds = await threadIds();
-  const matches: string[] = [];
+  const candidates: string[] = [];
   for (const threadId of initialIds) {
     signal.throwIfAborted();
     const response = await reads.rpc("thread/read", { threadId, includeTurns: false }, signal);
     const thread = threadSchema.parse(response.thread ?? response);
     if (thread.id !== threadId || !isAbsolute(thread.cwd)) throw new Error("thread identity or working directory disagrees");
-    if (resolve(thread.cwd) !== before.cwd) continue;
+    if (resolve(thread.cwd) === before.cwd) candidates.push(threadId);
+  }
+  const verifyOwner = async () => {
+    if (JSON.stringify(await threadIds()) !== JSON.stringify(initialIds) ||
+        JSON.stringify(await owner()) !== JSON.stringify(before)) {
+      throw new Error("sidecar ownership or loaded inventory changed during inspection");
+    }
+    signal.throwIfAborted();
+  };
+  const identity = { mailbox, pid, daemon_pid: reads.daemonPid, start_ticks: before.startTicks,
+    pid_namespace: before.pidNamespace, working_directory: before.cwd };
+  if (!probeRuntime) {
+    await verifyOwner();
+    return { ...identity, status: "unverified", candidate_thread_ids: candidates,
+      reason: "runtime_probe_not_requested" } as const;
+  }
+  const matches: string[] = [];
+  for (const threadId of candidates) {
     const status = await threadStatus(threadId);
     if (status.agent !== mailbox) continue;
     if (status.runtime !== null) throw new Error("thread's sidecar already reports a runtime binding");
@@ -114,15 +132,42 @@ export const inspectCodexSidecar = async (
     }
   }
   const current = await threadStatus(threadId);
-  if (current.agent !== mailbox || current.runtime !== null ||
-      JSON.stringify(await threadIds()) !== JSON.stringify(initialIds) ||
-      JSON.stringify(await owner()) !== JSON.stringify(before)) {
-    throw new Error("sidecar ownership or loaded inventory changed during inspection");
+  if (current.agent !== mailbox || current.runtime !== null) {
+    throw new Error("exact thread runtime status changed during inspection");
   }
-  signal.throwIfAborted();
-  return { status: "mapped", thread_id: threadId, mailbox, pid, daemon_pid: reads.daemonPid,
-    start_ticks: before.startTicks, pid_namespace: before.pidNamespace, working_directory: before.cwd,
+  await verifyOwner();
+  return { ...identity, status: "mapped", thread_id: threadId,
     evidence: ["exact_thread_runtime_status", "unique_exclusive_live_mailbox_session", "pinned_daemon_child"] } as const;
+};
+
+export const parseInspectCodexSidecarArgs = (argv: readonly string[]) => {
+  const positional: string[] = [];
+  const options = new Map<string, string>();
+  let probeRuntime = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--probe-runtime") {
+      if (probeRuntime) return null;
+      probeRuntime = true;
+    } else if (arg === "--redis-url" || arg === "--socket") {
+      const value = argv[++i];
+      if (!value || value.startsWith("--") || options.has(arg)) return null;
+      options.set(arg, value);
+    } else if (arg.startsWith("-")) {
+      return null;
+    } else {
+      positional.push(arg);
+    }
+  }
+  const [pidArg, mailbox] = positional;
+  const redisUrl = options.get("--redis-url");
+  const socketArg = options.get("--socket");
+  const pid = Number(pidArg);
+  if (positional.length !== 2 || !pidArg || !/^\d+$/.test(pidArg) || !Number.isSafeInteger(pid) || pid <= 0 ||
+      !mailbox || !redisUrl || !explicitRedisEndpoint(redisUrl) || (socketArg !== undefined && !isAbsolute(socketArg))) {
+    return null;
+  }
+  return { pid, mailbox, redisUrl, socketArg, probeRuntime };
 };
 
 export const inspectCodexSidecarMain = async (argv: readonly string[]): Promise<number> => {
@@ -130,14 +175,12 @@ export const inspectCodexSidecarMain = async (argv: readonly string[]): Promise<
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
-  const [pidArg, mailbox, redisFlag, redisUrl, socketFlag, socketArg, ...extra] = argv;
-  const pid = Number(pidArg);
-  if (!pidArg || !/^\d+$/.test(pidArg) || !Number.isSafeInteger(pid) || pid <= 0 || !mailbox ||
-      mailbox.startsWith("--") || redisFlag !== "--redis-url" || !redisUrl || !explicitRedisEndpoint(redisUrl) ||
-      (socketFlag !== undefined && (socketFlag !== "--socket" || !socketArg || !isAbsolute(socketArg))) || extra.length) {
+  const parsed = parseInspectCodexSidecarArgs(argv);
+  if (!parsed) {
     process.stderr.write(`${USAGE}\n`);
     return 2;
   }
+  const { pid, mailbox, redisUrl, socketArg, probeRuntime } = parsed;
   const socket = socketArg ?? defaultCodexSocketPath();
   const signal = AbortSignal.timeout(TIMEOUT_MS);
   const redis = new Redis(redisUrl, { connectTimeout: 2000, commandTimeout: 4000,
@@ -151,7 +194,7 @@ export const inspectCodexSidecarMain = async (argv: readonly string[]): Promise<
       redis, daemonPid: daemon.pid,
       pin: (target, abortSignal) => readProcessPin("/proc", target, abortSignal),
       rpc: (method, params, abortSignal) => client.requestOnGeneration(method, params, abortSignal, generation),
-    }, signal);
+    }, signal, probeRuntime);
     await assertDaemonIdentity(daemon, { signal });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
