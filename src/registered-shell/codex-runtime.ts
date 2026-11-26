@@ -247,6 +247,9 @@ export const createCodexRuntime = async (
       // `notLoaded` (no attached TUI) still runs turns headless through the daemon;
       // delivery continues and presence reports it via describe().
       if (lookup.kind === "unsupported") return { status: "ambiguous" };
+      // A Stop continuation is part of the original native turn. Its active
+      // state fences every follow-up, including for messages surfaced by Stop.
+      // Once it ends, any still-unclaimed mail can follow the normal retry.
       if (lookup.busy || statusType === "active") { await subscribe(abortSignal); return { status: "busy" }; }
       if (seen.has(request.operation_id) || request.recover_only) return { status: "ambiguous" };
       // The native thread can reconnect to a different claim inbox after startup.

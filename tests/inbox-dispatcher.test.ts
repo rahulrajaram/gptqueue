@@ -6,6 +6,8 @@ import { MailboxStore } from "../src/core/mailbox-store.js";
 import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { TaskClaimStore } from "../src/core/task-claim-store.js";
 import { startInboxDispatcher } from "../src/registered-shell/inbox-dispatcher.js";
+import { createCodexRuntime, type CodexNotification, type CodexRpcClient } from "../src/registered-shell/codex-runtime.js";
+import { runCodexStop } from "../src/registered-shell/codex-stop-gate.js";
 import { createPiRuntime, type PiRuntimeHost } from "../src/registered-shell/pi-runtime.js";
 import type { RuntimeAdapter, RuntimeBinding } from "../src/registered-shell/runtime.js";
 
@@ -354,6 +356,80 @@ describe("inbox dispatcher", () => {
     expect(at[1]! - idleAt).toBeLessThan(1_000);
     await dispatcher.close();
     expect(unsubscribed).toBe(1);
+  });
+
+  it.each([0, 1, 2])("starts one Codex follow-up after a busy burst with %i idle hints", async (hintCount) => {
+    const agent = `dispatcher-${randomUUID()}`;
+    const sender = `sender-${randomUUID()}`;
+    owned.add(agent);
+    owned.add(sender);
+    const target = binding(randomUUID());
+    const mapping = SESSION_KEYS.runtimeMailbox("codex", target.runtime_id);
+    const listeners = new Set<(message: CodexNotification) => void>();
+    const starts: string[] = [];
+    let phase: "active" | "idle" = "active";
+    let resumed = false;
+    const client: CodexRpcClient = {
+      close: async () => {},
+      onNotification(listener) { listeners.add(listener); return () => { listeners.delete(listener); }; },
+      async request(method, params) {
+        switch (method) {
+          case "thread/read":
+            return { thread: { id: target.runtime_id, cwd: target.working_directory,
+              status: { type: starts.length ? "active" : phase } } };
+          case "thread/turns/list":
+            return { data: [{ id: "original", status: phase === "active" ? "inProgress" : "completed" },
+              ...(starts.length ? [{ id: "follow-up", status: "inProgress" }] : [])], nextCursor: null };
+          case "thread/items/list":
+            return { data: params.turnId === "follow-up" ? [{ turnId: "follow-up",
+              item: { type: "userMessage", clientId: starts[0] } }] : [], nextCursor: null };
+          case "thread/resume":
+            resumed = true;
+            return { thread: { id: target.runtime_id } };
+          case "turn/start":
+            starts.push(String(params.clientUserMessageId));
+            return { turn: { id: "follow-up" } };
+          default: throw new Error(`unexpected fake RPC ${method}`);
+        }
+      },
+    };
+    await redis.set(mapping, JSON.stringify({ agent, working_directory: target.working_directory }));
+    const mailbox = new MailboxStore(redis, redis);
+    const claims = new TaskClaimStore(redis);
+    const runtime = await createCodexRuntime(target, { client });
+    const dispatcher = await startInboxDispatcher(redis, agent, runtime, { intervalMs: 25, maxBackoffMs: 100 });
+    live.push({ agent, dispatcher });
+    try {
+      const first = task(agent, sender);
+      const second = task(agent, sender);
+      await mailbox.send(first);
+      await eventually(async () => resumed);
+      await mailbox.send(second);
+      expect(JSON.parse(await runCodexStop({ session_id: target.runtime_id }, redis)).decision).toBe("block");
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      expect(starts).toHaveLength(0);
+      phase = "idle";
+      const hints = ["turn/completed", "thread/status/changed"].slice(0, hintCount);
+      for (const method of hints) {
+        for (const notify of listeners) notify({ method, params: { threadId: target.runtime_id, status: { type: "idle" } } });
+      }
+      await eventually(async () => starts.length === 1);
+      const activation = JSON.parse((await redis.get(`gptq:activation:${agent}`))!);
+      expect(activation.message_ids).toEqual([first.id, second.id]);
+      expect(await redis.llen(SESSION_KEYS.queue(agent))).toBe(2);
+      const held = await claims.claim({ actor_id: agent, session_id: "session", max_batch: 2,
+        ttl_seconds: 30, now: new Date().toISOString() });
+      if (!held.ok || !held.claim) throw new Error("the follow-up could not claim its queued work");
+      expect(held.claim.tasks.map((raw) => JSON.parse(raw).id)).toEqual([first.id, second.id]);
+      await mailbox.send({ ...task(sender, agent), type: "result", payload: { content: "done", in_reply_to: first.id } });
+      expect(await claims.acknowledge({ actor_id: agent, session_id: "session", claim_id: held.claim.claim_id }))
+        .toEqual({ ok: true, acknowledged: 2 });
+      await eventually(async () => await redis.get(`gptq:activation:${agent}`) === null);
+      expect(starts).toHaveLength(1);
+      expect(await redis.llen(SESSION_KEYS.queue(sender))).toBe(1);
+    } finally {
+      await redis.del(mapping, SESSION_KEYS.stopGate("codex", target.runtime_id));
+    }
   });
 
   it("surfaces a typed diagnostic when a live foreign owner fences the dispatcher", async () => {

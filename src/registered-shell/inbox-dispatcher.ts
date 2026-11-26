@@ -158,6 +158,14 @@ export const startInboxDispatcher = async (
     if (!record) {
       record = createRecord(pendingIds, 1);
       if (!await save(record)) return;
+    } else if (record.state === "pending") {
+      const recordedIds = record.message_ids;
+      if (pendingIds.length !== recordedIds.length || pendingIds.some((id) => !recordedIds.includes(id))) {
+        // No native start was accepted. Fold busy-period arrivals into the
+        // same attempt before freezing the operation for recovery.
+        record = createRecord(pendingIds, record.attempt, record.round_start ?? 1);
+        if (!await save(record)) return;
+      }
     }
     if (Date.now() < retryAt) return;
     const recovery = record.state !== "pending";

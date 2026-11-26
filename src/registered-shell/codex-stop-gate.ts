@@ -5,7 +5,7 @@
  * - an unbound thread (no runtime-mailbox mapping) exits at once with `{}`;
  * - a Redis failure while resolving the binding fails open with `{}`, because
  *   blocking would hit every thread on the daemon, gptqueue-bound or not;
- * - for a bound thread with pending mail it blocks once per new mail event.
+ * - for a bound thread with wake-eligible mail it blocks once per new set of message IDs.
  *   Codex then continues the same turn with the reason as a new prompt, and the
  *   next Stop carries stop_hook_active=true (probe-verified on 0.159.0). Mail
  *   that arrives meanwhile blocks again; otherwise the stop is allowed with a
@@ -14,22 +14,28 @@
  */
 import type { Redis } from "ioredis";
 import { z } from "zod";
-import { probeInbox, type ProbeResult } from "../claude/inbox-probe.js";
+import { InboxEvents } from "../core/inbox-events.js";
 import { SESSION_KEYS } from "../core/keys.js";
 import { CodexSocketClient } from "./codex-socket.js";
 import { TurnStateStore } from "../core/turn-state.js";
 
-export type PriorBlock = Readonly<{ reason: "mail" | "error"; event_id: string | null }> | null;
+type BlockRecord =
+  | Readonly<{ reason: "mail"; message_ids: readonly string[] }>
+  | Readonly<{ reason: "error" }>;
+
+type WakeProbe =
+  | Readonly<{ ok: true; messageIds: readonly string[] }>
+  | Readonly<{ ok: false }>;
 
 export type CodexStopInput = Readonly<{
   agent: string;
-  probe: ProbeResult;
+  probe: WakeProbe;
   stopHookActive: boolean;
-  prior: PriorBlock;
+  prior: BlockRecord | null;
 }>;
 
 export type CodexStopDecision =
-  | Readonly<{ kind: "block"; reason: string; record: Exclude<PriorBlock, null> }>
+  | Readonly<{ kind: "block"; reason: string; record: BlockRecord }>
   | Readonly<{ kind: "allow"; systemMessage: string | null; idle: boolean }>;
 
 /** How long a block's mail event id is remembered for the block-once rule. */
@@ -42,33 +48,32 @@ export const decideCodexStop = (input: CodexStopInput): CodexStopDecision => {
   const { probe } = input;
   if (!probe.ok) {
     if (input.stopHookActive && input.prior?.reason === "error") {
-      return { kind: "allow", systemMessage: `${who}: inbox check still failing (${probe.code}); stopping without inbox confirmation.`, idle: false };
+      return { kind: "allow", systemMessage: `${who}: inbox check still failing; stopping without inbox confirmation.`, idle: false };
     }
     return {
       kind: "block",
-      record: { reason: "error", event_id: null },
-      reason: `${who}: the inbox check FAILED (${probe.code}: ${probe.message}). The inbox state is unknown, not empty. Retry with get_queue_status or claim_tasks, or say that gptqueue is unreachable, then stop.`,
+      record: { reason: "error" },
+      reason: `${who}: the inbox check FAILED. The inbox state is unknown, not empty. Retry with get_queue_status or claim_tasks, or say that gptqueue is unreachable, then stop.`,
     };
   }
-  const c = probe.counts;
-  // This hook cannot attribute claims to the thread's own sidecar session, so
-  // only unclaimed and expired-claim mail gates the stop.
-  const pending = c.unclaimed + c.expired_by_others;
-  if (pending === 0) return { kind: "allow", systemMessage: null, idle: true };
-  const newMail = input.prior === null || input.prior.reason !== "mail" || c.latest_event_id !== input.prior.event_id;
-  if (input.stopHookActive && !newMail) {
-    return { kind: "allow", systemMessage: `${who} still has ${pending} pending message(s); not re-blocking (no new mail since the last reminder).`, idle: true };
+  const pending = probe.messageIds;
+  if (pending.length === 0) return { kind: "allow", systemMessage: null, idle: true };
+  const previous = input.prior?.reason === "mail" ? input.prior.message_ids : [];
+  if (input.stopHookActive && pending.every((id) => previous.includes(id))) {
+    return { kind: "allow", systemMessage: `${who} still has ${pending.length} pending message(s); not re-blocking (no new eligible mail since the last reminder).`, idle: true };
   }
-  const expired = c.expired_by_others > 0 ? ` and ${c.expired_by_others} in expired claims (claim_tasks recovers them)` : "";
   return {
     kind: "block",
-    record: { reason: "mail", event_id: c.latest_event_id },
-    reason: `${who}: ${c.unclaimed} unclaimed message(s)${expired}. ${CONSUME} If none need action now, say so and stop.`,
+    record: { reason: "mail", message_ids: pending },
+    reason: `${who}: ${pending.length} unclaimed wake-eligible message(s). ${CONSUME} If none need action now, say so and stop.`,
   };
 };
 
 const mappingSchema = z.object({ agent: z.string().min(1), working_directory: z.string() }).passthrough();
-const priorSchema = z.object({ reason: z.enum(["mail", "error"]), event_id: z.string().nullable() });
+const priorSchema = z.discriminatedUnion("reason", [
+  z.object({ reason: z.literal("mail"), message_ids: z.array(z.string()) }),
+  z.object({ reason: z.literal("error") }),
+]);
 
 const parseJson = <T>(raw: string | null, schema: z.ZodType<T>): T | null => {
   if (raw === null) return null;
@@ -143,7 +148,13 @@ const gate = async (event: CodexStopEvent, redis: Redis, now: () => Date): Promi
 
   const priorKey = SESSION_KEYS.stopGate("codex", event.session_id);
   const prior = await redis.get(priorKey).then((raw) => parseJson(raw, priorSchema), () => null);
-  const decision = decideCodexStop({ agent, probe: await probeInbox(redis, agent, null), stopHookActive: event.stop_hook_active === true, prior });
+  // The dispatcher recovers expired claims and then applies this same predicate.
+  // Stop only sees already-unclaimed mail and never acquires a claim itself.
+  const probe = await new InboxEvents(redis).pending(agent).then<WakeProbe, WakeProbe>(
+    (messages) => ({ ok: true, messageIds: messages.map(({ id }) => id) }),
+    () => ({ ok: false }),
+  );
+  const decision = decideCodexStop({ agent, probe, stopHookActive: event.stop_hook_active === true, prior });
   switch (decision.kind) {
     case "block":
       try {

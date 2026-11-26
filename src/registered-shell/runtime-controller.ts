@@ -81,6 +81,8 @@ export const createRuntimeController = (
     const running = !!dispatcher && !closed;
     return {
       status: "ok", agent: client.agentName, activation_ready: running,
+      wake_capable: running,
+      ...(!running ? { wake_unavailable_reason: binding ? "dispatcher_not_running" : "runtime_unbound" } : {}),
       // Reported separately: continuity can be pending while no dispatcher runs on any name.
       dispatcher: running ? "on" : "off",
       ...(continuity && !running ? { readiness: "awaiting_adoption" } : {}),

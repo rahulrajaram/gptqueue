@@ -17,16 +17,15 @@ import { recordRunning } from "../src/registered-shell/codex-hook.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { TurnStateStore } from "../src/core/turn-state.js";
-import { probeClient, type ProbeResult } from "../src/claude/inbox-probe.js";
+import { probeClient } from "../src/claude/inbox-probe.js";
 import { assertPrivateTestRedis } from "./helpers/redis-test-utils.js";
 
 const REDIS_URL = testRedisUrl();
 assertPrivateTestRedis(REDIS_URL, "codex-stop-gate");
 
-const counts = (unclaimed: number, latest: string | null = "1-0", expired = 0): ProbeResult =>
-  ({ ok: true, counts: { unclaimed, claimed_by_session: null, claimed_by_others: 0, expired_by_others: expired, latest_event_id: latest } });
+const eligible = (...messageIds: string[]): CodexStopInput["probe"] => ({ ok: true, messageIds });
 const input = (overrides: Partial<CodexStopInput> = {}): CodexStopInput =>
-  ({ agent: "lead-a", probe: counts(0), stopHookActive: false, prior: null, ...overrides });
+  ({ agent: "lead-a", probe: eligible(), stopHookActive: false, prior: null, ...overrides });
 
 describe("Codex Stop gate decisions", () => {
   it("allows an empty inbox and records idle", () => {
@@ -34,21 +33,17 @@ describe("Codex Stop gate decisions", () => {
   });
 
   it("blocks pending mail once, naming the agent and the obligation", () => {
-    const decision = decideCodexStop(input({ probe: counts(2, "7-0") }));
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b") }));
     expect(decision.kind).toBe("block");
     if (decision.kind !== "block") return;
-    expect(decision.record).toEqual({ reason: "mail", event_id: "7-0" });
+    expect(decision.record).toEqual({ reason: "mail", message_ids: ["task-a", "task-b"] });
     expect(decision.reason).toContain('"lead-a"');
     expect(decision.reason).toContain("2 unclaimed");
     expect(decision.reason).toContain("claim_tasks");
   });
 
-  it("gates on expired claims too", () => {
-    expect(decideCodexStop(input({ probe: counts(0, "3-0", 1) })).kind).toBe("block");
-  });
-
   it("does not re-block a continued turn when no new mail arrived (no spin trap)", () => {
-    const decision = decideCodexStop(input({ probe: counts(2, "7-0"), stopHookActive: true, prior: { reason: "mail", event_id: "7-0" } }));
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b"), stopHookActive: true, prior: { reason: "mail", message_ids: ["task-a", "task-b"] } }));
     expect(decision.kind).toBe("allow");
     if (decision.kind === "allow") {
       expect(decision.systemMessage).toContain("not re-blocking");
@@ -57,15 +52,15 @@ describe("Codex Stop gate decisions", () => {
   });
 
   it("blocks again when new mail arrived during the continued turn", () => {
-    const decision = decideCodexStop(input({ probe: counts(3, "9-0"), stopHookActive: true, prior: { reason: "mail", event_id: "7-0" } }));
-    expect(decision.kind === "block" && decision.record.event_id).toBe("9-0");
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b", "task-c"), stopHookActive: true, prior: { reason: "mail", message_ids: ["task-a", "task-b"] } }));
+    expect(decision.kind === "block" && decision.record).toEqual({ reason: "mail", message_ids: ["task-a", "task-b", "task-c"] });
   });
 
   it("blocks once on a failed inbox check, then lets the stop through without claiming idle", () => {
-    const failed: ProbeResult = { ok: false, code: "redis_unavailable", message: "connection refused" } as ProbeResult;
+    const failed = { ok: false } as const;
     const first = decideCodexStop(input({ probe: failed }));
-    expect(first.kind === "block" && first.record).toEqual({ reason: "error", event_id: null });
-    const second = decideCodexStop(input({ probe: failed, stopHookActive: true, prior: { reason: "error", event_id: null } }));
+    expect(first.kind === "block" && first.record).toEqual({ reason: "error" });
+    const second = decideCodexStop(input({ probe: failed, stopHookActive: true, prior: { reason: "error" } }));
     expect(second).toMatchObject({ kind: "allow", idle: false });
   });
 });
@@ -184,6 +179,15 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     expect(again.decision).toBe("block");
   });
 
+  it("keeps quiet mail claimable without blocking Stop", async () => {
+    const { name, thread } = await boundThread();
+    const client = clients.at(-1)!;
+    await client.sendMessage({ id: randomUUID(), from: "tester", to: name, timestamp: new Date().toISOString(),
+      type: "status", payload: { content: "quiet" } });
+    expect(await runCodexStop({ session_id: thread }, redis)).toBe("{}");
+    expect(await redis.llen(SESSION_KEYS.queue(name))).toBe(1);
+  });
+
   it("allows an empty inbox with {} and records idle", async () => {
     const { name, thread } = await boundThread();
     expect(await runCodexStop({ session_id: thread }, redis)).toBe("{}");
@@ -299,7 +303,7 @@ describe("Codex Stop gate end-to-end deadline (S1)", () => {
     let disconnected = false;
     const fake = {
       get: (key: string) => slow(key.startsWith("gptq:runtime-mailbox:") ? JSON.stringify({ agent: "lead-slow", working_directory: "/w" }) : null),
-      eval: () => slow([0, "", [], []]),
+      lrange: () => slow([]),
       set: () => slow("OK"),
       del: () => slow(1),
       disconnect: () => { disconnected = true; },
