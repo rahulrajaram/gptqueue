@@ -1,13 +1,15 @@
 #!/usr/bin/env node
-// Public gptqueue dispatcher. Single command today: retire-thread (retire ONE
-// idle Codex daemon thread). The command implementations live in dist/; this
+// Public gptqueue dispatcher. The command implementations live in dist/; this
 // file only dispatches argv and maps the outcome to the process exit code.
+import { inspectCodexSidecarMain } from "../dist/core/inspect-codex-sidecar.js";
 import { GPTQUEUE_USAGE, retireThreadMain } from "../dist/core/retire-thread.js";
 
 const [command, ...rest] = process.argv.slice(2);
 
-if (command === "retire-thread") {
-  retireThreadMain(rest).then(
+const run = command === "retire-thread" ? retireThreadMain
+  : command === "inspect-codex-sidecar" ? inspectCodexSidecarMain : null;
+if (run) {
+  run(rest).then(
     (code) => { process.exit(code); },
     (error) => {
       process.stderr.write(`${JSON.stringify({ error: "internal_error", message: error instanceof Error ? error.message : String(error) })}\n`);

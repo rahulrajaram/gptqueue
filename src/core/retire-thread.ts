@@ -60,7 +60,7 @@ const MAX_TIMEOUT_MS = 300_000;
 const PREFLIGHT_TIMEOUT_MS = 20_000;
 const ARCHIVE_TIMEOUT_MS = 60_000;
 
-const explicitRedisEndpoint = (value: string): boolean => {
+export const explicitRedisEndpoint = (value: string): boolean => {
   try {
     if (parseRedisSocketUrl(value)) return true;
     // Require an authority in the supplied spelling, never URL/default recovery.
@@ -114,7 +114,8 @@ export const GPTQUEUE_USAGE = [
   "usage: gptqueue <command> [options]",
   "",
   "commands:",
-  "  retire-thread    retire one idle Codex daemon thread (run `gptqueue retire-thread --help`)",
+  "  retire-thread          retire one idle Codex daemon thread",
+  "  inspect-codex-sidecar  map an unbound sidecar PID and mailbox to its loaded thread",
 ].join("\n");
 
 // ---------------------------------------------------------------- arg parsing
