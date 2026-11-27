@@ -1,6 +1,6 @@
 import { resolve, isAbsolute } from "node:path";
 import { z } from "zod";
-import { createOpenCodePlugin, type OpenCodeNativeClient } from "../opencode-plugin-factory.js";
+import { createOpenCodePlugin, OpenCodeSessionLookupError, type OpenCodeNativeClient } from "../opencode-plugin-factory.js";
 import { parseRedisSocketUrl } from "../../core/redis-socket-url.js";
 import { createOpenCodeV2RuntimePort, type OpenCodeV2SessionApi } from "./runtime-port.js";
 
@@ -20,7 +20,6 @@ export interface OpenCodeV2Context {
   readonly location: { directory: string };
   readonly options: Readonly<Record<string, unknown>>;
   readonly session: OpenCodeV2SessionApi & {
-    list(input: { directory: string; limit: number }): Promise<unknown>;
     hook(name: "context", handler: (input: { sessionID: string; system: string[] }) => Promise<void>): Promise<unknown>;
   };
   readonly event: {
@@ -62,17 +61,34 @@ const unsupportedWake = async (): Promise<never> => {
 
 export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Promise<void>> => {
   const redisUrl = redisEndpoint(ctx.options.redisUrl);
-  const wakeSessionIds = z.array(z.string().regex(/^ses_[a-zA-Z0-9]+$/u)).max(BOOTSTRAP_LIMIT)
-    .parse(ctx.options.wakeSessionIds ?? []);
-  if (wakeSessionIds.length && ctx.app?.version !== "2.4.2") {
-    throw new Error("GPTQueue OpenCode V2 native wake requires the qualified 2.4.2 host");
+  const enrollment = z.array(z.string().regex(/^ses_[a-zA-Z0-9]+$/u)).max(BOOTSTRAP_LIMIT)
+    .safeParse(ctx.options.wakeSessionIds ?? []);
+  const wakeSessionIds = enrollment.success && (!enrollment.data.length || ctx.app?.version === "2.4.2") ? enrollment.data : [];
+  if (!enrollment.success || (enrollment.data.length && !wakeSessionIds.length)) {
+    console.error(`[gptqueue] OpenCode V2 wake disabled; using tools only: ${!enrollment.success ? "malformed wakeSessionIds" : "native wake requires the qualified 2.4.2 host"}`);
   }
+  const probeBudget = (value: unknown, fallback: number) => z.number().int().min(1).max(5_000).catch(fallback).parse(value);
+  const idleProbeMs = probeBudget(ctx.options.wakeIdleProbeMs, 250);
+  const idleReprobeMs = Math.max(idleProbeMs, probeBudget(ctx.options.wakeIdleReprobeMs, 1_000));
+  const interruptedUntil = new Map<string, number>();
   if (!isAbsolute(ctx.location.directory)) throw new Error(CONTEXT_SCOPE);
   const directory = resolve(ctx.location.directory);
   const readSession = async (sessionID: string, signal?: AbortSignal) => {
-    const session = nativeSession.parse(await ctx.session.get({ sessionID }, { signal }));
+    let raw: unknown;
+    try { raw = await ctx.session.get({ sessionID }, { signal }); }
+    catch (error) {
+      const failure = error as { name?: string; _tag?: string; status?: number; statusCode?: number; response?: { status?: number } } | undefined;
+      if (failure?.name === "NotFoundError" || failure?._tag === "Session.NotFoundError" ||
+        failure?.status === 404 || failure?.statusCode === 404 || failure?.response?.status === 404) {
+        throw new OpenCodeSessionLookupError("native session not found");
+      }
+      throw error;
+    }
+    const parsed = nativeSession.safeParse(raw);
+    if (!parsed.success) throw new OpenCodeSessionLookupError("invalid native session record");
+    const session = parsed.data;
     if (session.id !== sessionID || !isAbsolute(session.location.directory) || resolve(session.location.directory) !== directory) {
-      throw new Error(CONTEXT_SCOPE);
+      throw new OpenCodeSessionLookupError(CONTEXT_SCOPE);
     }
     return { id: session.id, directory };
   };
@@ -81,8 +97,6 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     get: (options) => readSession(options.path.id, options.signal),
     // Historical sessions are not auto-enrolled at cutover. Only exact explicit
     // IDs bootstrap; tools and context hooks continue to bind other sessions on demand.
-    list: async () => (await Promise.all(wakeSessionIds.map((id) => readSession(id).catch(() => undefined))))
-      .filter((entry) => entry !== undefined),
     status: unsupportedWake,
     messages: unsupportedWake,
     promptAsync: unsupportedWake,
@@ -90,11 +104,12 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   const hooks = createOpenCodePlugin({ client, directory }, {
     redisUrl,
     bootstrapLimit: BOOTSTRAP_LIMIT,
+    bootstrapSessionIds: wakeSessionIds,
     activationUnavailableReason: ({ sessionID }) => wakeSessionIds.includes(sessionID) ? undefined : "v2_wake_not_enabled",
     runtimePort: (_client, identity) => createOpenCodeV2RuntimePort(ctx.session, identity, async (signal) => {
       const session = await readSession(identity.sessionID, signal);
       return { runtime_id: session.id, working_directory: session.directory };
-    }),
+    }, { idleProbeMs, idleReprobeMs, interruptedUntil: () => interruptedUntil.get(identity.sessionID) ?? 0 }),
   });
   const stop = new AbortController();
   let disposal: Promise<void> | undefined;
@@ -115,12 +130,12 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
       const session = await readSession(event.sessionID, stop.signal).catch(() => undefined);
       if (session) await hooks["experimental.chat.system.transform"]({ sessionID: session.id }, event);
     });
-    const eventTypes = ["session.created", "session.deleted", "session.execution.succeeded",
-      "session.execution.failed", "session.execution.interrupted"] as const;
+    const eventTypes = ["session.created", "session.deleted", ...(wakeSessionIds.length ? ["session.execution.succeeded",
+      "session.execution.failed", "session.execution.interrupted"] : [])];
     const events = ctx.event.subscribe({ types: [...eventTypes], signal: stop.signal });
     void (async () => {
       const schema = z.object({
-        type: z.enum(eventTypes),
+        type: z.string(),
         data: z.object({ sessionID: z.string().min(1) }),
       });
       for await (const raw of events) {
@@ -128,13 +143,19 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
         const event = schema.safeParse(raw);
         if (!event.success) continue;
         const id = event.data.data.sessionID;
-        if (event.data.type === "session.created") {
-          const session = await readSession(id, stop.signal).catch(() => undefined);
-          if (session) await hooks["chat.message"]({ sessionID: session.id });
-        } else if (event.data.type === "session.deleted") {
-          await hooks.event({ event: { type: "session.deleted", properties: { info: { id, directory } } } });
-        } else {
-          await hooks.event({ event: { type: "session.idle", properties: { sessionID: id } } });
+        try {
+          if (event.data.type === "session.created") {
+            await hooks["chat.message"]({ sessionID: id });
+          } else if (event.data.type === "session.deleted") {
+            interruptedUntil.delete(id);
+            await hooks.event({ event: { type: "session.deleted", properties: { info: { id, directory } } } });
+          } else if (wakeSessionIds.includes(id) && event.data.type === "session.execution.interrupted") {
+            interruptedUntil.set(id, Date.now() + 60_000);
+          } else if (wakeSessionIds.includes(id) && ["session.execution.succeeded", "session.execution.failed"].includes(event.data.type)) {
+            await hooks.event({ event: { type: "session.idle", properties: { sessionID: id } } });
+          }
+        } catch (error) {
+          console.error(`[gptqueue] OpenCode V2 ${event.data.type} handler failed for ${JSON.stringify(id)}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     })().catch(() => undefined).finally(async () => {

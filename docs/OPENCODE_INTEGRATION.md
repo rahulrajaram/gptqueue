@@ -56,8 +56,17 @@ OpenCode 2.4.2 returns the original durable admission when the same ID is
 replayed, including a pending admission across restart. Recovery reuses that
 ID and verifies the returned session, ID, and text; it never invents a new
 ID to retry an uncertain submission. The legacy adapter keeps its existing
-history-only recovery. Completed, failed, and interrupted execution events
-wake a deferred dispatcher; polling remains the fallback.
+history-only recovery. Accepted admissions are observed without re-admission;
+only submitting or ambiguous operations replay the exact ID. Completed and
+failed execution events wake a deferred dispatcher. A user interrupt defers
+wake for 60 seconds; polling remains the fallback.
+
+Idle observation uses a 250 ms probe followed by one 1,000 ms re-probe before
+reporting busy. Configure `wakeIdleProbeMs` and `wakeIdleReprobeMs` in the
+options (positive integer milliseconds, at most 5,000; invalid values use
+the defaults). The re-probe budget is at least the first probe budget.
+Malformed enrollment or an unqualified host version logs a warning and loads
+tools only. A missing or invalid `redisUrl` still prevents loading.
 
 OpenCode resolves configuration before calling setup. For the same package,
 project configuration replaces the global **options object** on 2.4.2;
@@ -71,7 +80,8 @@ their backends. If an enrolled plugin's event subscription ends, it closes all
 owned backends and requires a reload. A tools-only plugin logs the lost stream
 and retains on-demand tools until reload; deletion events are missed meanwhile.
 
-To stop wake, set `wakeSessionIds: []` in the effective options and reload
+To stop wake, set `wakeSessionIds: []` in the global entry and in **every
+project override** for this package, then reload
 through the host owner. To remove the tools too, remove the V2 entry and reload.
 Configuration edits alone do not stop an already loaded dispatcher. An input
 already admitted to the native queue survives plugin rollback: inspect that

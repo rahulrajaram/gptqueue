@@ -144,6 +144,7 @@ export const createOpenCodeRuntime = async (
         }
       }
       if (request.recover_only) {
+        if (request.recovery_state === "accepted") return { status: "queued" };
         if (!port.recoverPrompt) return { status: "ambiguous" };
         try {
           await withDeadline((inner) => port.recoverPrompt!({

@@ -4,7 +4,10 @@ import { testRedisUrl } from "./helpers/test-redis.js";
 import { createOpenCodePlugin } from "../src/registered-shell/opencode-plugin-factory.js";
 import { setupOpenCodeV2, type OpenCodeV2Context } from "../src/registered-shell/opencode-v2/index.js";
 
-vi.mock("../src/registered-shell/opencode-plugin-factory.js");
+vi.mock("../src/registered-shell/opencode-plugin-factory.js", async (original) => ({
+  ...await original<typeof import("../src/registered-shell/opencode-plugin-factory.js")>(),
+  createOpenCodePlugin: vi.fn(),
+}));
 
 const directory = "/owned/project";
 const redisUrl = "redis://owned.invalid:6379/0";
@@ -46,7 +49,6 @@ const fakeHost = (options: OpenCodeV2Context["options"] = { redisUrl }) => {
     options,
     session: {
       get,
-      list: vi.fn().mockResolvedValue({ data: [exact, sibling] }),
       hook: vi.fn(),
       context: vi.fn().mockResolvedValue([]),
       wait: vi.fn().mockResolvedValue(undefined),
@@ -87,7 +89,7 @@ describe("OpenCode V2 setup", () => {
     const dispose = await setupOpenCodeV2(host.ctx);
     try {
       const [input] = vi.mocked(createOpenCodePlugin).mock.calls[0]!;
-      expect(await input.client.session.list!({ query: { directory } })).toEqual([]);
+      expect(input.client.session.list).toBeUndefined();
       const [tool] = host.tools;
       expect(tool?.name).toBe("gptqueue_test");
       const signal = new AbortController().signal;
@@ -100,7 +102,7 @@ describe("OpenCode V2 setup", () => {
         await expect(tool!.execute({}, { sessionID, signal })).rejects.toThrow(/plugin location/);
       }
       expect(hooks.tool.gptqueue_test.execute).toHaveBeenCalledTimes(1);
-      expect(hooks["chat.message"]).not.toHaveBeenCalled();
+      expect(hooks["chat.message"]).toHaveBeenCalledWith({ sessionID: sibling.id });
     } finally {
       await dispose();
     }
@@ -117,7 +119,7 @@ describe("OpenCode V2 setup", () => {
       if (typeof options!.activationUnavailableReason === "function") {
         expect(options!.activationUnavailableReason({ sessionID: exact.id, directory })).toBe("v2_wake_not_enabled");
       }
-      expect(subscription.types).toContain("session.execution.succeeded");
+      expect(subscription.types).toEqual(["session.created", "session.deleted"]);
       for (const stub of [input.client.session.status, input.client.session.messages, input.client.session.promptAsync]) {
         await expect(Reflect.apply(stub, undefined, [])).rejects.toThrow(/native wake is unqualified/);
       }
@@ -136,7 +138,8 @@ describe("OpenCode V2 setup", () => {
     const dispose = await setupOpenCodeV2(host.ctx);
     try {
       const [input, options] = vi.mocked(createOpenCodePlugin).mock.calls[0]!;
-      expect(await input.client.session.list!({})).toEqual([{ id: exact.id, directory }]);
+      expect(input.client.session.list).toBeUndefined();
+      expect(options!.bootstrapSessionIds).toEqual([exact.id]);
       if (typeof options!.activationUnavailableReason !== "function") throw new Error("missing wake gate");
       expect(options!.activationUnavailableReason({ sessionID: exact.id, directory })).toBeUndefined();
       for (const sessionID of ["ses_old", "ses_child"]) {
@@ -145,24 +148,33 @@ describe("OpenCode V2 setup", () => {
     } finally { await dispose(); }
   });
 
-  it("does not bootstrap IDs from another location or missing native sessions", async () => {
+  it("rejects lookup of IDs from another location or mismatched native records", async () => {
     const host = fakeHost({ redisUrl, wakeSessionIds: [sibling.id, "ses_missing"] });
     const dispose = await setupOpenCodeV2(host.ctx);
     try {
       const [input] = vi.mocked(createOpenCodePlugin).mock.calls[0]!;
-      expect(await input.client.session.list!({})).toEqual([]);
+      for (const id of [sibling.id, "ses_missing"]) {
+        await expect(input.client.session.get({ path: { id } })).rejects.toThrow(/plugin location/);
+      }
     } finally { await dispose(); }
   });
 
-  it.each(["2.4.1", "2.4.3", "unknown"])("refuses native wake on unqualified host %s", async (version) => {
+  it.each(["2.4.1", "2.4.3", "unknown"])("keeps tools only on unqualified host %s", async (version) => {
     const host = fakeHost({ redisUrl, wakeSessionIds: [exact.id] });
-    await expect(setupOpenCodeV2({ ...host.ctx, app: { version } })).rejects.toThrow(/qualified 2.4.2/);
-    expect(createOpenCodePlugin).not.toHaveBeenCalled();
+    const dispose = await setupOpenCodeV2({ ...host.ctx, app: { version } });
+    expect(vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.bootstrapSessionIds).toEqual([]);
+    expect(host.tools.length).toBeGreaterThan(0);
+    expect(host.subscribe.mock.calls[0]![0].types).toEqual(["session.created", "session.deleted"]);
+    await dispose();
   });
 
-  it.each([true, "ses_exact", [""], ["../other"]])("rejects malformed wake enrollment %j", async (wakeSessionIds) => {
-    await expect(setupOpenCodeV2(fakeHost({ redisUrl, wakeSessionIds }).ctx)).rejects.toThrow();
-    expect(createOpenCodePlugin).not.toHaveBeenCalled();
+  it.each([true, "ses_exact", [""], ["../other"], [exact.id, "bad"], Array.from({ length: 33 }, (_, i) => `ses_${i}`)]
+    .map((wakeSessionIds) => ({ wakeSessionIds })))("keeps tools only for malformed wake enrollment %j", async ({ wakeSessionIds }) => {
+    const host = fakeHost({ redisUrl, wakeSessionIds });
+    const dispose = await setupOpenCodeV2(host.ctx);
+    expect(vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.bootstrapSessionIds).toEqual([]);
+    expect(host.tools.length).toBeGreaterThan(0);
+    await dispose();
   });
 
   it("uses only host-resolved options and never overlays environment wake settings", async () => {
@@ -170,7 +182,7 @@ describe("OpenCode V2 setup", () => {
     const dispose = await setupOpenCodeV2(fakeHost({ redisUrl }).ctx);
     try {
       const [input] = vi.mocked(createOpenCodePlugin).mock.calls[0]!;
-      expect(await input.client.session.list!({})).toEqual([]);
+      expect(input.client.session.list).toBeUndefined();
     } finally { await dispose(); vi.unstubAllEnvs(); }
   });
 
@@ -187,8 +199,26 @@ describe("OpenCode V2 setup", () => {
     } finally { await dispose(); log.mockRestore(); }
   });
 
-  it("maps terminal execution events to a dispatcher wake", async () => {
-    const host = fakeHost();
+  it("continues consuming after a session.created handler rejects", async () => {
+    const host = fakeHost({ redisUrl, wakeSessionIds: [exact.id] });
+    hooks["chat.message"].mockRejectedValueOnce(new Error("Redis loading"));
+    host.ctx.event.subscribe = async function* ({ signal }) {
+      yield { type: "session.created", data: { sessionID: exact.id } };
+      yield { type: "session.deleted", data: { sessionID: exact.id } };
+      if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    };
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dispose = await setupOpenCodeV2(host.ctx);
+    try {
+      await vi.waitFor(() => expect(hooks.event).toHaveBeenCalledTimes(1));
+      expect(hooks.dispose).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("Redis loading"));
+      await host.tools[0]!.execute({ value: "still usable" }, { sessionID: exact.id, signal: new AbortController().signal });
+    } finally { await dispose(); log.mockRestore(); }
+  });
+
+  it("maps success and failure to idle but backs off after a user interrupt", async () => {
+    const host = fakeHost({ redisUrl, wakeSessionIds: [exact.id] });
     host.ctx.event.subscribe = async function* ({ signal }) {
       yield { type: "session.execution.succeeded", data: { sessionID: exact.id } };
       yield { type: "session.execution.failed", data: { sessionID: exact.id } };
@@ -197,8 +227,12 @@ describe("OpenCode V2 setup", () => {
     };
     const dispose = await setupOpenCodeV2(host.ctx);
     try {
-      await vi.waitFor(() => expect(hooks.event).toHaveBeenCalledTimes(3));
+      await vi.waitFor(() => expect(hooks.event).toHaveBeenCalledTimes(2));
       expect(hooks.event).toHaveBeenCalledWith({ event: { type: "session.idle", properties: { sessionID: exact.id } } });
+      const [input, options] = vi.mocked(createOpenCodePlugin).mock.calls[0]!;
+      const port = await options!.runtimePort!(input.client, { sessionID: exact.id, directory });
+      expect(await port.status(new AbortController().signal)).toBe("busy");
+      expect(host.ctx.session.wait).not.toHaveBeenCalled();
     } finally { await dispose(); }
   });
 });

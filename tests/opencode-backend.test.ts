@@ -126,13 +126,13 @@ describe("OpenCode backend", () => {
     const port = portFor(sessionID);
     const backend = await createOpenCodeBackend(
       { sessionID, directory },
-      { redisUrl: REDIS_URL, runtimePort: port, activationUnavailableReason: "v2_native_wake_unqualified" },
+      { redisUrl: REDIS_URL, runtimePort: port, activationUnavailableReason: "v2_wake_not_enabled" },
     );
     try {
       expect(payload(await backend.callTool("get_runtime_status", {}))).toMatchObject({
         activation_ready: false,
         activation_state: "unsupported",
-        activation_error_code: "v2_native_wake_unqualified",
+        activation_error_code: "v2_wake_not_enabled",
       });
       expect(await redis.exists(SESSION_KEYS.runtimeBinding(name))).toBe(0);
       expect(port.promptAsync).not.toHaveBeenCalled();

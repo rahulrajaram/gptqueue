@@ -23,7 +23,6 @@ const fixture = () => {
     } },
     session: {
       get: vi.fn(async ({ sessionID }) => ({ id: sessionID, location: { directory } })),
-      list: vi.fn(async () => ({ data: ids.map((id) => ({ id, location: { directory } })) })),
       hook: vi.fn(), context: vi.fn().mockResolvedValue([]), wait: vi.fn().mockResolvedValue(undefined),
       prompt: vi.fn(async (input) => {
         if (!admissions.has(input.id)) {
@@ -42,6 +41,37 @@ const fixture = () => {
 };
 
 describe("OpenCode V2 backend enrollment", () => {
+  it("retries transient enrollment lookup failure without another host event", async () => {
+    const host = fixture();
+    vi.mocked(host.ctx.session.get).mockRejectedValueOnce(new Error("host temporarily unavailable"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const redis = new Redis(testRedisUrl());
+    const dispose = await setupOpenCodeV2(host.ctx);
+    try {
+      const key = SESSION_KEYS.runtimeBinding(`gptqueue-opencode-${host.ids[0]}`);
+      await vi.waitFor(async () => expect(await redis.get(key)).not.toBeNull(), { timeout: 4_000 });
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("host temporarily unavailable"));
+    } finally { await dispose(); await redis.quit(); log.mockRestore(); }
+  });
+
+  it("logs each permanent enrollment rejection and never binds a fallback directory", async () => {
+    const host = fixture();
+    vi.mocked(host.ctx.session.get).mockImplementation(async ({ sessionID }) => {
+      if (sessionID === host.ids[0]) throw Object.assign(new Error("missing"), { status: 404 });
+      return { id: sessionID, location: { directory: "/other" } };
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const redis = new Redis(testRedisUrl());
+    const dispose = await setupOpenCodeV2({ ...host.ctx, options: { redisUrl: testRedisUrl(), wakeSessionIds: host.ids } });
+    try {
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("load-time session binding incomplete")));
+      for (const id of host.ids) {
+        expect(log.mock.calls.some(([line]) => String(line).includes(id!) && String(line).includes("dropped:"))).toBe(true);
+        expect(await redis.get(SESSION_KEYS.runtimeBinding(`gptqueue-opencode-${id}`))).toBeNull();
+      }
+    } finally { await dispose(); await redis.quit(); log.mockRestore(); }
+  });
+
   it("keeps old sessions and children tools-only and releases selected ownership on disposal", async () => {
     const host = fixture();
     const redis = new Redis(testRedisUrl());
@@ -54,7 +84,6 @@ describe("OpenCode V2 backend enrollment", () => {
         expect(status).toMatchObject({ activation_ready: false, activation_error_code: "v2_wake_not_enabled" });
         expect(await redis.get(SESSION_KEYS.runtimeBinding(status.agent))).toBeNull();
       }
-      expect(host.ctx.session.list).not.toHaveBeenCalled();
     } finally { await dispose(); }
     try {
       expect(await redis.get(SESSION_KEYS.runtimeBinding(`gptqueue-opencode-${host.ids[0]}`))).toBeNull();
@@ -96,5 +125,32 @@ describe("OpenCode V2 backend enrollment", () => {
       expect(await host.call("gptqueue_acknowledge_tasks", host.ids[0]!, { claim_id: claim.claim_id }))
         .toMatchObject({ acknowledged: 1 });
     } finally { await dispose(); await sender.unregister(); await sender.shutdown(); }
+  });
+
+  it("observes an accepted queued wake over multiple busy ticks without re-admission", async () => {
+    const host = fixture();
+    const redis = new Redis(testRedisUrl());
+    const sender = new RedisClient(null, testRedisUrl());
+    vi.mocked(host.ctx.session.prompt).mockImplementation(async (input) => ({
+      ...input, type: "user", payload: { text: input.text },
+    }));
+    const dispose = await setupOpenCodeV2(host.ctx);
+    try {
+      const recipient = await host.call("gptqueue_get_runtime_status", host.ids[0]!);
+      await sender.register("both", `test-ocwake-${randomUUID()}`);
+      expect(await sender.sendMessage({ id: randomUUID(), from: sender.agentName!, to: recipient.agent,
+        type: "task", timestamp: new Date().toISOString(), payload: { content: "queued while busy" } })).toBe(true);
+      await vi.waitFor(() => expect(host.ctx.session.prompt).toHaveBeenCalledTimes(1));
+      const history = vi.mocked(host.ctx.session.context);
+      const count = history.mock.calls.length;
+      history.mockRejectedValueOnce(new Error("temporary observation failure"));
+      vi.mocked(host.ctx.session.wait).mockImplementation(async (_input, options) => new Promise((_, reject) => {
+        options!.signal!.addEventListener("abort", () => reject(new Error("busy")), { once: true });
+      }));
+      await vi.waitFor(() => expect(history.mock.calls.length).toBeGreaterThanOrEqual(count + 4), { timeout: 6_000 });
+      expect(host.ctx.session.prompt).toHaveBeenCalledTimes(1);
+      const record = JSON.parse((await redis.get(SESSION_KEYS.activation(recipient.agent)))!);
+      expect(record.state).toBe("accepted");
+    } finally { await dispose(); await sender.unregister(); await sender.shutdown(); await redis.quit(); }
   });
 });

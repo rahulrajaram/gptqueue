@@ -180,7 +180,9 @@ export const startInboxDispatcher = async (
     let outcome: Awaited<ReturnType<RuntimeAdapter["activate"]>>;
     try {
       outcome = await adapter.activate({ operation_id: record.operation_id,
-        prompt: inboxPrompt(agent, record.operation_id, adapter.binding.client), recover_only: recovery }, stop.signal);
+        prompt: inboxPrompt(agent, record.operation_id, adapter.binding.client), recover_only: recovery,
+        ...(awaitsSettlement(record.state) ? { recovery_state: record.state as "submitting" | "accepted" | "ambiguous" } : {}),
+      }, stop.signal);
     } catch {
       clearInterval(heartbeat);
       if (stop.signal.aborted) return;
@@ -229,6 +231,8 @@ export const startInboxDispatcher = async (
         return;
       }
       case "ambiguous":
+        // An observation failure cannot undo a confirmed native admission.
+        if (record.state === "accepted") return;
         await save(enter(record, "ambiguous"));
         if (record.state !== "ambiguous") await trace("activation_failed", record, "native_delivery_ambiguous");
         return;

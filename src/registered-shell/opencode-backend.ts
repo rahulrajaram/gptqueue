@@ -22,7 +22,7 @@ import { GptQueueError } from "../mcp-server/errors.js";
 import { isExplicitWorker } from "../claude/worker-mode.js";
 import { HEADLESS_WORKER_MESSAGE } from "./worker-shell.js";
 
-export type OpenCodeActivationUnavailableReason = "v2_native_wake_unqualified" | "v2_wake_not_enabled";
+export type OpenCodeActivationUnavailableReason = "v2_wake_not_enabled";
 
 export type OpenCodeBackendOptions = Readonly<{
   redisUrl: string;

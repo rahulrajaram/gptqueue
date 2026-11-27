@@ -10,7 +10,8 @@ export interface OpenCodeV2SessionApi {
     options?: { signal?: AbortSignal }): Promise<unknown>;
 }
 
-const contextMessages = z.array(z.object({ id: z.string().min(1), type: z.string(), text: z.string().optional() }));
+const contextMessages = z.array(z.unknown());
+const userMessage = z.object({ id: z.string().min(1), type: z.literal("user"), text: z.string() });
 const admission = z.object({
   id: z.string(), sessionID: z.string(), type: z.literal("user"),
   payload: z.object({ text: z.string() }), delivery: z.literal("queue"),
@@ -20,7 +21,26 @@ export const createOpenCodeV2RuntimePort = (
   session: OpenCodeV2SessionApi,
   identity: Readonly<{ sessionID: string; directory: string }>,
   readIdentity: OpenCodeRuntimePort["readIdentity"],
+  options: Readonly<{ idleProbeMs?: number; idleReprobeMs?: number; interruptedUntil?: () => number }> = {},
 ): OpenCodeRuntimePort => {
+  let contextFailureLogged = false;
+  const logContextFailure = () => {
+    if (contextFailureLogged) return;
+    contextFailureLogged = true;
+    console.error(`[gptqueue] OpenCode V2 session ${JSON.stringify(identity.sessionID)} returned malformed context`);
+  };
+  const probeIdle = async (signal: AbortSignal, budget: number): Promise<boolean> => {
+    const timeout = AbortSignal.timeout(budget);
+    try {
+      await session.wait({ sessionID: identity.sessionID }, { signal: AbortSignal.any([signal, timeout]) });
+      signal.throwIfAborted();
+      return true;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (timeout.aborted) return false;
+      throw error;
+    }
+  };
   const admit: OpenCodeRuntimePort["promptAsync"] = async (prompt, signal) => {
     signal.throwIfAborted();
     const result = admission.parse(await session.prompt({
@@ -34,26 +54,24 @@ export const createOpenCodeV2RuntimePort = (
     readIdentity,
     status: async (signal: AbortSignal) => {
       signal.throwIfAborted();
-      // wait is an observation, not a prompt. A short local timeout means busy;
-      // host failures and caller cancellation must remain unavailable.
-      const timeout = AbortSignal.timeout(50);
-      const probe = AbortSignal.any([signal, timeout]);
-      try {
-        await session.wait({ sessionID: identity.sessionID }, { signal: probe });
-        signal.throwIfAborted();
-        return "idle" as const;
-      } catch (error) {
-        signal.throwIfAborted();
-        if (timeout.aborted) return "busy" as const;
-        throw error;
-      }
+      if (Date.now() < (options.interruptedUntil?.() ?? 0)) return "busy" as const;
+      // A loaded idle host gets one longer observation before busy backoff.
+      return await probeIdle(signal, options.idleProbeMs ?? 250) ||
+        await probeIdle(signal, options.idleReprobeMs ?? 1_000) ? "idle" as const : "busy" as const;
     },
-    history: async (signal: AbortSignal) => contextMessages.parse(
-      await session.context({ sessionID: identity.sessionID }, { signal }),
-    ).flatMap((message) => message.type === "user" && message.text !== undefined ? [{
-      info: { id: message.id, role: "user", sessionID: identity.sessionID },
-      parts: [{ type: "text", text: message.text }],
-    }] : []),
+    history: async (signal: AbortSignal) => {
+      const parsed = contextMessages.safeParse(await session.context({ sessionID: identity.sessionID }, { signal }));
+      if (!parsed.success) { logContextFailure(); throw new Error("OpenCode V2 context is not an array"); }
+      return parsed.data.flatMap((item) => {
+        const message = userMessage.safeParse(item);
+        if (!message.success) {
+          if (item !== null && typeof item === "object" && "type" in item && item.type === "user") logContextFailure();
+          return [];
+        }
+        return [{ info: { id: message.data.id, role: "user", sessionID: identity.sessionID },
+          parts: [{ type: "text", text: message.data.text }] }];
+      });
+    },
     promptAsync: admit,
     // 2.4.2 replays the original durable admission for this ID, pending or delivered.
     // It rejects an ID belonging to a different session. Never generate a new ID here.
