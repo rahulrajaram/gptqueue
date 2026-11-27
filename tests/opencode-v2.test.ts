@@ -102,10 +102,28 @@ describe("OpenCode V2 setup", () => {
         await expect(tool!.execute({}, { sessionID, signal })).rejects.toThrow(/plugin location/);
       }
       expect(hooks.tool.gptqueue_test.execute).toHaveBeenCalledTimes(1);
-      expect(hooks["chat.message"]).toHaveBeenCalledWith({ sessionID: sibling.id });
+      expect(hooks["chat.message"]).not.toHaveBeenCalled();
     } finally {
       await dispose();
     }
+  });
+
+  it("silently skips session.created outside the plugin directory", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dispose = await setupOpenCodeV2(fakeHost().ctx);
+    try {
+      await vi.waitFor(() => expect(hooks.event).toHaveBeenCalledTimes(1));
+      expect(hooks["chat.message"]).not.toHaveBeenCalled();
+      expect(log).not.toHaveBeenCalled();
+    } finally { await dispose(); log.mockRestore(); }
+  });
+
+  it.each([undefined, 2, 0, 101, "2"])("configures accepted idle ticks from %j", async (wakeAcceptedIdleTicks) => {
+    const dispose = await setupOpenCodeV2(fakeHost({ redisUrl, wakeAcceptedIdleTicks }).ctx);
+    try {
+      expect(vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.runtimeOptions)
+        .toMatchObject({ acceptedIdleTicks: wakeAcceptedIdleTicks === 2 ? 2 : 3 });
+    } finally { await dispose(); }
   });
 
   it("defaults to tools only and forwards deletion and disposal to the session owner", async () => {

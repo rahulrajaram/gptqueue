@@ -38,6 +38,8 @@ export interface OpenCodeRuntimePort {
 
 export interface OpenCodeRuntimeOptions {
   readonly timeoutMs?: number;
+  /** Consecutive idle observations before one exact-ID replay of a missing accepted wake. */
+  readonly acceptedIdleTicks?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -112,28 +114,39 @@ export const createOpenCodeRuntime = async (
 
   let closed = false;
   let closeResult: Promise<void> | undefined;
+  const acceptedIdleTicks = options.acceptedIdleTicks ?? 3;
+  let observation = { operationId: "", idleTicks: 0, replayed: false };
   return {
     binding,
     // A turn ending wakes the dispatcher instead of waiting out backoff.
     ...(port.onIdle ? { onIdle: (listener: () => void) => port.onIdle!(() => { if (!closed) listener(); }) } : {}),
     activate: async (request: ActivationRequest, signal: AbortSignal): Promise<ActivationOutcome> => {
       if (closed || signal.aborted) return { status: "unavailable" };
+      if (observation.operationId !== request.operation_id) {
+        observation = { operationId: request.operation_id, idleTicks: 0, replayed: false };
+      }
       let identity: Awaited<ReturnType<OpenCodeRuntimePort["readIdentity"]>>;
       try {
         identity = await withDeadline((inner) => port.readIdentity(inner), signal, timeoutMs);
       } catch {
+        observation = { ...observation, idleTicks: 0 };
         return { status: "unavailable" };
       }
-      if (!identityMatches(binding, identity)) return { status: "unavailable" };
+      if (!identityMatches(binding, identity)) {
+        observation = { ...observation, idleTicks: 0 };
+        return { status: "unavailable" };
+      }
 
       let history: readonly OpenCodeHistoryEntry[];
       try {
         history = await withDeadline((inner) => port.history(inner), signal, timeoutMs);
       } catch {
+        observation = { ...observation, idleTicks: 0 };
         return { status: "ambiguous" };
       }
       const existing = history.find((entry) => entryContains(entry, request.operation_id, binding.runtime_id));
       if (existing) {
+        observation = { ...observation, idleTicks: 0 };
         try {
           const status = await withDeadline((inner) => port.status(inner), signal, timeoutMs);
           return status === "busy" || status === "retry"
@@ -144,7 +157,19 @@ export const createOpenCodeRuntime = async (
         }
       }
       if (request.recover_only) {
-        if (request.recovery_state === "accepted") return { status: "queued" };
+        if (request.recovery_state === "accepted") {
+          if (!port.recoverPrompt || observation.replayed) return { status: "queued" };
+          try {
+            const status = await withDeadline((inner) => port.status(inner), signal, timeoutMs);
+            observation = { ...observation, idleTicks: status === "idle" ? observation.idleTicks + 1 : 0 };
+          } catch {
+            observation = { ...observation, idleTicks: 0 };
+            return { status: "queued" };
+          }
+          if (observation.idleTicks < acceptedIdleTicks) return { status: "queued" };
+          // Only one replay per operation, even if its response is lost again.
+          observation = { ...observation, replayed: true };
+        }
         if (!port.recoverPrompt) return { status: "ambiguous" };
         try {
           await withDeadline((inner) => port.recoverPrompt!({

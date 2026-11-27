@@ -56,8 +56,12 @@ OpenCode 2.4.2 returns the original durable admission when the same ID is
 replayed, including a pending admission across restart. Recovery reuses that
 ID and verifies the returned session, ID, and text; it never invents a new
 ID to retry an uncertain submission. The legacy adapter keeps its existing
-history-only recovery. Accepted admissions are observed without re-admission;
-only submitting or ambiguous operations replay the exact ID. Completed and
+history-only recovery. Accepted admissions normally observe only. If an accepted
+ID is absent from context and the session is idle for three consecutive ticks,
+the adapter replays that exact ID once per operation per loaded runtime. Configure
+`wakeAcceptedIdleTicks` (integer 1–100, default 3) to change this threshold.
+Busy sessions and failed observations reset the count. Submitting or ambiguous
+operations also replay the exact ID. Completed and
 failed execution events wake a deferred dispatcher. A user interrupt defers
 wake for 60 seconds; polling remains the fallback.
 

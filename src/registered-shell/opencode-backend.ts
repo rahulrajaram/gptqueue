@@ -69,6 +69,7 @@ const cleanup = async (
   server: ReturnType<typeof createBoundMcpServer> | undefined,
   client: Client | undefined,
   sessionRegistered: boolean,
+  keepRedisOpen = false,
 ): Promise<void> => {
   const failures: unknown[] = [];
   if (dispatcher) {
@@ -83,7 +84,9 @@ const cleanup = async (
   if (sessionRegistered) {
     try { await redis.closeCurrentSession(); } catch (error) { failures.push(error); }
   }
-  try { await redis.shutdown(); } catch (error) { failures.push(error); }
+  if (!keepRedisOpen) {
+    try { await redis.shutdown(); } catch (error) { failures.push(error); }
+  }
   if (failures.length > 0) throw new AggregateError(failures, "OpenCode backend cleanup failed");
 };
 
@@ -117,6 +120,8 @@ export const createOpenCodeBackend = async (
   let activationErrorCode: string | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let closeResult: Promise<void> | undefined;
+  let localCleanup: Promise<void> | undefined;
+  let sessionClosed = false;
 
   try {
     await redis.register(
@@ -209,9 +214,25 @@ export const createOpenCodeBackend = async (
         stopping.abort();
         if (retryTimer) clearTimeout(retryTimer);
         // Dispatchers never close the shared adapter; the backend always does.
-        closeResult ??= cleanup(redis, dispatcher, server, boundClient, sessionRegistered)
-          .finally(async () => { await createdRuntime.close(); })
-          .finally(() => shutdown.abort());
+        closeResult ??= (async () => {
+          // Local transports/runtime stop once. Preserve the Redis connection
+          // and exact session identity until server-side retirement succeeds.
+          localCleanup ??= cleanup(redis, dispatcher, server, boundClient, false, true)
+            .finally(async () => { await createdRuntime.close(); })
+            .finally(() => shutdown.abort());
+          try {
+            await localCleanup;
+          } finally {
+            if (!sessionClosed) {
+              await redis.closeCurrentSession();
+              sessionClosed = true;
+            }
+            await redis.shutdown();
+          }
+        })().catch((error: unknown) => {
+          closeResult = undefined;
+          throw error;
+        });
         return closeResult;
       },
     });

@@ -12,6 +12,7 @@ import { opencodeAgentName } from "../src/registered-shell/opencode-backend.js";
 import { MailboxStore } from "../src/core/mailbox-store.js";
 import { Redis } from "ioredis";
 import { randomUUID } from "node:crypto";
+import { RedisClient } from "../src/mcp-server/redis-client.js";
 
 const identity = { sessionID: `ses-plugin-${Date.now()}`, directory: "/workspace" };
 const TEST_REDIS_URL = testRedisUrl();
@@ -26,6 +27,33 @@ const native = (_port: OpenCodeRuntimePort): OpenCodeNativeClient => ({
 });
 
 describe("OpenCode plugin frontend", () => {
+  it("bounds deleted-session cleanup retries and retries retained cleanup on disposal", async () => {
+    const sessionID = `ses-delete-${randomUUID()}`;
+    const port: OpenCodeRuntimePort = {
+      readIdentity: async () => ({ runtime_id: sessionID, working_directory: identity.directory }),
+      status: async () => "idle", history: async () => [], promptAsync: async () => undefined,
+    };
+    const plugin = createOpenCodePlugin(clientInput(native(port)), {
+      redisUrl: TEST_REDIS_URL, runtimePort: async () => port,
+      deferredRetryMs: 2, dispatcherOptions: { intervalMs: 60_000 },
+    });
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const event = { type: "session.deleted", properties: { info: { id: sessionID, directory: identity.directory } } };
+    let close: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      await plugin.event({ event: { ...event, type: "session.created" } });
+      close = vi.spyOn(RedisClient.prototype, "closeCurrentSession").mockRejectedValue(new Error("Redis unavailable"));
+      await expect(plugin.event({ event })).rejects.toThrow("Redis unavailable");
+      await vi.waitFor(() => expect(log).toHaveBeenCalledWith(expect.stringContaining("cleanup failed after 5 attempts")));
+      expect(close).toHaveBeenCalledTimes(6);
+      expect(plugin.deferredSessions()).toEqual([]);
+      close.mockRestore();
+      close = vi.spyOn(RedisClient.prototype, "closeCurrentSession");
+      await plugin.dispose();
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally { close?.mockRestore(); await plugin.dispose(); log.mockRestore(); }
+  });
+
   it("keeps a created session through idle and retires only on deletion", async () => {
     const port: OpenCodeRuntimePort = {
       readIdentity: vi.fn(async () => ({ runtime_id: identity.sessionID, working_directory: identity.directory, epoch: "epoch" })),

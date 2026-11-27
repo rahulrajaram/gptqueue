@@ -88,15 +88,52 @@ describe("OpenCode V2 native port", () => {
     expect(host.session.prompt.mock.calls.map(([input]) => input.id)).toEqual([nativeMessageId("operation"), nativeMessageId("operation")]);
   });
 
-  it("only observes an accepted activation whose delivered ID was compacted away", async () => {
+  it("re-admits a compacted accepted activation once after three consecutive idle ticks", async () => {
     const host = fake();
     host.session.context.mockResolvedValue([{ type: "compaction", status: "completed", summary: "owned summary" }]);
     const runtime = await createOpenCodeRuntime(binding, host.port());
-    for (let tick = 0; tick < 4; tick++) {
+    const accepted = { ...request, recover_only: true, recovery_state: "accepted" as const };
+    for (let tick = 0; tick < 2; tick++) {
+      expect(await runtime.activate(accepted, signal())).toEqual({ status: "queued" });
+    }
+    expect(host.session.prompt).not.toHaveBeenCalled();
+    for (let tick = 0; tick < 5; tick++) {
       expect(await runtime.activate({ ...request, recover_only: true, recovery_state: "accepted" }, signal())).toEqual({ status: "queued" });
     }
-    expect(host.session.context).toHaveBeenCalledTimes(4);
+    expect(host.session.prompt).toHaveBeenCalledExactlyOnceWith({ sessionID: identity.sessionID,
+      id: nativeMessageId(request.operation_id), text: "GPTQueue activation operation: operation\nclaim your inbox", delivery: "queue" },
+    { signal: expect.any(AbortSignal) });
+  });
+
+  it("requires consecutive idle ticks and honours a configurable accepted threshold", async () => {
+    const host = fake();
+    const port = host.port();
+    const status = vi.fn().mockResolvedValue("idle");
+    const runtime = await createOpenCodeRuntime(binding, { ...port, status }, { acceptedIdleTicks: 2 });
+    const accepted = { ...request, recover_only: true, recovery_state: "accepted" as const };
+    await runtime.activate(accepted, signal());
+    status.mockResolvedValueOnce("busy");
+    await runtime.activate(accepted, signal());
+    await runtime.activate(accepted, signal());
+    host.session.context.mockRejectedValueOnce(new Error("observation lost"));
+    await runtime.activate(accepted, signal());
+    await runtime.activate(accepted, signal());
+    status.mockRejectedValueOnce(new Error("status lost"));
+    await runtime.activate(accepted, signal());
+    await runtime.activate(accepted, signal());
     expect(host.session.prompt).not.toHaveBeenCalled();
+    await runtime.activate(accepted, signal());
+    expect(host.session.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not repeatedly replay an accepted wake after another response loss", async () => {
+    const host = fake();
+    host.session.prompt.mockRejectedValue(new Error("response lost"));
+    const runtime = await createOpenCodeRuntime(binding, host.port(), { acceptedIdleTicks: 1 });
+    const accepted = { ...request, recover_only: true, recovery_state: "accepted" as const };
+    expect(await runtime.activate(accepted, signal())).toEqual({ status: "ambiguous" });
+    for (let i = 0; i < 4; i++) expect(await runtime.activate(accepted, signal())).toEqual({ status: "queued" });
+    expect(host.session.prompt).toHaveBeenCalledTimes(1);
   });
 
   it("reconciles delivered messages from exact native context without re-admission", async () => {

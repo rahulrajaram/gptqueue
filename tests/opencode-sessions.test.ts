@@ -212,4 +212,22 @@ describe("OpenCodeSessionOwner", () => {
       "requires"
     );
   });
+
+  it("retains failed cleanup of a late backend for a later close", async () => {
+    let resolveBackend!: (value: OpenCodeSessionBackend) => void;
+    const openingBackend = new Promise<OpenCodeSessionBackend>((resolve) => { resolveBackend = resolve; });
+    const value = backend("late-retry");
+    vi.mocked(value.close).mockRejectedValueOnce(new Error("cleanup unavailable"));
+    const owner = new OpenCodeSessionOwner(async () => openingBackend);
+    const opening = owner.getOrCreate(identity("late-retry"));
+    const retiring = owner.close("late-retry");
+    resolveBackend(value);
+    await expect(opening).rejects.toThrow("backend cleanup failed");
+    await expect(retiring).rejects.toThrow("backend cleanup failed");
+    await expect(owner.close("late-retry", "/other")).resolves.toBe(false);
+    expect(() => owner.getOrCreate(identity("late-retry"))).toThrow("cleanup is pending");
+    await expect(owner.close("late-retry")).resolves.toBe(true);
+    expect(value.close).toHaveBeenCalledTimes(2);
+    await expect(owner.close("late-retry")).resolves.toBe(false);
+  });
 });

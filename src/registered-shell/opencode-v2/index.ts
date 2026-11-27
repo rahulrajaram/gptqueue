@@ -7,6 +7,7 @@ import { createOpenCodeV2RuntimePort, type OpenCodeV2SessionApi } from "./runtim
 const nativeSession = z.object({ id: z.string().min(1), location: z.object({ directory: z.string() }) });
 const BOOTSTRAP_LIMIT = 32;
 const CONTEXT_SCOPE = "OpenCode V2 session does not belong to this plugin location";
+class OpenCodeSessionLocationError extends OpenCodeSessionLookupError {}
 
 type V2Tool = Readonly<{
   name: string;
@@ -70,6 +71,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   const probeBudget = (value: unknown, fallback: number) => z.number().int().min(1).max(5_000).catch(fallback).parse(value);
   const idleProbeMs = probeBudget(ctx.options.wakeIdleProbeMs, 250);
   const idleReprobeMs = Math.max(idleProbeMs, probeBudget(ctx.options.wakeIdleReprobeMs, 1_000));
+  const acceptedIdleTicks = z.number().int().min(1).max(100).catch(3).parse(ctx.options.wakeAcceptedIdleTicks);
   const interruptedUntil = new Map<string, number>();
   if (!isAbsolute(ctx.location.directory)) throw new Error(CONTEXT_SCOPE);
   const directory = resolve(ctx.location.directory);
@@ -88,7 +90,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     if (!parsed.success) throw new OpenCodeSessionLookupError("invalid native session record");
     const session = parsed.data;
     if (session.id !== sessionID || !isAbsolute(session.location.directory) || resolve(session.location.directory) !== directory) {
-      throw new OpenCodeSessionLookupError(CONTEXT_SCOPE);
+      throw new OpenCodeSessionLocationError(CONTEXT_SCOPE);
     }
     return { id: session.id, directory };
   };
@@ -105,6 +107,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     redisUrl,
     bootstrapLimit: BOOTSTRAP_LIMIT,
     bootstrapSessionIds: wakeSessionIds,
+    runtimeOptions: { acceptedIdleTicks },
     activationUnavailableReason: ({ sessionID }) => wakeSessionIds.includes(sessionID) ? undefined : "v2_wake_not_enabled",
     runtimePort: (_client, identity) => createOpenCodeV2RuntimePort(ctx.session, identity, async (signal) => {
       const session = await readSession(identity.sessionID, signal);
@@ -145,6 +148,11 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
         const id = event.data.data.sessionID;
         try {
           if (event.data.type === "session.created") {
+            try { await readSession(id, stop.signal); }
+            catch (error) {
+              if (error instanceof OpenCodeSessionLocationError) continue;
+              throw error;
+            }
             await hooks["chat.message"]({ sessionID: id });
           } else if (event.data.type === "session.deleted") {
             interruptedUntil.delete(id);

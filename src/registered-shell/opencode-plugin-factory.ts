@@ -383,26 +383,44 @@ export const createOpenCodePlugin = (
     }
   };
 
-  const deferred = new Map<string, Readonly<{ attempts: number; timer: ReturnType<typeof setTimeout> }>>();
+  const deferred = new Map<string, Readonly<{ attempts: number; timer: ReturnType<typeof setTimeout>; task: "bind" | "close" }>>();
   const retryBaseMs = options.deferredRetryMs ?? 1_000;
   const deferredLimit = 5;
   let disposed = false;
-  const scheduleDeferred = (sessionID: string, fallback: string) => {
+  const scheduleDeferred = (sessionID: string, fallback: string, task: "bind" | "close" = "bind") => {
     const attempts = (deferred.get(sessionID)?.attempts ?? 0) + 1;
     if (deferred.get(sessionID)) clearTimeout(deferred.get(sessionID)!.timer);
     if (disposed) { deferred.delete(sessionID); return; }
     if (attempts > deferredLimit) {
       deferred.delete(sessionID);
-      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} left unbound: binding failed after ${deferredLimit} attempts; the next hook for it retries`);
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} ${task === "close" ? "cleanup" : "left unbound: binding"} failed after ${deferredLimit} attempts; ${task === "close" ? "disposal retries cleanup" : "the next hook for it retries"}`);
       return;
     }
-    const timer = setTimeout(() => { void bindSession(sessionID, fallback).catch(() => undefined); },
+    const timer = setTimeout(() => { void (task === "close" ? closeSession(sessionID, fallback) : bindSession(sessionID, fallback)).catch(() => undefined); },
       retryBaseMs * 2 ** (attempts - 1));
     timer.unref?.();
-    deferred.set(sessionID, Object.freeze({ attempts, timer }));
+    deferred.set(sessionID, Object.freeze({ attempts, timer, task }));
+  };
+  const closeSession = async (sessionID: string, directory: string): Promise<void> => {
+    const pending = deferred.get(sessionID);
+    if (pending?.task === "bind") {
+      clearTimeout(pending.timer);
+      deferred.delete(sessionID);
+    }
+    try {
+      await owner.close(sessionID, directory);
+      const retry = deferred.get(sessionID);
+      if (retry) clearTimeout(retry.timer);
+      deferred.delete(sessionID);
+    } catch (error) {
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      scheduleDeferred(sessionID, directory, "close");
+      throw error;
+    }
   };
   /** Bind a hook's session in its own directory, or defer with a bounded retry. */
   const bindSession = async (sessionID: string, fallback: string): Promise<OpenCodeSessionHandle | undefined> => {
+    if (deferred.get(sessionID)?.task === "close") throw new Error("OpenCode session cleanup is pending");
     let identity: OpenCodeSessionIdentity | undefined;
     try { identity = await sessionIdentity(sessionID, fallback); }
     catch (error) {
@@ -507,7 +525,7 @@ export const createOpenCodePlugin = (
         return;
       }
       if (event.type === "session.deleted") {
-        if (identity) await owner.close(identity.sessionID, identity.directory);
+        if (identity) await closeSession(identity.sessionID, identity.directory);
         return;
       }
       if (event.type === "session.idle") {

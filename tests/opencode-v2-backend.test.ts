@@ -8,14 +8,14 @@ import { testRedisUrl } from "./helpers/test-redis.js";
 
 type Registrar = Parameters<OpenCodeV2Context["tool"]["transform"]>[0];
 type HostTool = Parameters<Parameters<Registrar>[0]["add"]>[0];
-const fixture = () => {
+const fixture = (options: OpenCodeV2Context["options"] = {}) => {
   const directory = "/owned/project";
   const ids = ["enrolled", "old", "child"].map((name) => `ses_${name}${randomUUID().replaceAll("-", "")}`);
   const tools: HostTool[] = [];
   const admissions = new Map<string, unknown>();
   const ctx: OpenCodeV2Context = {
     app: { version: "2.4.2" }, location: { directory },
-    options: { redisUrl: testRedisUrl(), wakeSessionIds: [ids[0]!] },
+    options: { redisUrl: testRedisUrl(), wakeSessionIds: [ids[0]!], ...options },
     tool: { transform: async (register) => register({ add: (tool) => { tools.push(tool); } }) },
     event: { subscribe: async function* ({ signal }) {
       if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
@@ -41,6 +41,52 @@ const fixture = () => {
 };
 
 describe("OpenCode V2 backend enrollment", () => {
+  it("retries failed session.deleted server cleanup without another host event", async () => {
+    const host = fixture();
+    let remove!: () => void;
+    const deletion = new Promise<void>((resolve) => { remove = resolve; });
+    host.ctx.event.subscribe = async function* ({ signal }) {
+      await deletion;
+      yield { type: "session.deleted", data: { sessionID: host.ids[0] } };
+      if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    };
+    const redis = new Redis(testRedisUrl());
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dispose = await setupOpenCodeV2(host.ctx);
+    let close: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const status = await host.call("gptqueue_get_runtime_status", host.ids[0]!);
+      const sessions = SESSION_KEYS.agentSessions(status.agent);
+      expect(await redis.scard(sessions)).toBe(1);
+      close = vi.spyOn(RedisClient.prototype, "closeCurrentSession").mockRejectedValueOnce(new Error("Redis temporarily unavailable"));
+      remove();
+      await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2), { timeout: 4_000 });
+      expect(await redis.scard(sessions)).toBe(0);
+      expect(log).toHaveBeenCalledWith(expect.stringContaining("Redis temporarily unavailable"));
+    } finally { remove(); close?.mockRestore(); await dispose(); log.mockRestore(); await redis.quit(); }
+  });
+
+  it("silently ignores foreign session.created with the real factory", async () => {
+    const host = fixture();
+    const foreign = host.ids[1]!;
+    vi.mocked(host.ctx.session.get).mockImplementation(async ({ sessionID }) => ({ id: sessionID,
+      location: { directory: sessionID === foreign ? "/other" : host.ctx.location.directory } }));
+    let observed!: () => void;
+    const observation = new Promise<void>((resolve) => { observed = resolve; });
+    host.ctx.event.subscribe = async function* ({ signal }) {
+      yield { type: "session.created", data: { sessionID: foreign } };
+      observed();
+      if (!signal.aborted) await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+    };
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const dispose = await setupOpenCodeV2(host.ctx);
+    try {
+      await observation;
+      await host.call("gptqueue_get_runtime_status", host.ids[0]!);
+      expect(log).not.toHaveBeenCalled();
+    } finally { await dispose(); log.mockRestore(); }
+  });
+
   it("retries transient enrollment lookup failure without another host event", async () => {
     const host = fixture();
     vi.mocked(host.ctx.session.get).mockRejectedValueOnce(new Error("host temporarily unavailable"));
@@ -128,7 +174,7 @@ describe("OpenCode V2 backend enrollment", () => {
   });
 
   it("observes an accepted queued wake over multiple busy ticks without re-admission", async () => {
-    const host = fixture();
+    const host = fixture({ wakeIdleProbeMs: 5, wakeIdleReprobeMs: 10 });
     const redis = new Redis(testRedisUrl());
     const sender = new RedisClient(null, testRedisUrl());
     vi.mocked(host.ctx.session.prompt).mockImplementation(async (input) => ({
