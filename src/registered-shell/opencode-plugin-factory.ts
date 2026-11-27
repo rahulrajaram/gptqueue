@@ -325,6 +325,9 @@ export const createOpenCodePlugin = (
     status: (signal: AbortSignal) => port.status(signal),
     history: (signal: AbortSignal) => port.history(signal),
     promptAsync: (prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal) => port.promptAsync(prompt, signal),
+    ...(port.recoverPrompt ? {
+      recoverPrompt: (prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal) => port.recoverPrompt!(prompt, signal),
+    } : {}),
     ...(port.close ? { close: () => port.close!() } : {}),
     onIdle: (listener: () => void) => {
       const set = idleListeners.get(sessionID) ?? new Set<() => void>();

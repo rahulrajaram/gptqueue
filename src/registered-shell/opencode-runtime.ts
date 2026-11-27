@@ -29,6 +29,8 @@ export interface OpenCodeRuntimePort {
   history(signal: AbortSignal): Promise<readonly OpenCodeHistoryEntry[]>;
   /** Mirrors OpenCode prompt_async's deterministic native messageID field. */
   promptAsync(prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal): Promise<void>;
+  /** Only for hosts with qualified, durable idempotent admission by this exact native ID. */
+  recoverPrompt?(prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal): Promise<void>;
   close?(): Promise<void>;
   /** Optional: OpenCode's `session.idle` event for this session. Returns an unsubscribe. */
   onIdle?(listener: () => void): () => void;
@@ -141,7 +143,18 @@ export const createOpenCodeRuntime = async (
           return { status: "ambiguous" };
         }
       }
-      if (request.recover_only) return { status: "ambiguous" };
+      if (request.recover_only) {
+        if (!port.recoverPrompt) return { status: "ambiguous" };
+        try {
+          await withDeadline((inner) => port.recoverPrompt!({
+            messageID: nativeMessageId(request.operation_id),
+            text: `${marker(request.operation_id)}\n${request.prompt}`,
+          }, inner), signal, timeoutMs);
+          return { status: "queued" };
+        } catch {
+          return { status: "ambiguous" };
+        }
+      }
 
       let status: OpenCodeSessionStatus;
       try {

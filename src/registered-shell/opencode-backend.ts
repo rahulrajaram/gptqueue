@@ -22,6 +22,8 @@ import { GptQueueError } from "../mcp-server/errors.js";
 import { isExplicitWorker } from "../claude/worker-mode.js";
 import { HEADLESS_WORKER_MESSAGE } from "./worker-shell.js";
 
+export type OpenCodeActivationUnavailableReason = "v2_native_wake_unqualified" | "v2_wake_not_enabled";
+
 export type OpenCodeBackendOptions = Readonly<{
   redisUrl: string;
   runtimePort: OpenCodeRuntimePort;
@@ -32,7 +34,7 @@ export type OpenCodeBackendOptions = Readonly<{
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   /** How often a backend without a live dispatcher retries taking activation ownership. */
   activationRetryMs?: number;
-  activationUnavailableReason?: "v2_native_wake_unqualified";
+  activationUnavailableReason?: OpenCodeActivationUnavailableReason;
 }>;
 
 export type OpenCodeBackendFactoryOptions = Readonly<{
@@ -44,7 +46,8 @@ export type OpenCodeBackendFactoryOptions = Readonly<{
   runtimeOptions?: OpenCodeRuntimeOptions;
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   activationRetryMs?: number;
-  activationUnavailableReason?: "v2_native_wake_unqualified";
+  activationUnavailableReason?: OpenCodeActivationUnavailableReason |
+    ((identity: OpenCodeSessionIdentity) => OpenCodeActivationUnavailableReason | undefined);
 }>;
 
 const DEFAULT_ACTIVATION_RETRY_MS = 5_000;
@@ -239,7 +242,8 @@ export const createOpenCodeBackendFactory = (
     runtimeOptions: options.runtimeOptions,
     dispatcherOptions: options.dispatcherOptions,
     activationRetryMs: options.activationRetryMs,
-    activationUnavailableReason: options.activationUnavailableReason,
+    activationUnavailableReason: typeof options.activationUnavailableReason === "function"
+      ? options.activationUnavailableReason(identity) : options.activationUnavailableReason,
   });
   return Object.freeze({ factory, owner: new OpenCodeSessionOwner(factory) });
 };

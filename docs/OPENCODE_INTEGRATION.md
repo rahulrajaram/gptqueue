@@ -26,19 +26,61 @@ that setting directly and requires it even when a Redis environment variable
 is present. It exposes the `gptqueue_*` tools on the native session and binds
 them to `gptqueue-opencode-<sessionID>`.
 
-OpenCode 2.4.2 native idle wake is disabled. In an owned-server test, native
-prompt admission accepted a caller-supplied ID. The pending prompt was absent
-from the plugin's session context. After an ambiguous submit, the plugin
-needs a reliable way to recover the exact admission before enabling the
-dispatcher. V2 runtime status reports `activation_ready: false` and
-`activation_error_code: v2_native_wake_unqualified`. The active session can
-use the claim and acknowledge tools directly.
+Native wake is opt-in on the qualified OpenCode **2.4.2** host. Set
+`options.wakeSessionIds` to an array of up to 32 exact native session IDs:
 
-If the native session event subscription stops, tool calls and the session
-context hook still bind sessions on demand. Deletion events will be missed
-until the plugin reloads. Plugin disposal releases its session backends.
+```json
+{
+  "package": "/absolute/path/to/gptqueue/dist/registered-shell/opencode-v2",
+  "options": {
+    "redisUrl": "redis://host:6379/0",
+    "wakeSessionIds": ["ses_ExactNativeId"]
+  }
+}
+```
 
-Remove the V2 entry from `plugins` to roll back the configuration.
+Replace the example with IDs read from the host. Only listed sessions in the
+plugin's exact directory start a dispatcher. An omitted or empty array keeps
+wake disabled (`activation_ready: false`, `v2_wake_not_enabled`); tools bind
+other sessions on demand. Historical sessions, new children, and headless
+workers are never automatically enrolled. `GPTQUEUE_WORKER=1` excludes the
+whole host process from mailbox ownership, even when IDs are configured.
+An intentionally enrolled headless session requires a host without that flag.
+The adapter does not infer headless status from a shared server's terminal.
+
+The native port observes idle with `session.wait`, reads delivered user
+messages through `session.context`, and admits `session.prompt` with
+`delivery: "queue"` and `id: msg_<sha256(operation_id)>`. This native queue
+also protects a turn that starts between the idle check and admission.
+OpenCode 2.4.2 returns the original durable admission when the same ID is
+replayed, including a pending admission across restart. Recovery reuses that
+ID and verifies the returned session, ID, and text; it never invents a new
+ID to retry an uncertain submission. The legacy adapter keeps its existing
+history-only recovery. Completed, failed, and interrupted execution events
+wake a deferred dispatcher; polling remains the fallback.
+
+OpenCode resolves configuration before calling setup. For the same package,
+project configuration replaces the global **options object** on 2.4.2;
+fields are not merged. Include `redisUrl` again in any project override,
+and include `wakeSessionIds` to retain enrollment. Omitting it disables wake.
+The adapter reads only `ctx.options`, without environment option overlays.
+
+At cutover, explicitly choose current session IDs; the plugin does not scan
+historical sessions for enrollment. Native deletion and plugin disposal close
+their backends. If an enrolled plugin's event subscription ends, it closes all
+owned backends and requires a reload. A tools-only plugin logs the lost stream
+and retains on-demand tools until reload; deletion events are missed meanwhile.
+
+To stop wake, set `wakeSessionIds: []` in the effective options and reload
+through the host owner. To remove the tools too, remove the V2 entry and reload.
+Configuration edits alone do not stop an already loaded dispatcher. An input
+already admitted to the native queue survives plugin rollback: inspect that
+session's native inbox and cancel it through the host if appropriate. Preserve
+mailboxes, claims and activation records; do not unregister or delete them as
+rollback cleanup. A force-stopped host's activation lease can delay a successor
+for up to 30 seconds. Re-enabling the same exact session preserves its mailbox
+and deterministic admission IDs. Other host versions require qualification
+before enrolling sessions.
 
 ## Legacy OpenCode plugin
 
