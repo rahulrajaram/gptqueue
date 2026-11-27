@@ -61,6 +61,8 @@ describe("OpenCode V2 backend enrollment", () => {
       close = vi.spyOn(RedisClient.prototype, "closeCurrentSession").mockRejectedValueOnce(new Error("Redis temporarily unavailable"));
       remove();
       await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(2), { timeout: 4_000 });
+      // The spy records invocation before the real Redis cleanup has settled.
+      await close.mock.results[1]!.value;
       expect(await redis.scard(sessions)).toBe(0);
       expect(log).toHaveBeenCalledWith(expect.stringContaining("Redis temporarily unavailable"));
     } finally { remove(); close?.mockRestore(); await dispose(); log.mockRestore(); await redis.quit(); }
