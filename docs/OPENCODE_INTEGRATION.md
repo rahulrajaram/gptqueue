@@ -5,6 +5,39 @@ GPTQueue MCP client and Redis session to each native OpenCode `sessionID` and
 `directory`. A native `Task` child therefore gets its own GPTQueue identity
 even when OpenCode reuses the parent process or MCP connection.
 
+## OpenCode 2.4.2
+
+Build with `npm run build`. Add the built package directory to the top-level
+`plugins` array in your OpenCode config. Preserve existing entries.
+
+```json
+{
+  "plugins": [
+    {
+      "package": "/absolute/path/to/gptqueue/dist/registered-shell/opencode-v2",
+      "options": { "redisUrl": "/absolute/path/to/redis.sock?db=15" }
+    }
+  ]
+}
+```
+
+Set `options.redisUrl` to the intended Redis endpoint. The V2 plugin reads
+that setting directly and requires it even when a Redis environment variable
+is present. It exposes the `gptqueue_*` tools on the native session and binds
+them to `gptqueue-opencode-<sessionID>`.
+
+OpenCode 2.4.2 native idle wake is disabled. In an owned-server test, native
+prompt admission accepted a caller-supplied ID. The pending prompt was absent
+from the plugin's session context. After an ambiguous submit, the plugin
+needs a reliable way to recover the exact admission before enabling the
+dispatcher. V2 runtime status reports `activation_ready: false` and
+`activation_error_code: v2_native_wake_unqualified`. The active session can
+use the claim and acknowledge tools directly.
+
+Remove the V2 entry from `plugins` to roll back the configuration.
+
+## Legacy OpenCode plugin
+
 The plugin is built from this repository with:
 
 ```sh

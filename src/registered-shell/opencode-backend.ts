@@ -32,6 +32,7 @@ export type OpenCodeBackendOptions = Readonly<{
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   /** How often a backend without a live dispatcher retries taking activation ownership. */
   activationRetryMs?: number;
+  activationUnavailableReason?: "v2_native_wake_unqualified";
 }>;
 
 export type OpenCodeBackendFactoryOptions = Readonly<{
@@ -43,6 +44,7 @@ export type OpenCodeBackendFactoryOptions = Readonly<{
   runtimeOptions?: OpenCodeRuntimeOptions;
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   activationRetryMs?: number;
+  activationUnavailableReason?: "v2_native_wake_unqualified";
 }>;
 
 const DEFAULT_ACTIVATION_RETRY_MS = 5_000;
@@ -148,7 +150,9 @@ export const createOpenCodeBackend = async (
           status: "ok",
           agent: agentName,
           activation_ready: ready,
-          ...(ready ? {} : { activation_state: "standby", activation_error: activationError ?? "activation dispatcher is not running",
+          ...(options.activationUnavailableReason ? {
+            activation_state: "unsupported", activation_error_code: options.activationUnavailableReason,
+          } : ready ? {} : { activation_state: "standby", activation_error: activationError ?? "activation dispatcher is not running",
             ...(activationErrorCode ? { activation_error_code: activationErrorCode } : {}) }),
           runtime: createdRuntime.binding,
         };
@@ -191,7 +195,7 @@ export const createOpenCodeBackend = async (
       retryTimer = setTimeout(() => { void superviseActivation(); }, retryMs);
       retryTimer.unref?.();
     };
-    await superviseActivation();
+    if (!options.activationUnavailableReason) await superviseActivation();
 
     const boundClient = client;
     return Object.freeze({
@@ -235,6 +239,7 @@ export const createOpenCodeBackendFactory = (
     runtimeOptions: options.runtimeOptions,
     dispatcherOptions: options.dispatcherOptions,
     activationRetryMs: options.activationRetryMs,
+    activationUnavailableReason: options.activationUnavailableReason,
   });
   return Object.freeze({ factory, owner: new OpenCodeSessionOwner(factory) });
 };

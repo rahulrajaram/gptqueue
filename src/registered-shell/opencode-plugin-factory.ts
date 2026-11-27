@@ -60,6 +60,7 @@ export interface OpenCodePluginOptions {
     identity: OpenCodeSessionIdentity,
   ) => OpenCodeRuntimePort | Promise<OpenCodeRuntimePort>;
   readonly activationRetryMs?: OpenCodeBackendFactoryOptions["activationRetryMs"];
+  readonly activationUnavailableReason?: OpenCodeBackendFactoryOptions["activationUnavailableReason"];
   /** Most-recently-updated pre-existing sessions bound on load (default 32). */
   readonly bootstrapLimit?: number;
   /** Base delay of the bounded retry for a session whose directory lookup failed transiently. */
@@ -344,6 +345,7 @@ export const createOpenCodePlugin = (
     runtimeOptions: options.runtimeOptions,
     dispatcherOptions: options.dispatcherOptions,
     activationRetryMs: options.activationRetryMs,
+    activationUnavailableReason: options.activationUnavailableReason,
   });
 
   const ensure = async (identity: OpenCodeSessionIdentity): Promise<void> => {
