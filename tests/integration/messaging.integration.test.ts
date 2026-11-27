@@ -665,6 +665,28 @@ describe("idempotent send", () => {
     const raw = await ctx.redis.lindex(SESSION_KEYS.queue(r.name), 0);
     expect(taskIdOf(raw!)).toBe(mid);
   });
+
+  it("deduplicates the same sender and recipient after the sender reconnects", async () => {
+    const sender = await connect(uniq("idem-reconnect"));
+    const recipient = await connect(uniq("idem-recipient"));
+    const message = { to: recipient.name, content: "retry across sessions", idempotency_key: "same-key" };
+    const first = await sender.call("send_message", { ...message, session_id: sender.sessionId });
+    expect(first.data).toMatchObject({ status: "sent", deduplicated: false });
+
+    const closed = await sender.call("close_session", { session_id: sender.sessionId });
+    expect(closed.data.status).toBe("session_closed");
+    const replacement = await connect(sender.name);
+    expect(replacement.sessionId).not.toBe(sender.sessionId);
+
+    const retry = await replacement.call("send_message", { ...message, session_id: replacement.sessionId });
+    expect(retry.data).toMatchObject({
+      status: "duplicate",
+      deduplicated: true,
+      message_id: first.data.message_id,
+    });
+    const queued = await ctx.redis.lrange(SESSION_KEYS.queue(recipient.name), 0, -1);
+    expect(queued.map(taskIdOf)).toEqual([first.data.message_id]);
+  });
 });
 
 // ---------------------------------------------------------------------------
