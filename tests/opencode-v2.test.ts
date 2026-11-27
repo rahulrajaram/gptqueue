@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
+import { testRedisUrl } from "./helpers/test-redis.js";
 import { createOpenCodePlugin } from "../src/registered-shell/opencode-plugin-factory.js";
 import { setupOpenCodeV2, type OpenCodeV2Context } from "../src/registered-shell/opencode-v2/index.js";
 
@@ -65,6 +66,16 @@ describe("OpenCode V2 setup", () => {
       expect(createOpenCodePlugin).not.toHaveBeenCalled();
     },
   );
+
+  it("rejects missing options even when REDIS_URL names a valid endpoint", async () => {
+    vi.stubEnv("REDIS_URL", testRedisUrl());
+    try {
+      await expect(setupOpenCodeV2(fakeHost({}).ctx)).rejects.toThrow(/options.redisUrl is required/);
+      expect(createOpenCodePlugin).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it("registers tools and binds only the exact session and directory", async () => {
     const host = fakeHost();
