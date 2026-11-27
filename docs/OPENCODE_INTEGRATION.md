@@ -15,13 +15,13 @@ Build with `npm run build`. Add the built package directory to the top-level
   "plugins": [
     {
       "package": "/absolute/path/to/gptqueue/dist/registered-shell/opencode-v2",
-      "options": { "redisUrl": "/absolute/path/to/redis.sock?db=15" }
+      "options": { "redisUrl": "redis://host:6379/0" }
     }
   ]
 }
 ```
 
-Set `options.redisUrl` to the intended Redis endpoint. The V2 plugin reads
+Set `options.redisUrl` to the same Redis endpoint and database as your peers. The V2 plugin reads
 that setting directly and requires it even when a Redis environment variable
 is present. It exposes the `gptqueue_*` tools on the native session and binds
 them to `gptqueue-opencode-<sessionID>`.
@@ -33,6 +33,10 @@ needs a reliable way to recover the exact admission before enabling the
 dispatcher. V2 runtime status reports `activation_ready: false` and
 `activation_error_code: v2_native_wake_unqualified`. The active session can
 use the claim and acknowledge tools directly.
+
+If the native session event subscription stops, tool calls and the session
+context hook still bind sessions on demand. Deletion events will be missed
+until the plugin reloads. Plugin disposal releases its session backends.
 
 Remove the V2 entry from `plugins` to roll back the configuration.
 

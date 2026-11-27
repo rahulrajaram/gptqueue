@@ -5,6 +5,7 @@ import { parseRedisSocketUrl } from "../../core/redis-socket-url.js";
 
 const nativeSession = z.object({ id: z.string().min(1), location: z.object({ directory: z.string() }) });
 const nativePage = z.object({ data: z.array(nativeSession) });
+const BOOTSTRAP_LIMIT = 32;
 const CONTEXT_SCOPE = "OpenCode V2 session does not belong to this plugin location";
 
 type V2Tool = Readonly<{
@@ -33,12 +34,26 @@ export interface OpenCodeV2Context {
 const redisEndpoint = (value: unknown): string => {
   if (typeof value !== "string" || !value) throw new Error("GPTQueue OpenCode V2 options.redisUrl is required");
   if (parseRedisSocketUrl(value)) return value;
-  const endpoint = URL.parse(value);
+  let endpoint: URL | undefined;
+  try { endpoint = new URL(value); } catch { /* The shared validation below reports invalid endpoints. */ }
   if (!endpoint?.hostname || !["redis:", "rediss:"].includes(endpoint.protocol) ||
       endpoint.search || endpoint.hash || !/^\/(?:[0-9]+)?$/u.test(endpoint.pathname || "/")) {
     throw new Error("GPTQueue OpenCode V2 options.redisUrl must name a Redis endpoint");
   }
   return value;
+};
+
+const textEnvelope = z.object({
+  content: z.tuple([z.object({ type: z.literal("text"), text: z.string() })]),
+});
+
+const unwrapToolOutput = (output: string): string => {
+  try {
+    const envelope = textEnvelope.safeParse(JSON.parse(output));
+    return envelope.success ? envelope.data.content[0].text : output;
+  } catch {
+    return output;
+  }
 };
 
 const unsupportedWake = async (): Promise<never> => {
@@ -60,7 +75,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   // The V2 backend never starts its dispatcher until native prompt recovery is qualified.
   const client: OpenCodeNativeClient = { session: {
     get: (options) => readSession(options.path.id, options.signal),
-    list: async () => nativePage.parse(await ctx.session.list({ directory, limit: 32 })).data
+    list: async () => nativePage.parse(await ctx.session.list({ directory, limit: BOOTSTRAP_LIMIT })).data
       .filter((entry) => isAbsolute(entry.location.directory) && resolve(entry.location.directory) === directory)
       .map(({ id }) => ({ id, directory })),
     status: unsupportedWake,
@@ -69,6 +84,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   } };
   const hooks = createOpenCodePlugin({ client, directory }, {
     redisUrl,
+    bootstrapLimit: BOOTSTRAP_LIMIT,
     activationUnavailableReason: "v2_native_wake_unqualified",
   });
   const stop = new AbortController();
@@ -81,7 +97,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
           const session = await readSession(context.sessionID, context.signal);
           const args = z.record(z.string(), z.unknown()).parse(input);
           const result = await tool.execute(args, { sessionID: session.id, directory, abort: context.signal });
-          return { content: typeof result === "string" ? result : result.output };
+          return { content: unwrapToolOutput(typeof result === "string" ? result : result.output) };
         } });
       }
     });
