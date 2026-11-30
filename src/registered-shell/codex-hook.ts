@@ -44,7 +44,7 @@ export const recordRunning = async (event: CodexHookEvent, at: string, client?: 
 
 export type HookBindingOutcome =
   | "ready" | "not_ready" | "legacy_connection_requires_reconnect"
-  | "timeout" | "transport_error";
+  | "timeout" | "transport_error" | "awaiting_adoption";
 
 /** A null logger keeps the binding path unchanged when diagnostics are disabled. */
 const noopLog: HookBindingLog = { emit: () => undefined, close: async () => undefined };
@@ -85,6 +85,24 @@ export const bindCodexHook = async (
         return false;
       }
       const status = result.structuredContent as Record<string, unknown> | undefined;
+      // Existing sidecars return a generic tool error for an adoption refusal.
+      // Confirm the classified state on this thread before leaving retries to its binding supervisor.
+      if (result.isError && typeof status?.error === "object" && status.error !== null &&
+          String((status.error as Record<string, unknown>).message).startsWith("Continuity adoption refused (")) {
+        const probe = await rpc.request("mcpServer/tool/call", {
+          threadId: input.session_id, server: options.server ?? "gptqueue-shared", tool: "get_runtime_status", arguments: {},
+        }, signal);
+        const waiting = z.object({
+          status: z.literal("ok"), readiness: z.literal("awaiting_adoption"), dispatcher: z.literal("off"),
+          runtime: z.object({ client: z.literal("codex"), runtime_id: z.literal(input.session_id), epoch: z.literal(input.session_id) }),
+          continuity: z.object({ reason: z.literal("source_busy") }),
+        }).safeParse(probe.structuredContent);
+        if (!probe.isError && waiting.success) {
+          options.onUnavailable?.("awaiting_adoption");
+          log.emit("hook_binding_outcome", { attempt, outcome: "awaiting_adoption" });
+          return false;
+        }
+      }
       if (!result.isError && status?.activation_ready === true) {
         outcome = "ready";
         log.emit("hook_binding_outcome", { attempt, outcome });
@@ -139,8 +157,10 @@ export const runCodexHook = async (options: Readonly<{ redisUrl?: string }> = {}
     let code = "codex_binding_unavailable";
     if (!await bindCodexHook(parsed, rpc, { onUnavailable: value => { code = value; }, log })) {
       log.emit("hook_exit", { code });
-      console.error('[gptqueue] ' + JSON.stringify({ event: 'runtime_binding_failed', code }));
-      process.exitCode = 1;
+      if (code !== "awaiting_adoption") {
+        console.error('[gptqueue] ' + JSON.stringify({ event: 'runtime_binding_failed', code }));
+        process.exitCode = 1;
+      }
     } else if (parsed.hook_event_name === "UserPromptSubmit") {
       await recordRunning(parsed, startedAt, undefined, options.redisUrl).catch(() => log.emit("turn_state_unrecorded", {}));
     }
