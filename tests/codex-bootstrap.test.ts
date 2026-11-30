@@ -1,3 +1,4 @@
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it, vi } from "vitest";
 import { bootstrapCodexBinding, findOwnCodexThread, withBindingState, type CodexBindingState } from "../src/registered-shell/codex-bootstrap.js";
 
@@ -65,7 +66,7 @@ describe("Codex binding supervision (WK-6)", () => {
     const listeners = new Set<(n: { method: string; params: Record<string, unknown> }) => void>();
     const client = {
       inventories: () => inventories,
-      notify: (method: string) => { for (const l of listeners) l({ method, params: { threadId: own } }); },
+      notify: (method: string, threadId = own) => { for (const l of listeners) l({ method, params: { threadId } }); },
       onNotification: (l: (n: { method: string; params: Record<string, unknown> }) => void) => { listeners.add(l); return () => listeners.delete(l); },
       close: vi.fn(async () => undefined),
       request: vi.fn(async (method: string, params: Record<string, unknown>) => {
@@ -146,18 +147,41 @@ describe("Codex binding supervision (WK-6)", () => {
     expect(down.close).toHaveBeenCalledOnce();
   });
 
-  it("a daemon notification ends a long backoff wait at once", async () => {
-    const client = flaky(4, { [own]: { status: "ok", agent, runtime: null } });
-    const bind = vi.fn(async (value) => ({ activation_ready: true, runtime: value }));
-    const run = bootstrapCodexBinding({ bind, status: () => ({}) }, agent, cwd, AbortSignal.timeout(8_000), client,
-      { fastAttempts: 1, fastDelayMs: 60_000, maxBackoffMs: 60_000, random: () => 1 });
-    await vi.waitFor(() => expect(client.inventories()).toBe(1));
-    for (let i = 0; i < 4; i++) {
-      await new Promise((r) => setTimeout(r, 20));
-      client.notify("thread/status/changed");
-    }
-    expect(await run).toBe(true);
-  });
+  it.each(["thread/started", "thread/closed"])(
+    "stays in backoff through turn and status notifications, then retries on %s", async (method) => {
+      const client = flaky(1, { [own]: { status: "ok", agent, runtime: null } });
+      const bind = vi.fn(async (value) => ({ activation_ready: true, runtime: value }));
+      const stop = new AbortController();
+      const run = bootstrapCodexBinding({ bind, status: () => ({}) }, agent, cwd, stop.signal, client,
+        { fastAttempts: 1, fastDelayMs: 60_000, maxBackoffMs: 60_000, random: () => 1 });
+      try {
+        // Let the failed discovery reach its retry timer before notifying the client.
+        await setImmediate();
+        expect(client.inventories()).toBe(1);
+        for (const [ignored, threadId] of [
+          ["turn/started", other],
+          ["turn/completed", other],
+          ["thread/status/changed", other],
+          ["thread/status/changed", own],
+        ] as const) {
+          client.notify(ignored, threadId);
+          await setImmediate();
+          expect(client.inventories(), ignored).toBe(1);
+        }
+        expect(bind).not.toHaveBeenCalled();
+
+        client.notify(method);
+        await setImmediate();
+        expect(client.inventories()).toBe(2);
+        expect(await run).toBe(true);
+        expect(bind).toHaveBeenCalledExactlyOnceWith({ client: "codex", runtime_id: own, epoch: own, working_directory: cwd });
+        expect(client.close).toHaveBeenCalledOnce();
+      } finally {
+        stop.abort();
+        await run;
+      }
+    },
+  );
 });
 
 describe("get_runtime_status while unbound (WK-6)", () => {

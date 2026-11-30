@@ -65,7 +65,7 @@ export type CodexBootstrapOptions = Readonly<{
  * Keep trying to bind for the life of the process. A daemon that is
  * briefly unavailable at startup (reboot, restart) must not leave the
  * sidecar unbound for good. Fast attempts first, then capped exponential
- * backoff with jitter; a daemon notification ends a wait early. Stops once
+ * backoff with jitter; a thread starting or closing ends a wait early. Stops once
  * the controller reports a runtime (bound here or by the hook's
  * bind_runtime; whichever is first wins) or on shutdown. Never guesses: it
  * binds only a uniquely owned thread (findOwnCodexThread).
@@ -101,7 +101,7 @@ export const bootstrapCodexBinding = async (
   let lastRefusal = "";
   let wake: AbortController = new AbortController();
   const unsubscribe = rpc.onNotification?.((n) => {
-    if (n.method.startsWith("turn/") || n.method.startsWith("thread/")) wake.abort();
+    if (n.method === "thread/started" || n.method === "thread/closed") wake.abort();
   });
   try {
     for (let attempt = 0; !signal.aborted; attempt++) {
