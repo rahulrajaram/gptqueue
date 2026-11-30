@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { decideCodexStop, runCodexStop, type CodexStopInput } from "../src/registered-shell/codex-stop-gate.js";
+import { CodexSocketClient } from "../src/registered-shell/codex-socket.js";
 import { recordRunning } from "../src/registered-shell/codex-hook.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
@@ -75,11 +76,18 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
   const clients: RedisClient[] = [];
   const keys: string[] = [];
 
+  const owners = new Map<string, string>();
   beforeAll(async () => {
+    vi.spyOn(CodexSocketClient.prototype, "request").mockImplementation(async (method, params) => {
+      expect(method).toBe("mcpServer/tool/call");
+      expect(params.tool).toBe("get_runtime_status");
+      return { structuredContent: { status: "ok", agent: owners.get(String(params.threadId)) } };
+    });
     redis = new Redis(REDIS_URL);
     logDir = await mkdtemp(join(tmpdir(), "gptq-stop-gate-"));
   });
   afterAll(async () => {
+    vi.restoreAllMocks();
     for (const c of clients.splice(0)) { await c.unregister().catch(() => undefined); await c.shutdown(); }
     if (keys.length > 0) await redis.del(...keys);
     redis.disconnect();
@@ -92,12 +100,26 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     clients.push(client);
     const { name } = await client.register("both", `codex-gate-${randomUUID().slice(0, 8)}`);
     const thread = randomUUID();
+    owners.set(thread, name);
     const mapping = SESSION_KEYS.runtimeMailbox("codex", thread);
     await redis.set(mapping, JSON.stringify({ agent: name, working_directory: "/workspace/project" }));
     keys.push(mapping, SESSION_KEYS.stopGate("codex", thread), SESSION_KEYS.turnState(name));
     const send = () => client.sendMessage({ id: randomUUID(), from: "tester", to: name, timestamp: new Date().toISOString(), type: "task", payload: { content: "work" } });
     return { name, thread, send };
   };
+
+  it("silently allows repeated stops when the native claimant differs from the durable mapping", async () => {
+    const { name, thread, send } = await boundThread();
+    await send();
+    owners.set(thread, "forwarding-mailbox");
+    for (const active of [false, true, false]) {
+      expect(await runCodexStop({ session_id: thread, stop_hook_active: active }, redis)).toBe("{}");
+    }
+    expect(await redis.exists(SESSION_KEYS.stopGate("codex", thread))).toBe(0);
+    expect(await new TurnStateStore(redis).read(name)).toBeNull();
+    owners.set(thread, name);
+    expect(JSON.parse(await runCodexStop({ session_id: thread }, redis)).decision).toBe("block");
+  });
 
   it("returns {} for a thread not bound to gptqueue, and writes nothing", async () => {
     const thread = randomUUID();
@@ -201,12 +223,12 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     expect((await new TurnStateStore(redis).read(name))?.phase).toBe("idle");
   });
 
-  it("works end to end through the built gptqueue-codex-hook", async () => {
+  it("fails open through the built hook when the native socket is unavailable", async () => {
     const { thread, send } = await boundThread();
     await send();
     const hook = (payload: Record<string, unknown>) => new Promise<{ stdout: string; code: number | null }>((done) => {
       const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook")], {
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL, GPTQ_LOG_DIR: logDir }, stdio: ["pipe", "pipe", "ignore"],
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL, GPTQ_LOG_DIR: logDir, GPTQUEUE_CODEX_APP_SERVER_SOCKET: join(logDir, "absent.sock") }, stdio: ["pipe", "pipe", "ignore"],
       });
       let stdout = "";
       child.stdout.on("data", (d) => { stdout += d; });
@@ -216,7 +238,7 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     const base = { cwd: "/workspace/project", hook_event_name: "Stop", model: "gpt-6-luna", permission_mode: "default", transcript_path: null, last_assistant_message: "DONE", turn_id: "t-9" };
     const bound = await hook({ ...base, session_id: thread, stop_hook_active: false });
     expect(bound.code).toBe(0);
-    expect(JSON.parse(bound.stdout)).toMatchObject({ decision: "block" });
+    expect(bound.stdout).toBe("{}");
     const unbound = await hook({ ...base, session_id: randomUUID(), stop_hook_active: false });
     expect(unbound.code).toBe(0);
     expect(unbound.stdout).toBe("{}");
@@ -282,8 +304,12 @@ describe("Codex Stop gate end-to-end deadline (S1)", () => {
       del: () => slow(1),
       disconnect: () => { disconnected = true; },
     } as unknown as Redis;
+    using owner = vi.spyOn(CodexSocketClient.prototype, "request").mockResolvedValue({
+      structuredContent: { status: "ok", agent: "lead-slow" },
+    });
     const started = Date.now();
     expect(await runCodexStop({ session_id: randomUUID() }, fake)).toBe("{}");
+    expect(owner).toHaveBeenCalledOnce();
     expect(Date.now() - started).toBeLessThan(4_500);
     expect(disconnected).toBe(true);
   }, 10_000);

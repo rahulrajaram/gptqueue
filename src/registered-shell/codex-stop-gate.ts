@@ -16,6 +16,7 @@ import type { Redis } from "ioredis";
 import { z } from "zod";
 import { probeInbox, type ProbeResult } from "../claude/inbox-probe.js";
 import { SESSION_KEYS } from "../core/keys.js";
+import { CodexSocketClient } from "./codex-socket.js";
 import { TurnStateStore } from "../core/turn-state.js";
 
 export type PriorBlock = Readonly<{ reason: "mail" | "error"; event_id: string | null }> | null;
@@ -107,6 +108,20 @@ export const runCodexStop = async (
   }
 };
 
+/** The durable mapping survives reconnects. Only the current native claimant can act on a reminder. */
+const ownsMappedInbox = async (thread: string, agent: string): Promise<boolean> => {
+  const rpc = new CodexSocketClient(undefined, 1_000);
+  try {
+    const reply = await rpc.request("mcpServer/tool/call", {
+      threadId: thread, server: "gptqueue-shared", tool: "get_runtime_status", arguments: {},
+    }, AbortSignal.timeout(1_000));
+    const status = reply.structuredContent as Record<string, unknown> | undefined;
+    return !reply.isError && status?.status === "ok" && status.agent === agent;
+  } finally {
+    await rpc.close();
+  }
+};
+
 const gate = async (event: CodexStopEvent, redis: Redis, now: () => Date): Promise<string> => {
   let agent: string | null;
   try {
@@ -124,6 +139,7 @@ const gate = async (event: CodexStopEvent, redis: Redis, now: () => Date): Promi
     } catch { /* stderr is best effort */ }
     return "{}";
   }
+  if (!await ownsMappedInbox(event.session_id, agent)) return \"{}\";
 
   const priorKey = SESSION_KEYS.stopGate("codex", event.session_id);
   const prior = await redis.get(priorKey).then((raw) => parseJson(raw, priorSchema), () => null);
