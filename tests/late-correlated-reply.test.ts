@@ -1,3 +1,4 @@
+import { planExactRetirement, preflightExactRetirement, applyExactRetirement, undoExactRetirement } from "../src/core/exact-retirement.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
@@ -50,6 +51,8 @@ describe("verified delayed correlated replies", () => {
     expect(JSON.parse(ledger).to_runtime_mapping_key).toBe(SESSION_KEYS.runtimeMailbox(responderBinding.client, responderBinding.runtime_id));
     await responder.closeCurrentSession();
     expect(await restoreRuntimeMailbox(provisional, requesterBinding)).toBe(requesterAddress);
+    const adoptionTarget = (await planExactRetirement(redis, requesterAddress))!;
+    expect(await preflightExactRetirement(redis, adoptionTarget)).not.toMatch(/^ready:/u);
     const resumedResponder = actor();
     await resumedResponder.register("both", `startup-${randomUUID()}`);
     expect(await restoreRuntimeMailbox(resumedResponder, responderBinding)).toBe(responderAddress);
@@ -92,6 +95,25 @@ describe("verified delayed correlated replies", () => {
     expect(await redis.llen(SESSION_KEYS.queue(oldAddress))).toBe(1);
     expect((await send(rogue, { ...reply, idempotency_key: "rogue" })).status).toBe("sent"); // unrelated sender's ordinary result remains quiet
     expect(await redis.llen(SESSION_KEYS.queue(oldAddress))).toBe(2);
+  });
+
+  it("rejects ordinary new mail after exact release while delivering to the offline control", async () => {
+    const sender = actor();
+    await sender.register("both", "fixture-sender");
+    const released = "released", offline = "offline-control";
+    for (const name of [released, offline]) {
+      await redis.hset(SESSION_KEYS.registry, name, JSON.stringify({ name, role: "both" }));
+    }
+    const plan = (await planExactRetirement(redis, released))!;
+    const preview = await preflightExactRetirement(redis, plan);
+    expect(preview).toMatch(/^ready:/u);
+    expect(await applyExactRetirement(redis, { ...plan, state: preview.slice(6) })).toBe("applied");
+    expect((await send(sender, { to: released, content: "new" })).error).toMatchObject({ code: "unknown_recipient" });
+    expect((await send(sender, { to: offline, content: "new" })).status).toBe("sent");
+    expect(await redis.llen(SESSION_KEYS.queue(released))).toBe(0);
+    expect(await redis.llen(SESSION_KEYS.queue(offline))).toBe(1);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+    expect((await send(sender, { to: released, content: "after undo" })).status).toBe("sent");
   });
 
   it("keeps unknown retired names and unproved legacy correlations rejected", async () => {
