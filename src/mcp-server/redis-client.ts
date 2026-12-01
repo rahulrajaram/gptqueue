@@ -64,6 +64,7 @@ async function withBoundedRetry<T>(
 
 const UNREGISTER_SCRIPT = `
 ${purgeActorClaimsLua}
+if redis.call('EXISTS', KEYS[13]) == 1 then return -1 end
 if ARGV[2] ~= '' then
   redis.call('DEL', KEYS[1], KEYS[2])
   redis.call('SREM', KEYS[3], ARGV[2])
@@ -771,9 +772,9 @@ export class RedisClient {
 
   /** Full delete of one registration (destructive), preserving the old key set. */
   private async deleteRegistration(name: string, sessionId: string): Promise<void> {
-    await this.redis.eval(
+    const removed = await this.redis.eval(
       UNREGISTER_SCRIPT,
-      12,
+      13,
       SESSION_KEYS.session(sessionId),
       SESSION_KEYS.lease(sessionId),
       SESSION_KEYS.agentSessions(name),
@@ -786,9 +787,11 @@ export class RedisClient {
       DLQ_KEYS.list(name),
       SESSION_KEYS.inboxEvents(name),
       SESSION_KEYS.inboxTrace(name),
+      SESSION_KEYS.retired(name),
       name,
       sessionId
     );
+    if (removed === -1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${name}' is explicitly retired.`, { name });
   }
 
   /** Close the current session but preserve the mailbox and registry entry. */

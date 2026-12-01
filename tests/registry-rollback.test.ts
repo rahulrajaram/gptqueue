@@ -354,12 +354,17 @@ describe("registry rollback bookkeeping (R2)", () => {
   });
 
   it("no public reader returns the rollback side hashes' data (R2)", async () => {
-    // Grep: only the registry writers may name the side hashes. The reaper
-    // also names them, but only HEXISTS them to refuse a reap while a
-    // registration is in flight (registry-reaper.ts REAP_SCRIPT); it never
-    // returns their data.
-    const allowed = new Set(["src/core/keys.ts", "src/core/session-store.ts", "src/mcp-server/redis-client.ts", "src/core/registry-reaper.ts"]);
+    // Retirement may check type and field presence to refuse in-flight
+    // registrations. Keep value reads outside this exception.
+    const retirement = "src/core/exact-retirement.ts";
+    const allowed = new Set(["src/core/keys.ts", "src/core/session-store.ts", "src/mcp-server/redis-client.ts", "src/core/registry-reaper.ts", retirement]);
     const root = fileURLToPath(new URL("..", import.meta.url)).replace(/\/$/, "");
+    const retirementSource = readFileSync(join(root, retirement), "utf-8");
+    const otherAccess = retirementSource.replace(
+      /(?:typeok\('gptq:registry:(?:pending|restore)','hash'\)|redis\.call\('HEXISTS','gptq:registry:(?:pending|restore)',name\))/g,
+      "",
+    );
+    expect(otherAccess).not.toMatch(/registryPending|registryRestore|gptq:registry:/);
     const walk = (dir: string): string[] =>
       readdirSync(dir).flatMap((entry) => {
         const path = join(dir, entry);

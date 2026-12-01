@@ -145,6 +145,9 @@ export const SESSION_KEYS = {
    * retirement is forwarded or refused instead of stranded.
    */
   forward: (name: string) => `gptq:forward:${name}`,
+
+  /** Exact-name retirement fence, stable across names and checked by registration Lua. */
+  retired: (name: string) => `gptq:retired:${sha256(name)}`,
 } as const;
 
 /** Default constants. */

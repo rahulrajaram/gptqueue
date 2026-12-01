@@ -12,6 +12,7 @@ import { planRuntimeMailboxRemap, applyRuntimeMailboxRemap, remapPreview } from 
 import { probeActivationReady, bindingAgrees } from '../dist/core/doctor-probe.js';
 import { reservedSenderRegistrations, sweepProvisional } from '../dist/core/provisional-sweeper.js';
 import { reapOfflineIdentities } from '../dist/core/registry-reaper.js';
+import { planExactRetirement, preflightExactRetirement, applyExactRetirement, undoExactRetirement } from '../dist/core/exact-retirement.js';
 import { CodexSocketClient } from '../dist/registered-shell/codex-socket.js';
 
 const [command, ...args] = process.argv.slice(2);
@@ -27,9 +28,9 @@ if (command === 'registrations') {
   if (outcome.stderr) console.error(outcome.stderr);
   process.exit(outcome.exitCode);
 }
-const allowed = ['registrations', 'agent', 'find', 'delivery', 'connection', 'config', 'continuity-plan', 'continuity-apply', 'sweep-provisional', 'reap-offline', 'remap-runtime-mailbox'];
+const allowed = ['registrations', 'agent', 'find', 'delivery', 'connection', 'config', 'continuity-plan', 'continuity-apply', 'sweep-provisional', 'reap-offline', 'remap-runtime-mailbox', 'retire-mailbox', 'undo-retirement'];
 if (!allowed.includes(command)) {
-  console.log('Usage: node scripts/gptqueue-doctor.mjs <registrations|agent|find|delivery|connection|config|continuity-plan|continuity-apply|sweep-provisional|reap-offline> --redis-url redis://host/db [--agent NAME] [--message-id ID] [--query TEXT] [--thread-id ID] [--client codex|pi --runtime-id ID --cwd PATH --legacy yes --out PLAN] [--plan PLAN --apply yes] [--tier base|sandbox-auto|sandbox-max] [--limit N]');
+  console.log('Usage: node scripts/gptqueue-doctor.mjs <registrations|agent|find|delivery|connection|config|continuity-plan|continuity-apply|sweep-provisional|reap-offline|retire-mailbox|undo-retirement> --redis-url redis://host/db [--agent NAME] [--message-id ID] [--query TEXT] [--thread-id ID] [--client codex|pi --runtime-id ID --cwd PATH --legacy yes --out PLAN] [--plan PLAN --apply yes] [--tier base|sandbox-auto|sandbox-max] [--limit N]');
   console.log('       node scripts/gptqueue-doctor.mjs reap-offline --redis-url URL [--dry-run | --apply] [--min-age-hours N] [--limit N] [--max-keys N] [--timeout-seconds N] [--json]   (dry run unless --apply)');
   console.log('       --max-keys: growth breaker, refuse without scanning above this DBSIZE (default 25000). --timeout-seconds (default 30) kills this');
   console.log('       client only: a Lua step already running on the server cannot be interrupted; the breaker bounds that.');
@@ -40,6 +41,8 @@ if (!allowed.includes(command)) {
   console.log('         read-only registration audit query; run `registrations --help` for coverage and exit codes');
   console.log('       node scripts/gptqueue-doctor.mjs remap-runtime-mailbox --redis-url URL --client codex|pi --runtime-id ID --from MAILBOX --to MAILBOX');
   console.log('         [--apply yes] [--accept-incomplete-disclosure yes] [--max-correlation-scan N]');
+  console.log('       gptqueue-doctor retire-mailbox --redis-url URL --name EXACT [--apply yes --generation SHA256 --state SHA1 --token UUID] [--timeout-seconds N] (dry run by default)');
+  console.log('       gptqueue-doctor undo-retirement --redis-url URL --name EXACT --generation SHA256 --token UUID [--timeout-seconds N]');
   console.log('       Repoint one runtime\'s mailbox mapping from a dormant FROM to a live TO (dry run unless --apply yes). Previews both');
   console.log('       mailboxes\' retained work (queue, claims, outstanding reply correlations); moves none. Correlations come from a bounded');
   console.log('       SCAN of about N keyspace entries (default 200000); if it stops at that cap, or a record cannot be read, the disclosure is incomplete and the remap');
@@ -56,6 +59,7 @@ const remapCommand = command === 'remap-runtime-mailbox';
 const optionError = message => remapCommand ? new UsageError(message) : new Error(message);
 const REMAP_OPTIONS = ['--redis-url', '--client', '--runtime-id', '--from', '--to', '--apply', '--accept-incomplete-disclosure', '--max-correlation-scan'];
 let redis = null;
+let retirementTimer = null;
 try {
   const options = {};
   // reap-offline takes boolean flags; strip them before the pair parser.
@@ -91,10 +95,39 @@ try {
       throw new UsageError('--max-correlation-scan must be a positive integer');
     }
   }
+  if (command === 'retire-mailbox' || command === 'undo-retirement') {
+    const allowedRetirement = command === 'retire-mailbox'
+      ? ['--redis-url', '--name', '--apply', '--generation', '--state', '--token', '--timeout-seconds']
+      : ['--redis-url', '--name', '--generation', '--token', '--timeout-seconds'];
+    const unknown = Object.keys(options).filter(key => !allowedRetirement.includes(key));
+    if (unknown.length) throw new UsageError(`Unknown option(s) for ${command}: ${unknown.join(', ')}`);
+    required('--redis-url'); required('--name');
+    if (command === 'retire-mailbox' && options['--apply'] !== undefined && options['--apply'] !== 'yes') throw new UsageError('Pass --apply yes to apply');
+    const seconds = options['--timeout-seconds'] === undefined ? 30 : Number(options['--timeout-seconds']);
+    if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 300) throw new UsageError('--timeout-seconds must be an integer from 1 to 300');
+    retirementTimer = setTimeout(() => { console.error(`error: ${command} exceeded --timeout-seconds ${seconds}; server outcome unknown`); process.exit(3); }, seconds * 1000);
+  }
   if (!configOnly) redis = new Redis(required('--redis-url'));
   const diagnostics = configOnly ? null : new AgentDiagnostics(redis);
   let result;
   switch (command) {
+    case 'retire-mailbox': {
+      const name = required('--name');
+      const applying = options['--apply'] === 'yes';
+      const plan = await planExactRetirement(redis, name, applying ? options['--token'] : undefined);
+      if (!plan) { result = { status: 'not_registered', name: options['--name'] }; break; }
+      if (applying && (options['--generation'] !== plan.generation || !/^[0-9a-f]{40}$/u.test(options['--state'] ?? '') || !options['--token'])) throw new Error('Apply requires the exact --generation, --state and --token from a fresh dry run');
+      const outcome = applying ? await applyExactRetirement(redis, { ...plan, state: options['--state'] }) : await preflightExactRetirement(redis, plan);
+      const [status, state] = outcome.startsWith('ready:') ? ['ready', outcome.slice(6)] : [outcome, options['--state']];
+      result = { mode: applying ? 'apply' : 'dry_run', name, generation: plan.generation, state, token: plan.token, status };
+      break;
+    }
+    case 'undo-retirement': {
+      const name = required('--name'), token = required('--token'), generation = required('--generation');
+      if (!/^[0-9a-f]{64}$/u.test(generation)) throw new Error('Undo requires the original 64-character generation');
+      result = { name, status: await undoExactRetirement(redis, { name, token, generation, registry_value: '' }) };
+      break;
+    }
     case 'agent': result = await diagnostics.details(required('--agent')); break;
     case 'find': result = await diagnostics.find({ query: options['--query'], working_directory: options['--cwd'] }); break;
     case 'delivery': result = await diagnostics.delivery(required('--agent'), required('--message-id')); break;
@@ -249,4 +282,4 @@ try {
 } catch (error) {
   console.error(`error: ${error?.message ?? String(error)}`);
   process.exit(error instanceof UsageError ? 1 : 2);
-} finally { if (redis) await redis.quit(); }
+} finally { if (redis) await redis.quit(); if (retirementTimer) clearTimeout(retirementTimer); }

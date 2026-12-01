@@ -90,6 +90,7 @@ return pruned
  * Returns {'ok', taken-over...} or {'held', holder sid}.
  */
 const CLAIM_NAME_SCRIPT = `
+if redis.call('EXISTS', KEYS[6]) == 1 then return {'retired'} end
 local dead = {}
 for sid in string.gmatch(ARGV[6], '%S+') do dead[sid] = true end
 local removals = {}
@@ -177,6 +178,7 @@ export interface ClaimOptions {
  * reads precede the writes. ARGV: 1 name, 2 value.
  */
 const WRITE_PROVISIONAL_REGISTRY_SCRIPT = `
+if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
 local prev = redis.call('HGET', KEYS[1], ARGV[1])
 local pend = redis.call('HGET', KEYS[2], ARGV[1])
 local carried = redis.call('HGET', KEYS[3], ARGV[1])
@@ -189,6 +191,7 @@ if restore then
 else
   redis.call('HDEL', KEYS[3], ARGV[1])
 end
+redis.call('DEL', KEYS[5])
 return 1
 `;
 
@@ -200,6 +203,7 @@ return 1
  * ARGV: 1 name, 2 v. Returns 1 when it undid the write.
  */
 const UNDO_REGISTRY_WRITE_SCRIPT = `
+if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
 if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then
   if redis.call('HGET', KEYS[2], ARGV[1]) == ARGV[2] then
     redis.call('HDEL', KEYS[2], ARGV[1])
@@ -219,6 +223,7 @@ return 1
 
 /** Publish a completed registry value and drop the name's rollback state. ARGV: 1 name, 2 value. */
 const PUBLISH_REGISTRATION_SCRIPT = `
+if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
@@ -240,6 +245,7 @@ return 1
  */
 const PUBLISH_REGISTRATION_AUDITED_SCRIPT = `
 ${auditOrGapLua}
+if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
 for i = 1, 3 do
   local t = redis.call('TYPE', KEYS[i]).ok
   if t ~= 'hash' and t ~= 'none' then return redis.error_reply('WRONGTYPE registration key ' .. KEYS[i] .. ' is ' .. t) end
@@ -324,12 +330,13 @@ export class SessionStore {
     const deadHolders = await this.deadLocalHolders(agentName, host, pidns);
     const claim = (await this.redis.eval(
       CLAIM_NAME_SCRIPT,
-      5,
+      6,
       SESSION_KEYS.agentSessions(agentName),
       SESSION_KEYS.session(sessionId),
       SESSION_KEYS.lease(sessionId),
       SESSION_KEYS.identityAudit,
       SESSION_KEYS.provisional,
+      SESSION_KEYS.retired(agentName),
       agentName,
       sessionId,
       options.shared ? "1" : "0",
@@ -365,6 +372,9 @@ export class SessionStore {
         { name: agentName, holder_session_tag: sessionTag(holder), holder_liveness_verifiable: !!pid && !!holderHost, holder_lease_ttl_ms: ttlMs }
       );
     }
+    if (claim[0] === "retired") {
+      throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired. Restore it with gptqueue-doctor undo-retirement before registering it.`, { name: agentName });
+    }
 
     // Publish the name's provisional registry value, recording what a
     // rollback restores (RF3, FIX2, R2). It is exactly the JSON JavaScript
@@ -379,14 +389,16 @@ export class SessionStore {
     try {
       // COR-F2: a fresh registration of a name supersedes any forwarding
       // tombstone a retired holder of that name left behind.
-      await this.redis.del(SESSION_KEYS.forward(agentName));
-      await this.redis.eval(
+      const published = await this.redis.eval(
         WRITE_PROVISIONAL_REGISTRY_SCRIPT,
-        3,
+        5,
         ...REGISTRY_ROLLBACK_KEYS,
+        SESSION_KEYS.retired(agentName),
+        SESSION_KEYS.forward(agentName),
         agentName,
         written
       );
+      if (published !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
     } catch (error) {
       await this.redis
         .multi()
@@ -417,13 +429,15 @@ export class SessionStore {
   async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent): Promise<void> {
     if (audit === undefined) {
       // A metadata republish of an already-audited session.
-      await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 3, ...REGISTRY_ROLLBACK_KEYS, agentName, value);
+      const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 4, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName), agentName, value);
+      if (result !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
       return;
     }
     // Best-effort audit: an unusable audit key records a gap, never a failure.
-    await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, 5, ...REGISTRY_ROLLBACK_KEYS,
-      SESSION_KEYS.registrationAudit, SESSION_KEYS.registrationAuditGap,
+    const result = await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, 6, ...REGISTRY_ROLLBACK_KEYS,
+      SESSION_KEYS.registrationAudit, SESSION_KEYS.registrationAuditGap, SESSION_KEYS.retired(agentName),
       agentName, value, REGISTRATION_AUDIT_MAXLEN, ...auditFieldList(audit));
+    if (result === -1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
   }
 
   /**
@@ -433,8 +447,9 @@ export class SessionStore {
   async undoRegistryWrite(write: RegistryWrite): Promise<boolean> {
     const undone = await this.redis.eval(
       UNDO_REGISTRY_WRITE_SCRIPT,
-      3,
+      4,
       ...REGISTRY_ROLLBACK_KEYS,
+      SESSION_KEYS.retired(write.agent_name),
       write.agent_name,
       write.written
     );

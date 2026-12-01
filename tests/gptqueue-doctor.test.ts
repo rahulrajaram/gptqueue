@@ -497,6 +497,34 @@ describe("gptqueue-doctor CLI", () => {
       await unchanged(s);
     });
   });
+
+  it("retire-mailbox requires an exact dry-run generation and state, then restores", async () => {
+    const name = `claude-cli-${randomUUID()}`;
+    const near = `${name}-near`;
+    await seedAgent(name);
+    await seedAgent(near);
+    const before = await redis.hget(SESSION_KEYS.registry, name);
+    const args = ["--redis-url", TEST_REDIS_URL, "--name", name];
+    const dry = run(["retire-mailbox", ...args]);
+    expect(dry.status, dry.stderr).toBe(0);
+    const plan = JSON.parse(dry.stdout) as { status: string; generation: string; state: string; token: string };
+    expect(plan.status).toBe("ready");
+    expect(plan.generation).toMatch(/^[0-9a-f]{64}$/u);
+    expect(plan.state).toMatch(/^[0-9a-f]{40}$/u);
+    expect(dry.stdout).not.toContain("registry_value");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBe(before);
+    const missing = run(["retire-mailbox", ...args, "--apply", "yes", "--generation", plan.generation, "--token", plan.token]);
+    expect(missing.status).toBe(2);
+    const applied = run(["retire-mailbox", ...args, "--apply", "yes", "--generation", plan.generation, "--state", plan.state, "--token", plan.token]);
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(JSON.parse(applied.stdout).status).toBe("applied");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBeNull();
+    expect(await redis.hget(SESSION_KEYS.registry, near)).not.toBeNull();
+    const restored = run(["undo-retirement", ...args, "--generation", plan.generation, "--token", plan.token]);
+    expect(restored.status, restored.stderr).toBe(0);
+    expect(JSON.parse(restored.stdout).status).toBe("restored");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBe(before);
+  });
 });
 
 describe("config subcommand (baseline lint, review fixes)", () => {
