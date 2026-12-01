@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Redis } from 'ioredis';
 import { SESSION_KEYS } from '../dist/core/keys.js';
+import { mailboxHeaders } from '../dist/core/mailbox-headers.js';
 import { AgentDiagnostics } from '../dist/core/agent-diagnostics.js';
 import { prepareContinuity, applyContinuity } from '../dist/core/mailbox-continuity.js';
 import { planRuntimeMailboxRemap, applyRuntimeMailboxRemap, remapPreview } from '../dist/core/runtime-mailbox-remap.js';
@@ -28,10 +29,11 @@ if (command === 'registrations') {
   if (outcome.stderr) console.error(outcome.stderr);
   process.exit(outcome.exitCode);
 }
-const allowed = ['registrations', 'agent', 'find', 'delivery', 'connection', 'config', 'continuity-plan', 'continuity-apply', 'sweep-provisional', 'reap-offline', 'remap-runtime-mailbox', 'retire-mailbox', 'undo-retirement'];
+const allowed = ['mailbox-headers', 'registrations', 'agent', 'find', 'delivery', 'connection', 'config', 'continuity-plan', 'continuity-apply', 'sweep-provisional', 'reap-offline', 'remap-runtime-mailbox', 'retire-mailbox', 'undo-retirement'];
 if (!allowed.includes(command)) {
   console.log('Usage: node scripts/gptqueue-doctor.mjs <registrations|agent|find|delivery|connection|config|continuity-plan|continuity-apply|sweep-provisional|reap-offline|retire-mailbox|undo-retirement> --redis-url redis://host/db [--agent NAME] [--message-id ID] [--query TEXT] [--thread-id ID] [--client codex|pi --runtime-id ID --cwd PATH --legacy yes --out PLAN] [--plan PLAN --apply yes] [--tier base|sandbox-auto|sandbox-max] [--limit N]');
-  console.log('       node scripts/gptqueue-doctor.mjs reap-offline --redis-url URL [--dry-run | --apply] [--min-age-hours N] [--limit N] [--max-keys N] [--timeout-seconds N] [--json]   (dry run unless --apply)');
+  console.log('       node scripts/gptqueue-doctor.mjs reap-offline --redis-url URL [--dry-run | --apply] [--min-age-hours N] [--limit N] [--after-name NAME] [--max-keys N] [--timeout-seconds N] [--json]   (dry run unless --apply)');
+  console.log('       mailbox-headers --redis-url URL --agent EXACT [--offset N] [--limit N] (queue and dead-letter headers only)');
   console.log('       --max-keys: growth breaker, refuse without scanning above this DBSIZE (default 25000). --timeout-seconds (default 30) kills this');
   console.log('       client only: a Lua step already running on the server cannot be interrupted; the breaker bounds that.');
   console.log('       reap-offline exit codes: 0 evaluated (skips/remaining are normal), 4 batch refused with nothing written (report.refused),');
@@ -126,6 +128,11 @@ try {
       const name = required('--name'), token = required('--token'), generation = required('--generation');
       if (!/^[0-9a-f]{64}$/u.test(generation)) throw new Error('Undo requires the original 64-character generation');
       result = { name, status: await undoExactRetirement(redis, { name, token, generation, registry_value: '' }) };
+      break;
+    }
+    case 'mailbox-headers': {
+      if (Object.keys(options).some(k => !['--redis-url', '--agent', '--limit', '--offset'].includes(k))) throw new Error('Unknown mailbox-headers option');
+      result = await mailboxHeaders(redis, required('--agent'), Number(options['--offset'] ?? 0), Number(options['--limit'] ?? 100));
       break;
     }
     case 'agent': result = await diagnostics.details(required('--agent')); break;
@@ -225,7 +232,7 @@ try {
       break;
     // Operator reaper for empty offline sidecar names. Dry run unless --apply is explicit.
     case 'reap-offline': {
-      const unknown = Object.keys(options).filter(key => !['--redis-url', '--min-age-hours', '--limit', '--max-keys', '--timeout-seconds'].includes(key));
+      const unknown = Object.keys(options).filter(key => !['--redis-url', '--min-age-hours', '--limit', '--max-keys', '--timeout-seconds', '--after-name'].includes(key));
       if (unknown.length) throw new Error(`Unknown option(s) for reap-offline: ${unknown.join(', ')}`);
       const positive = (key, fallback) => {
         if (options[key] === undefined) return fallback;
@@ -238,13 +245,13 @@ try {
       const timeoutSeconds = positive('--timeout-seconds', 30);
       setTimeout(() => { console.error(`error: reap-offline exceeded --timeout-seconds ${timeoutSeconds}`); process.exit(3); }, timeoutSeconds * 1000).unref();
       const report = await reapOfflineIdentities(redis, { dryRun: !flags.has('--apply'),
-        minAgeMs: positive('--min-age-hours', 24) * 3600 * 1000, limit: positive('--limit', undefined), maxKeys: positive('--max-keys', undefined) });
+        afterName: options['--after-name'], minAgeMs: positive('--min-age-hours', 24) * 3600 * 1000, limit: positive('--limit', undefined), maxKeys: positive('--max-keys', undefined) });
       if (!flags.has('--json')) {
         console.log(`${report.dry_run ? 'DRY RUN' : 'APPLIED'}: examined ${report.examined} '${report.name_prefix}*' names`);
         for (const [reason, count] of Object.entries(report.counts)) console.log(`  ${reason}: ${count}`);
         console.log(`  note: ${report.retained}`);
         if (report.keyspace_too_large) console.log(`  REFUSED: keyspace ${report.keyspace_keys} keys > --max-keys ${report.max_keys}; nothing scanned or written`);
-        if (report.remaining > 0) console.log(`  remaining: ${report.remaining} more eligible names beyond this batch; re-run to continue`);
+        if (report.remaining > 0) console.log(`  remaining: ${report.remaining} untested names beyond this batch; next --after-name: ${report.next_after ?? "none"}`);
         if (report.dry_run) console.log('  re-run with --apply to reap');
       }
       result = flags.has('--json') ? report : undefined;
