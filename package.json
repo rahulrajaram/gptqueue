@@ -17,7 +17,7 @@
     "hooks:install": "scripts/install-commithooks",
     "dev": "tsc --watch",
     "test": "vitest run",
-    "test:push-contract": "npm run build && vitest run --config vitest.push-contract.config.ts tests/send-correlation.test.ts tests/watchdog-push.test.ts tests/dlq-notice.test.ts",
+    "test:push-contract": "npm run build && vitest run --config vitest.push-contract.config.ts",
     "test:py": "python3 tests/inbox-hook-installer.test.py && python3 tests/install-commithooks.test.py",
     "test:watch": "vitest",
     "prepublishOnly": "npm test"
