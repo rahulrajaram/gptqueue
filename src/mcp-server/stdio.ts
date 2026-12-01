@@ -7,14 +7,13 @@ import { holdToolCallsUntil, registerClaudeAware, registerUntilFinal, startClaud
 import { isWorkerSession } from "../claude/worker-mode.js";
 
 /**
- * The direct-Redis stdio server, unchanged from the previous release.
+ * The direct-Redis stdio server.
  *
- * Extracted verbatim from the entry point so the daemon switch can decide
- * where Redis lives before any server starts; behaviour, registration order and
- * shutdown are exactly as before.
+ * Extracted from the entry point so the daemon switch can decide where Redis
+ * lives before any server starts. `registerAdapterTools` lets a runtime-specific
+ * entry (the Claude stdio wrapper) add its own tools on the same client.
  */
-export async function startStdioServer(): Promise<void> {
-
+export async function startStdioServer(registerAdapterTools?: (server: McpServer, client: RedisClient) => void): Promise<void> {
   // Name comes from CLI arg or env var. If neither, starts unregistered.
   // A headless worker session (worker-mode.ts) is not auto-registered from its
   // inherited env: no mailbox, session record or lease; explicit register_agent
@@ -31,6 +30,7 @@ export async function startStdioServer(): Promise<void> {
   }, { instructions: GPTQUEUE_INSTRUCTIONS });
 
   registerTools(server, redisClient);
+  registerAdapterTools?.(server, redisClient);
 
   // Under Claude Code, publish the identity this server holds so the session's
   // hooks and inbox watcher use it instead of re-deriving a name (ID-2).
