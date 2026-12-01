@@ -71,8 +71,8 @@ jobs:
       - name: Build node-pty
         run: npm rebuild node-pty
 
-      - name: Build
-        run: npm run build
+      - name: Verify compiled push contract
+        run: npm run test:push-contract
 
       - name: Run tests
         run: npm test
