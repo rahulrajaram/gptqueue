@@ -1,5 +1,7 @@
+import { flushTestKeys } from "./helpers/redis-test-utils.js";
+import { Redis } from "ioredis";
 import { testRedisUrl } from "./helpers/test-redis.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { beforeEach, afterEach, afterAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { createRuntimeController } from "../src/registered-shell/runtime-controller.js";
@@ -13,7 +15,16 @@ const WORKDIR = "/tmp/runtime-controller-test";
 /** Drives the bind_runtime controller state machine end to end against Redis. */
 describe("runtime controller (bind_runtime)", () => {
   const cleanup: Array<() => Promise<unknown>> = [];
-  afterEach(async () => { for (const step of cleanup.splice(0).reverse()) await step().catch(() => undefined); });
+  const clearPrivateState = async () => {
+    const redis = new Redis(TEST_REDIS_URL);
+    try { await flushTestKeys(redis, TEST_REDIS_URL); }
+    finally { await redis.quit(); }
+  };
+  beforeEach(clearPrivateState);
+  afterEach(async () => {
+    for (const step of cleanup.splice(0).reverse()) await step().catch(() => undefined);
+    await clearPrivateState();
+  });
 
   const setup = async () => {
     runtimeId = `rt-${randomUUID()}`;
@@ -170,3 +181,9 @@ describe("runtime controller (bind_runtime)", () => {
   });
 });
 
+
+afterAll(async () => {
+  const verifier = new Redis(TEST_REDIS_URL);
+  try { expect((await verifier.keys("gptq:*")).length).toBe(0); }
+  finally { await verifier.quit(); }
+});
