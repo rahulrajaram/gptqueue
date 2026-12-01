@@ -2,6 +2,7 @@ import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
 import type { RedisClient } from "../redis-client.js";
 import type { QueueMessage } from "../types.js";
+import { RecipientChangedError } from "../../core/mailbox-store.js";
 import { bindSession, ensureSessionBinding } from "./session-binding.js";
 import { toolResult, type ToolPayload } from "../tool-result.js";
 import {
@@ -378,6 +379,24 @@ async function resolveRecipient(
   return { ok: false, error: { code: "unknown_recipient", message: "" } };
 }
 
+async function deliverLateReply(client: RedisClient, params: z.infer<typeof sendMessageSchema>) {
+  if ((params.type !== "result" && params.type !== "error") || !params.in_reply_to) return unknownRecipient(params.to);
+  const { agent: sender } = await bindSession(client, params.session_id);
+  const late = await client.sendLateReply({
+    id: uuidv4(), from: sender, to: params.to, timestamp: new Date().toISOString(),
+    type: params.type,
+    payload: { content: params.content, metadata: params.metadata, in_reply_to: params.in_reply_to },
+  }, params.idempotency_key);
+  if (late.status === "sent" || late.status === "duplicate") {
+    return toolResult({ status: late.status, message_id: late.messageId,
+      to: late.to, deduplicated: late.status === "duplicate" });
+  }
+  if (late.status === "full") return toolResult({ status: "error", error: {
+    code: "QUEUE_FULL", message: "Queue full after retries", retryable: true, reason: late.reason,
+  }, to: params.to }, true);
+  return unknownRecipient(params.to);
+}
+
 export async function sendMessage(
   client: RedisClient,
   params: z.infer<typeof sendMessageSchema>
@@ -387,10 +406,17 @@ export async function sendMessage(
   await ensureSessionBinding(client, params.session_id);
 
   const resolved = await resolveRecipient(client, params.to);
-  if (!resolved.ok) {
-    if (resolved.error.code === "unknown_recipient") {
+  const correlated = (params.type === "result" || params.type === "error") && !!params.in_reply_to;
+  const changedRecipient = correlated && resolved.ok
+    ? await client.correlationRecipientChanged(params.in_reply_to!, params.to, client.agentName ?? "") : false;
+  if (!resolved.ok || changedRecipient) {
+    if (changedRecipient || (!resolved.ok && resolved.error.code === "unknown_recipient")) {
+      if ((params.type === "result" || params.type === "error") && params.in_reply_to) {
+        return deliverLateReply(client, params);
+      }
       return unknownRecipient(params.to);
     }
+    if (resolved.ok) throw new Error("Unreachable recipient resolution state");
     return toolResult(
       {
         status: "error",
@@ -416,9 +442,15 @@ export async function sendMessage(
     },
   };
 
-  const outcome = params.idempotency_key
-    ? await client.sendMessageIdempotent(message, params.idempotency_key)
-    : await client.sendMessageWithOutcome(message);
+  let outcome;
+  try {
+    outcome = params.idempotency_key
+      ? await client.sendMessageIdempotent(message, params.idempotency_key)
+      : await client.sendMessageWithOutcome(message);
+  } catch (error) {
+    if (error instanceof RecipientChangedError) return deliverLateReply(client, params);
+    throw error;
+  }
 
   if (outcome.status === "full") {
     return toolResult({

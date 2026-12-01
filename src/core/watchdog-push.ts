@@ -15,8 +15,8 @@
  * check (limited: nothing changes beyond trimming expired rate entries), then
  * the normal enqueue, and finally the rate entry at Redis TIME.
  *
- * Extra KEYS[9]: the recipient's rate set. Extra ARGV[13]: fire key, ARGV[14]: cap
- * (ARGV[12] is the base script's outstanding-key prefix).
+ * Extra KEYS[9]: the recipient's rate set. Extra ARGV[18]: fire key, ARGV[19]: cap
+ * (ARGV[13..15] are optional task-admission identity; ARGV[16] is original address, ARGV[17] is session fingerprint).
  * Returns {3, id} when limited; otherwise the base script's replies.
  */
 
@@ -31,11 +31,11 @@ const RATE_CHECK = `
 local clock = redis.call('TIME')
 local rate_now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[9], '-inf', rate_now - ${WATCHDOG_RATE_WINDOW_MS})
-local rate_member = redis.call('ZSCORE', KEYS[9], ARGV[13])
-if not rate_member and redis.call('ZCARD', KEYS[9]) >= tonumber(ARGV[14]) then return {3, ARGV[3]} end`;
+local rate_member = redis.call('ZSCORE', KEYS[9], ARGV[18])
+if not rate_member and redis.call('ZCARD', KEYS[9]) >= tonumber(ARGV[19]) then return {3, ARGV[3]} end`;
 
 const RATE_RECORD = `-- X3: the enqueue happened; count it at Redis TIME (an existing member takes no new slot).
-if not rate_member then redis.call('ZADD', KEYS[9], rate_now, ARGV[13]) end
+if not rate_member then redis.call('ZADD', KEYS[9], rate_now, ARGV[18]) end
 redis.call('EXPIRE', KEYS[9], ${WATCHDOG_RATE_SET_TTL_SECONDS})
 `;
 

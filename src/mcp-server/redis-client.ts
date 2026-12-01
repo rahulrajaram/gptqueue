@@ -2,12 +2,12 @@ import { Redis } from "ioredis";
 import { HEARTBEAT_TTL, HEARTBEAT_INTERVAL } from "./types.js";
 import type { QueueMessage } from "./types.js";
 import { SESSION_KEYS, CLAIM_KEYS, DLQ_KEYS, DLQ_PROVISIONAL, SESSION_DEFAULTS } from "../core/keys.js";
-import { sessionTag } from "../core/session-tag.js";
+import { sessionTag, sessionFingerprint } from "../core/session-tag.js";
 import { auditClaudeSession, auditOrGapLua, auditRuntime, REGISTRATION_AUDIT_MAXLEN, type RegistrationAuditEvent } from "../core/registration-audit.js";
 import { occupancyGuardLua, recheckHintLua } from "../core/occupancy-guard.js";
 import { AdoptionRefusedError, parseGuardReply, RUNTIME_ADOPTION_REFUSALS } from "../core/adoption-refusal.js";
 import { sweepProvisional } from "../core/provisional-sweeper.js";
-import { MailboxStore, type QueueStatusEntry } from "../core/mailbox-store.js";
+import { MailboxStore, type QueueStatusEntry, type TaskAdmissionIdentity } from "../core/mailbox-store.js";
 import { SessionStore } from "../core/session-store.js";
 import { CustodyStore } from "../core/custody-store.js";
 import { ActorDirectory } from "../core/actor-directory.js";
@@ -155,6 +155,8 @@ export class RedisClient {
    * records ONCE — never per entry, since retained ids share that one mailbox.
    */
   private _retainedOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
+  /** Set only after restoreRuntimeMailbox verified the service mapping. Rechecked by admission Lua. */
+  private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
   private readonly custodyStore: CustodyStore;
@@ -211,6 +213,18 @@ export class RedisClient {
 
   get sessionId(): string | null {
     return this._sessionId;
+  }
+
+  /** Internal runtime adapter hint; never treated as authority without Redis's atomic recheck. */
+  noteVerifiedRuntimeMapping(agent: string, key: string, value: string): void {
+    this.verifiedRuntimeMapping = { agent, key, value };
+  }
+
+  private taskAdmissionIdentity(): TaskAdmissionIdentity | undefined {
+    if (!this._sessionId) return undefined;
+    const mapping = this.verifiedRuntimeMapping;
+    return { sessionId: this._sessionId,
+      ...(mapping?.agent === this._agentName ? { runtimeMapping: { key: mapping.key, value: mapping.value } } : {}) };
   }
 
   get registered(): boolean {
@@ -342,6 +356,9 @@ export class RedisClient {
       redis.call('HDEL', KEYS[14], ARGV[2])
       redis.call('HDEL', KEYS[15], ARGV[2])
       redis.call('HDEL', KEYS[2], ARGV[1])
+      -- This live session itself crossed the provisional identity boundary.
+      -- The tag is non-bearer; the mapping is checked again by late delivery.
+      redis.call('SET', KEYS[21], cjson.encode({target=ARGV[2], mapping_key=KEYS[1], mapping_value=ARGV[4]}), 'EX', 604800)
       redis.call('DEL', KEYS[12])
       -- Work a peer sent to the provisional source name moves with the
       -- identity, in this same atomic step, to the bound mailbox's tail.
@@ -349,17 +366,17 @@ export class RedisClient {
       ${forwardProvisionalLua("KEYS[8]", "KEYS[16]", "ARGV[1]", "ARGV[2]")}
       if moved > 0 then redis.call('XADD', KEYS[17], '*', 'type', 'forwarded') end
       redis.call('SREM', '${SESSION_KEYS.provisional}', ARGV[1])
-      redis.call('XADD', KEYS[13], 'MAXLEN', '~', 1000, '*', 'event', 'runtime_continuity', 'target', ARGV[2], 'source', ARGV[1], 'runtime_id', ARGV[5], 'session_id', ARGV[3])
+      redis.call('XADD', KEYS[13], 'MAXLEN', '~', 1000, '*', 'event', 'runtime_continuity', 'target', ARGV[2], 'source', ARGV[1], 'runtime_id', ARGV[5], 'session_tag', ARGV[10])
       -- Best-effort: an unusable audit key records an audit gap instead.
       audit_or_gap(KEYS[19], KEYS[20], ARGV[11], {'event', 'registered', 'name', ARGV[2], 'session_tag', ARGV[10],
         'runtime', runtime, 'pid', ARGV[7], 'cwd', cwd, 'claude_session', ARGV[9], 'via', 'adoption'})
       return 1
-    `, 20, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(this._sessionId), SESSION_KEYS.lease(this._sessionId),
+    `, 21, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(this._sessionId), SESSION_KEYS.lease(this._sessionId),
       SESSION_KEYS.agentSessions(source), SESSION_KEYS.agentSessions(target), wrapper(target),
       SESSION_KEYS.queue(source), CLAIM_KEYS.index(source), SESSION_KEYS.outboundActivity(source), wrapper(source),
       SESSION_KEYS.heartbeat(source), SESSION_KEYS.continuityAudit, SESSION_KEYS.registryPending, SESSION_KEYS.registryRestore,
       SESSION_KEYS.queue(target), SESSION_KEYS.inboxEvents(target), CLAIM_KEYS.index(target), SESSION_KEYS.registrationAudit,
-      SESSION_KEYS.registrationAuditGap, source, target, this._sessionId, expectedMapping, runtimeId ?? "",
+      SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(this._sessionId)), source, target, this._sessionId, expectedMapping, runtimeId ?? "",
       defaultRuntime, String(process.pid), process.cwd(), auditClaudeSession(defaultRuntime, process.env), sessionTag(this._sessionId),
       String(REGISTRATION_AUDIT_MAXLEN));
     // Throws a plain Error for an unexpected reply: infrastructure, never a refusal.
@@ -377,6 +394,7 @@ export class RedisClient {
       this._ownedRegistration = Object.freeze({ name: target, sessionId: this._sessionId });
       if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
     }
+    this.verifiedRuntimeMapping = null;
     this.startHeartbeat();
     this.notifyIdentity();
   }
@@ -435,6 +453,7 @@ export class RedisClient {
     // Resumed, not created: teardown must never close it. Any registration this
     // connection already owns stays tracked separately.
     this._ownership = "borrowed";
+    this.verifiedRuntimeMapping = null;
 
     // Refresh the lease to prove we're alive
     this.sessionStore.startLeaseRefresh(sessionId);
@@ -598,6 +617,7 @@ export class RedisClient {
         await this.releaseIfSuperseded(previousOwned);
       }
     }
+    this.verifiedRuntimeMapping = null;
 
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
@@ -860,6 +880,7 @@ export class RedisClient {
   ): void {
     this._agentName = null;
     this._sessionId = null;
+    this.verifiedRuntimeMapping = null;
     if (owned !== null && owned.name === name && owned.sessionId === sessionId) {
       // The owned registration WAS the current identity: this close consumed it.
       this._ownedRegistration = null;
@@ -879,6 +900,7 @@ export class RedisClient {
 
     this._ownership = null;
     this._ownedRegistration = null;
+    this.verifiedRuntimeMapping = null;
 
     // Release retained same-name sessions BEFORE the owned one, so the heartbeat
     // step sees no stale member and the name is freed immediately, not on a TTL.
@@ -912,12 +934,32 @@ export class RedisClient {
   /** sendMessage, reporting the refusal reason when the mailbox stayed full. */
   async sendMessageWithOutcome(message: QueueMessage) {
     this.requireRegistered();
-    return this.mailbox.sendWithOutcome(message);
+    return this.mailbox.sendWithOutcome(message, 10, this.taskAdmissionIdentity());
   }
 
   async sendMessageIdempotent(message: QueueMessage, idempotencyKey: string) {
     const sender = this.requireRegistered();
-    return this.mailbox.sendIdempotent(message, sender, idempotencyKey);
+    return this.mailbox.sendIdempotent(message, sender, idempotencyKey, 10, this.taskAdmissionIdentity());
+  }
+
+  async sendLateReply(message: QueueMessage, idempotencyKey?: string) {
+    this.requireRegistered();
+    return this.mailbox.sendLateReply(message, this.taskAdmissionIdentity(), idempotencyKey);
+  }
+
+  /** Read-only preflight; the late script repeats all authority checks. */
+  async correlationRecipientChanged(taskId: string, recipient: string, responder: string): Promise<boolean> {
+    const raw = await this.redis.get(SESSION_KEYS.taskLedger(taskId));
+    if (!raw) return false;
+    let entry: unknown;
+    try { entry = JSON.parse(raw); } catch { return false; }
+    if (!entry || typeof entry !== "object") return false;
+    const task = entry as Record<string, unknown>;
+    if (task.from !== recipient || task.to !== responder) return false;
+    if (typeof task.from_session_tag === "string" &&
+        await this.redis.exists(SESSION_KEYS.adoptedSession(recipient, task.from_session_tag))) return true;
+    if (typeof task.from_registration_value !== "string") return false;
+    return await this.redis.hget(SESSION_KEYS.registry, recipient) !== task.from_registration_value;
   }
 
   async receiveMessage(timeout: number = 5, signal?: AbortSignal): Promise<QueueMessage | null> {

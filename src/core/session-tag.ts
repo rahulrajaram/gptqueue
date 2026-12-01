@@ -9,3 +9,7 @@ import { createHash } from "node:crypto";
  */
 export const sessionTag = (sid: string): string =>
   `sid-sha256:${createHash("sha256").update(sid).digest("hex").slice(0, 12)}`;
+
+/** Full non-bearer incarnation discriminator for internal continuity keys. */
+export const sessionFingerprint = (sid: string): string =>
+  `sid-sha256:${createHash("sha256").update(sid).digest("hex")}`;

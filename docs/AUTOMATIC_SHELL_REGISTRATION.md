@@ -375,6 +375,48 @@ case, preserve both mailboxes and arrange an explicitly authorized resend to the
 verified current address; do not silently rewrite historical envelopes. The doctor
 never reloads the shared Codex daemon or migrates live mailboxes automatically.
 
+### Task admission identity evidence
+
+Task sends retain a seven-day admission record with their task ID, original
+addresses, subject, exact sender and recipient registration values when present, and a
+non-reversible tag of the sender's authenticated session. A registered shell
+also records its exact runtime mailbox mapping. The recipient mapping enters
+the task record only when a trusted runtime bind installed a proof for that
+exact registration and Redis still sees the same mapping at admission. The
+session bearer ID is never stored in the task record. Redis checks the sender's
+live session, membership and mapping in the enqueue transaction. A stale
+binding fails without enqueueing.
+
+When a requester registered under a provisional name sends a task and then
+successfully adopts its mapped mailbox in the **same live session**, the
+adoption records a seven-day continuation link keyed by the old name and
+non-reversible session tag. A delayed `result` or `error` addressed to that old
+name can follow the link only if the task record proves the original
+correlation and recipient mapping, the original outstanding request still
+names that recipient, and the actual responder's current authenticated
+session holds that same mapping. One Redis transaction checks those facts,
+checks the requester's current registration against its trusted runtime proof,
+enqueues at that mailbox, installs its exact outstanding
+owner for inbox eligibility, writes its wake event and answered marker, and
+deduplicates a stable retry. The same responder can reconnect and adopt its
+bound mailbox before replying. A retry of a reply sent before the requester's
+adoption keeps the original idempotent result while the existing 24-hour
+idempotency key is retained.
+
+Only this proven correlation can use the late route. Other sends to retired
+names remain unknown-recipient errors; unrelated traffic to a newly registered
+holder of the old name retains ordinary direct-address behavior. A reply for
+the prior holder is routed through its verified link, even when the name has
+been reused. Legacy task records without proof do not gain a late route.
+This does not prove a handoff to a different native thread, a claims transfer,
+or an operator remap; those paths still require an explicit resend to a
+verified address. A task initially addressed to a provisional recipient has
+no bound-recipient proof and is outside this route. The existing outbound
+fence may also refuse a provisional sender's adoption after a task send; this
+route applies only when ordinary adoption actually succeeds. Name, directory,
+role labels, caller UUIDs, and user-supplied session IDs never substitute for
+the authenticated binding checks.
+
 ### Refused runtime mailbox adoption
 
 When a reconnecting sidecar cannot adopt its mapped mailbox, no inbox dispatcher

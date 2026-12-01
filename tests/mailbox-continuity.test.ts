@@ -10,6 +10,7 @@ import { AdoptionRefusedError } from "../src/core/adoption-refusal.js";
 import type { RuntimeBinding } from "../src/registered-shell/runtime.js";
 import { flushTestKeys, assertPrivateTestRedis } from "./helpers/redis-test-utils.js";
 import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
+import { sessionTag } from "../src/core/session-tag.js";
 
 const redisUrl = testRedisUrl();
 assertPrivateTestRedis(redisUrl, "mailbox continuity tests");
@@ -372,7 +373,8 @@ describe("mailbox continuity operator API", () => {
     expect(entry.source).toBe(provisional);
     expect(entry.target).toBe(canonical);
     expect(entry.runtime_id).toBe(b.runtime_id);
-    expect(entry.session_id).toBe(client.sessionId);
+    expect(entry.session_tag).toBe(sessionTag(client.sessionId!));
+    expect(entry.session_id).toBeUndefined();
   });
 
   it("a refused adoption writes no audit event (D6)", async () => {

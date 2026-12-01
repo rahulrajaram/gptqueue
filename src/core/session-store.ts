@@ -255,6 +255,9 @@ for i = 4, #ARGV do fields[#fields + 1] = ARGV[i] end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+-- A new session must re-establish its trusted native mapping. This prevents
+-- an exact-byte registration replay from inheriting the prior holder's proof.
+redis.call('DEL', 'gptq:runtime-proof:' .. ARGV[1])
 return audit_or_gap(KEYS[4], KEYS[5], ARGV[3], fields)
 `;
 

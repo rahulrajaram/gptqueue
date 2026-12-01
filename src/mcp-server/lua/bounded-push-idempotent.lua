@@ -7,6 +7,36 @@
 -- {0, id, reason}.
 local existing = redis.call('GET', KEYS[3])
 if existing then return {2, existing} end
+local envelope = cjson.decode(ARGV[1])
+if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'table'
+    and type(envelope.payload.in_reply_to) == 'string' then
+  local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
+  if taskRaw then
+    local ok, task = pcall(cjson.decode, taskRaw)
+    if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
+        then
+      local adopted = type(task.from_session_tag) == 'string' and
+        redis.call('EXISTS', 'gptq:adopted-session:' .. task.from .. ':' .. task.from_session_tag) == 1
+      local replaced = type(task.from_registration_value) == 'string' and
+        redis.call('HGET', 'gptq:registry', task.from) ~= task.from_registration_value
+      if adopted or replaced then return {-3, ''} end
+    end
+  end
+end
+local session = ARGV[13] or ''
+local mappingKey, mappingValue = ARGV[14] or '', ARGV[15] or ''
+if ARGV[6] == 'task' and session ~= '' then
+  if redis.call('HGET', 'gptq:session:' .. session, 'agent_name') ~= ARGV[9]
+      or redis.call('EXISTS', 'gptq:lease:' .. session) ~= 1
+      or redis.call('SISMEMBER', 'gptq:agent-sessions:' .. ARGV[9], session) ~= 1
+      or redis.call('HEXISTS', 'gptq:registry', ARGV[9]) ~= 1 then return {-2, ''} end
+  if (mappingKey == '') ~= (mappingValue == '') then return {-2, ''} end
+  if mappingKey ~= '' then
+    local ok, mapping = pcall(cjson.decode, mappingValue)
+    if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[9]
+        or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
+  end
+elseif ARGV[6] == 'task' and (mappingKey ~= '' or mappingValue ~= '') then return {-2, ''} end
 -- KEYS[6] (COR-F2): the recipient's forwarding tombstone; see bounded-push.lua.
 local forwarded = redis.call('GET', KEYS[6])
 if forwarded then return {-1, forwarded} end
@@ -16,7 +46,21 @@ if refusal then return {0, ARGV[3], refusal} end
 if redis.call('TYPE', KEYS[2]).ok ~= 'none' and redis.call('TYPE', KEYS[2]).ok ~= 'hash' then return redis.error_reply('mailbox metadata key has wrong type') end
 if redis.call('TYPE', KEYS[4]).ok ~= 'none' and redis.call('TYPE', KEYS[4]).ok ~= 'stream' then return redis.error_reply('inbox event key has wrong type') end
 if redis.call('TYPE', KEYS[5]).ok ~= 'none' and redis.call('TYPE', KEYS[5]).ok ~= 'string' then return redis.error_reply('outstanding key has wrong type') end
-local envelope = cjson.decode(ARGV[1])
+-- Redis scripts do not roll back: read recipient evidence before the first write.
+local recipientRegistration = nil
+if ARGV[6] == 'task' then recipientRegistration = redis.call('HGET', 'gptq:registry', envelope.to) end
+local senderRegistration = nil
+local recipientProof = nil
+if ARGV[6] == 'task' then
+  senderRegistration = redis.call('HGET', 'gptq:registry', envelope.from)
+  local raw = redis.call('GET', 'gptq:runtime-proof:' .. envelope.to)
+  if raw then
+    local ok, proof = pcall(cjson.decode, raw)
+    if ok and type(proof) == 'table' and proof.registration == recipientRegistration
+        and type(proof.key) == 'string' and type(proof.value) == 'string'
+        and redis.call('GET', proof.key) == proof.value then recipientProof = proof end
+  end
+end
 redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'current_size', current + 1)
 redis.call('SET', KEYS[3], ARGV[3], 'EX', tonumber(ARGV[4]))
@@ -29,7 +73,13 @@ end
 -- (subject computed in TS); a result/error from the request's owner (the same
 -- ownership test that gates its wake event) marks the request answered.
 if ARGV[6] == 'task' then
-  redis.call('SET', KEYS[7], cjson.encode({from = envelope.from, to = envelope.to, subject = ARGV[10], sent_at = envelope.timestamp}), 'EX', 604800)
+  local ledger = {task_id = envelope.id, from = envelope.from, to = envelope.to, original_to = ARGV[16] or envelope.to, subject = ARGV[10], sent_at = envelope.timestamp}
+  if recipientRegistration then ledger.to_registration_value = recipientRegistration end
+  if senderRegistration then ledger.from_registration_value = senderRegistration end
+  if session ~= '' then ledger.from_session_tag = ARGV[17] end
+  if recipientProof then ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value end
+  if mappingKey ~= '' then ledger.from_runtime_mapping_key = mappingKey; ledger.from_runtime_mapping_value = mappingValue end
+  redis.call('SET', KEYS[7], cjson.encode(ledger), 'EX', 604800)
 elseif (ARGV[6] == 'result' or ARGV[6] == 'error') and owned then
   redis.call('SET', KEYS[8], ARGV[11], 'EX', 604800)
 end

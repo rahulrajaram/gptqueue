@@ -138,7 +138,7 @@ describe("watchdog send script (rate admission + enqueue in one script)", () => 
     expect(await redis.get(SESSION_KEYS.outstanding("wd-equiv-sender", watch.id))).toBe(watchTo);
     expect(await redis.get(SESSION_KEYS.outstanding("wd-equiv-sender", plain.id))).toBe(plainTo);
     const ledger = async (id: string) => JSON.parse((await redis.get(SESSION_KEYS.taskLedger(id)))!) as Record<string, string>;
-    expect({ ...(await ledger(watch.id)), to: "" }).toEqual({ ...(await ledger(plain.id)), to: "" });
+    expect({ ...(await ledger(watch.id)), task_id: "", to: "", original_to: "" }).toEqual({ ...(await ledger(plain.id)), task_id: "", to: "", original_to: "" });
     expect(await redis.get(SESSION_KEYS.idempotencyFor("wd-equiv-sender", watchTo, "k"))).toBe(watch.id);
     expect(await redis.get(SESSION_KEYS.idempotencyFor("wd-equiv-sender", plainTo, "k"))).toBe(plain.id);
     expect(await redis.hget(SESSION_KEYS.mailboxMeta(watchTo), "current_size")).toBe(await redis.hget(SESSION_KEYS.mailboxMeta(plainTo), "current_size"));

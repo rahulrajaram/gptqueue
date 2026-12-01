@@ -75,5 +75,25 @@ export const restoreRuntimeMailbox = async (client: RedisClient, binding: Runtim
         : new RuntimeMailboxAdoptionError(error, parsed.data.agent);
     }
   }
+  // This binding came from the authenticated sidecar and the mapping was
+  // checked by restore/adopt. Task admission rechecks the exact Redis value.
+  if (parsed.data.agent === client.requireRegistered()) {
+    const agent = parsed.data.agent;
+    const sid = client.sessionId;
+    if (!sid) throw new Error("Runtime mailbox session unavailable");
+    const proof = await client.adapterConnection.eval(`
+      if redis.call('GET', KEYS[1]) ~= ARGV[1]
+          or redis.call('HGET', KEYS[2], 'agent_name') ~= ARGV[2]
+          or redis.call('EXISTS', KEYS[3]) ~= 1
+          or redis.call('SISMEMBER', KEYS[4], ARGV[3]) ~= 1 then return 0 end
+      local registration = redis.call('HGET', KEYS[5], ARGV[2])
+      if not registration then return 0 end
+      redis.call('SET', KEYS[6], cjson.encode({key=KEYS[1], value=ARGV[1], registration=registration}))
+      return 1
+    `, 6, key, SESSION_KEYS.session(sid), SESSION_KEYS.lease(sid), SESSION_KEYS.agentSessions(agent),
+      SESSION_KEYS.registry, SESSION_KEYS.runtimeProof(agent), raw, agent, sid);
+    if (proof !== 1) throw new Error("Runtime mailbox proof changed during binding");
+    client.noteVerifiedRuntimeMapping(agent, key, raw);
+  }
   return client.requireRegistered();
 };

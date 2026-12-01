@@ -114,6 +114,10 @@ export const SESSION_KEYS = {
   /** Stable mailbox mapping for a (client, runtime_id) binding (string). */
   runtimeMailbox: (client: string, runtimeId: string) =>
     `gptq:runtime-mailbox:${sha256(JSON.stringify([client, runtimeId]))}`,
+  /** Exact trusted binding snapshot used only at task admission. */
+  runtimeProof: (agent: string) => `gptq:runtime-proof:${agent}`,
+  /** Adoption of a specific live session, keyed by its non-bearer tag. */
+  adoptedSession: (agent: string, tag: string) => `gptq:adopted-session:${agent}:${tag}`,
 
   /** Append-only audit of identity continuity adoptions (stream). */
   continuityAudit: "gptq:continuity-audit",
