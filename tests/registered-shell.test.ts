@@ -90,6 +90,25 @@ describe("registered shell boundaries", () => {
     expect(JSON.stringify(await client.listTools())).not.toContain("session_id");
   });
 
+  it("projects public task fields on bound claim and recovery reads", async () => {
+    const { client, shell, redis } = await connected();
+    const message = { id: "fixture-task", from: "fixture-sender", to: shell.agentName,
+      type: "task", timestamp: "2030-01-01T00:00:00.000Z",
+      payload: { content: "keep the task text", metadata: { session_id: "user-authored label" }, in_reply_to: "fixture-parent" } };
+    const marker = "private-envelope-fixture";
+    const raw = JSON.stringify({ ...message, internal: { marker }, payload: { ...message.payload, internal: marker } });
+    await redis.rpush(SESSION_KEYS.queue(shell.agentName), raw);
+    const claim = await client.callTool({ name: "claim_tasks", arguments: {} });
+    const details = await client.callTool({ name: "claim_details", arguments: { claim_id: json(claim).claim_id } });
+    for (const result of [claim, details]) {
+      for (const body of [json(result), result.structuredContent as ReturnType<typeof json>]) {
+        expect(body.claim).not.toHaveProperty("session_id");
+        expect(JSON.stringify(body)).not.toContain(marker);
+        expect(JSON.parse(body.claim.tasks[0])).toEqual(message);
+      }
+    }
+  });
+
   it("creates distinct identities for concurrent shells", async () => {
     const first = await connected(); const second = await connected();
     expect(first.shell.agentName).not.toBe(second.shell.agentName);

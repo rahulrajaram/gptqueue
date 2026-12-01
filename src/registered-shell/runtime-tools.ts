@@ -1,3 +1,4 @@
+import type { TaskClaim } from "../core/task-claim-store.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RedisClient } from "../mcp-server/redis-client.js";
@@ -29,6 +30,28 @@ const safe = async (work: () => Promise<ReturnType<typeof toolResult>>) => {
   try { return await work(); } catch (error) { return stableToolError(error); }
 };
 
+// Raw, pre-envelope tasks are still supported. In a queue message, the
+// sender owns content and metadata; transport extensions are private.
+const publicTask = (raw: string): string => {
+  let message;
+  try { message = JSON.parse(raw); } catch { return raw; }
+  if (!message || typeof message !== "object" || typeof message.id !== "string" ||
+      typeof message.from !== "string" || typeof message.to !== "string" ||
+      typeof message.timestamp !== "string" || typeof message.type !== "string" ||
+      typeof message.payload?.content !== "string") return raw;
+  const { id, from, to, timestamp, type, payload } = message;
+  const { content, metadata, in_reply_to } = payload;
+  return JSON.stringify({ id, from, to, timestamp, type, payload: { content, metadata, in_reply_to } });
+};
+
+const boundClaimResult = (result: ReturnType<typeof toolResult>) => {
+  const payload = result.structuredContent;
+  const claim = payload.claim as TaskClaim | null | undefined;
+  if (!claim) return result;
+  const { claim_id, actor_id, claimed_at, expires_at, tasks } = claim;
+  return toolResult({ ...payload, claim: { claim_id, actor_id, claimed_at, expires_at, tasks: tasks.map(publicTask) } });
+};
+
 /** Bound variants reuse the existing claim protocol and never expose session credentials. */
 export const registerRuntimeTools = (server: McpServer, client: RedisClient, runtime: RuntimeTools): void => {
   const events = new InboxEvents(client.adapterConnection);
@@ -39,9 +62,8 @@ export const registerRuntimeTools = (server: McpServer, client: RedisClient, run
       const payload = result.structuredContent as Record<string, unknown>;
       const claim = payload.claim as Record<string, unknown> | null | undefined;
       if (!claim) return result;
-      const { session_id: _privateSession, ...publicClaim } = claim;
       await traceClaimed(events, client.requireRegistered(), claim);
-      return toolResult({ ...payload, claim: publicClaim });
+      return boundClaimResult(result);
     }));
   const ackSchema = acknowledgeTasksSchema.omit({ session_id: true }).strict();
   server.tool("acknowledge_tasks", "Acknowledge your completed claim after sending any required correlated reply.",
@@ -55,7 +77,7 @@ export const registerRuntimeTools = (server: McpServer, client: RedisClient, run
     WRITABLE, async (params) => safe(() => renewClaim(client, renewSchema.parse(params))));
   const detailsSchema = claimDetailsSchema.omit({ session_id: true }).strict();
   server.tool("claim_details", "Fetch your own claim's full payloads by id (recovery read after compaction or a lost claim_tasks output).", detailsSchema.shape,
-    READ_ONLY, async (params) => safe(() => claimDetails(client, detailsSchema.parse(params))));
+    READ_ONLY, async (params) => safe(async () => boundClaimResult(await claimDetails(client, detailsSchema.parse(params)))));
   const releaseSchema = releaseClaimSchema.omit({ session_id: true }).strict();
   server.tool("release_claim", "Return your own claim's tasks to your inbox and remove the claim, so they can be claimed again.", releaseSchema.shape,
     WRITABLE, async (params) => safe(() => releaseClaim(client, releaseSchema.parse(params))));
