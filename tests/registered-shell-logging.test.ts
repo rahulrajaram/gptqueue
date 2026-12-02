@@ -66,6 +66,8 @@ describe("registered shell lifecycle logging", () => {
     const client = new Client({ name: "logging-test", version: "1" });
     try {
     const before = await events(dir, shell.agentName, "registration_complete");
+    expect(before.find((entry) => entry.event === "startup_started")?.loaded_release).toBe("unknown");
+    expect(before.find((entry) => entry.event === "registration_complete")).not.toHaveProperty("loaded_release");
     expect(before.map((event) => event.event)).toContain("registration_complete");
     expect(before.map((event) => event.event)).not.toContain("mcp_initialized");
     await client.connect(clientTransport);
