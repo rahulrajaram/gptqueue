@@ -5,6 +5,7 @@ import { Redis } from "ioredis";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { restoreRuntimeMailbox } from "../src/registered-shell/runtime-mailbox.js";
 import type { RuntimeBinding } from "../src/registered-shell/runtime.js";
+import { claimTasks } from "../src/mcp-server/tools/claim-tasks.js";
 import { sendMessage, sendMessageSchema } from "../src/mcp-server/tools/send-message.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { InboxEvents } from "../src/core/inbox-events.js";
@@ -27,6 +28,28 @@ describe("verified delayed correlated replies", () => {
     vi.restoreAllMocks();
     for (const client of clients.splice(0)) client.forceDisconnect();
     await flushTestKeys(redis, url); await redis.quit();
+  });
+
+  it.each([true, false])("reads the adopted inbox on an existing transport (explicit session: %s)", async (explicit) => {
+    const runtime = binding();
+    const owner = actor();
+    const target = "returning-owner";
+    await owner.register("both", target);
+    await restoreRuntimeMailbox(owner, runtime);
+    await owner.closeCurrentSession();
+
+    const original = actor();
+    const { session_id } = await original.register("both", "startup-address");
+    const adopter = actor();
+    await adopter.reconnectSession(session_id);
+    expect(await restoreRuntimeMailbox(adopter, { ...runtime, epoch: "two" })).toBe(target);
+    const sender = actor();
+    await sender.register("both", "sender");
+    const sent = await send(sender, { to: target, type: "task", content: "delivery" });
+    const result = await claimTasks(original, { max_batch: 1, ttl_seconds: 60, ...(explicit ? { session_id } : {}) });
+    expect(result.structuredContent).toMatchObject({ claimed: true, claim: { actor_id: target } });
+    expect(JSON.parse((result.structuredContent.claim as { tasks: string[] }).tasks[0]!)).toMatchObject({ id: sent.message_id, to: target });
+    expect(original.agentName).toBe(target);
   });
 
   it.each(["result", "error"] as const)("delivers one %s through public send after both sides continue, with exact ownership and name reuse protection", async (type) => {

@@ -436,6 +436,18 @@ export class RedisClient {
     }
   }
 
+  /** Refresh a cached address after this durable session was adopted by another transport. */
+  async ensureSession(sessionId: string): Promise<void> {
+    if (this._sessionId === sessionId && this._agentName) {
+      const name = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+      if (this._sessionId !== sessionId) {
+        throw new GptQueueError("SESSION_UNAVAILABLE", "Connection changed session during the request.");
+      }
+      if (name === this._agentName) return;
+    }
+    await this.reconnectSession(sessionId);
+  }
+
   /**
    * Reconnect to an existing session by session_id.
    * Looks up the session in Redis and populates local state.
@@ -445,7 +457,7 @@ export class RedisClient {
   async reconnectSession(sessionId: string): Promise<string> {
     const session = await this.sessionStore.getSession(sessionId);
     if (!session) {
-      throw new GptQueueError("SESSION_UNAVAILABLE", `Session ${sessionId} not found in Redis.`);
+      throw new GptQueueError("SESSION_UNAVAILABLE", "Session not found in Redis.");
     }
 
     this._sessionId = sessionId;

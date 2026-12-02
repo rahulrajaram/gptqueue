@@ -14,15 +14,8 @@ export async function ensureSessionBinding(
   client: RedisClient,
   sessionId?: string
 ): Promise<void> {
-  if (!sessionId) {
-    return;
-  }
-
-  if (client.sessionId === sessionId && client.registered) {
-    return;
-  }
-
-  await client.reconnectSession(sessionId);
+  const bound = sessionId ?? client.sessionId;
+  if (bound) await client.ensureSession(bound);
 }
 
 /**
