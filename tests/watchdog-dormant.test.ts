@@ -62,6 +62,18 @@ describe("schema 2 config admission", () => {
     expect(admitted.ok && admitted.config.groups[0]!.leads).toEqual(["a"]);
   });
 
+  it("f-3497: admits an explicitly paused group with empty or retained leads and rejects non-boolean paused", () => {
+    const emptyPaused = admitWatchdogConfigV2({ ...config, groups: [{ soa: "soa-paused", leads: [], paused: true, escalate_to: null }] });
+    expect(emptyPaused).toEqual({
+      ok: true,
+      config: { ...config, groups: [{ soa: "soa-paused", leads: [], entries: [], escalate_to: null, paused: true }] },
+    });
+    const unpausedFalse = admitWatchdogConfigV2({ ...config, groups: [{ soa: "soa-1", leads: ["lead-a"], paused: false }] });
+    expect(unpausedFalse.ok && unpausedFalse.config.groups[0]!.paused).toBeUndefined();
+    expect(admitWatchdogConfigV2({ ...config, groups: [{ soa: "soa-1", leads: [], paused: false }] })).toMatchObject({ ok: false });
+    expect(admitWatchdogConfigV2({ ...config, groups: [{ soa: "soa-1", leads: ["lead-a"], paused: "yes" }] })).toMatchObject({ ok: false });
+  });
+
   it.each([
     ["not an object", 7],
     ["schema 1", { ...config, schema_version: 1 }],

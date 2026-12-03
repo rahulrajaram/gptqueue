@@ -540,9 +540,10 @@ const readClaimWork = async (redis: Redis, lead: string): Promise<WorkItem | nul
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0] ?? null;
 };
 
-/** Schema 2: rules 6-7, dormant with work, over every group. */
+/** Schema 2: rules 6-7, dormant with work, over every active (non-paused) group. */
 const gatherV2 = async (redis: Redis, config: WatchdogConfigV2, now: Date): Promise<Gathered> => {
-  const members = config.groups.flatMap((g) => g.leads.map((lead) => ({ lead, group: g })));
+  const activeGroups = config.groups.filter((g) => g.paused !== true);
+  const members = activeGroups.flatMap((g) => g.leads.map((lead) => ({ lead, group: g })));
   const { open: requests, uncorrelated } = await readOutstanding(redis, new Set(members.map((m) => m.lead)), now.getTime());
   const turns = new TurnStateStore(redis);
   // Server-side send times (from the outstanding keys' TTL), keyed by task id, for tasks sent to a lead.

@@ -52,12 +52,14 @@ export interface LeadEntry {
 export interface WatchdogGroup {
   /** The supervisor (super-orchestrator) mailbox that receives this group's reminders. */
   readonly soa: string;
-  /** Lead mailbox names, in config order. */
+  /** Lead mailbox names, in config order (may be empty only when `paused: true`). */
   readonly leads: readonly string[];
   /** The admitted lead entries (same order as `leads`). */
   readonly entries: readonly LeadEntry[];
   /** Escalation mailbox; null writes escalations to the log (and the operator alert sink) only. */
   readonly escalate_to: string | null;
+  /** Explicit group pause (`f-3497`); omitted on active groups. */
+  readonly paused?: true;
 }
 
 export interface WatchdogConfigV2 {
@@ -108,7 +110,11 @@ const admitGroup = (value: unknown, index: number): GroupAdmission => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return { ok: false, reason: `${where} is not an object` };
   const g = value as Record<string, unknown>;
   if (!isMailbox(g.soa)) return { ok: false, reason: `${where}.soa must be a mailbox name (not a reserved name)` };
-  if (!Array.isArray(g.leads) || g.leads.length === 0) return { ok: false, reason: `${where}.leads must be a non-empty list of lead entries` };
+  if (g.paused !== undefined && typeof g.paused !== "boolean") return { ok: false, reason: `${where}.paused must be a boolean` };
+  const paused = g.paused === true;
+  if (!Array.isArray(g.leads) || (!paused && g.leads.length === 0)) {
+    return { ok: false, reason: `${where}.leads must be a non-empty list of lead entries` };
+  }
   const admitted = g.leads.map((value, i) => admitEntry(value, `${where}.leads[${i}]`));
   const refused = admitted.find((a): a is Extract<EntryAdmission, { ok: false }> => !a.ok);
   if (refused) return { ok: false, reason: refused.reason };
@@ -120,7 +126,16 @@ const admitGroup = (value: unknown, index: number): GroupAdmission => {
   if (escalateTo !== null && !isMailbox(escalateTo)) return { ok: false, reason: `${where}.escalate_to must be a mailbox name (not a reserved name) or null` };
   const leads = entries.map((e) => e.name);
   if (leads.includes(g.soa)) return { ok: false, reason: `${where}: the supervisor cannot be its own lead` };
-  return { ok: true, group: Object.freeze({ soa: g.soa, leads: Object.freeze(leads), entries: Object.freeze(entries), escalate_to: escalateTo }) };
+  return {
+    ok: true,
+    group: Object.freeze({
+      soa: g.soa,
+      leads: Object.freeze(leads),
+      entries: Object.freeze(entries),
+      escalate_to: escalateTo,
+      ...(paused ? { paused: true as const } : {}),
+    }),
+  };
 };
 
 /** Admit a parsed schema-2 watchdog.json. Every lead belongs to exactly one group. */
