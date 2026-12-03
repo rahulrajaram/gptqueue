@@ -29,7 +29,7 @@ describe("registered shell boundaries", () => {
   it("requires explicit client and redis URL", () => {
     expect(parseRegisteredShellArgs(["--client", "codex", "--redis-url", "redis://127.0.0.1:6379/15"]).client).toBe("codex");
     expect(() => parseRegisteredShellArgs(["--client", "codex"])).toThrow(/redis-url/u);
-    expect(() => parseRegisteredShellArgs(["--client", "nope", "--redis-url", "redis://127.0.0.1:6379/15"])).toThrow(/codex or pi/u);
+    expect(() => parseRegisteredShellArgs(["--client", "nope", "--redis-url", "redis://127.0.0.1:6379/15"])).toThrow(/codex, pi or agy/u);
     expect(() => parseRegisteredShellArgs(["--client", "codex", "--redis-url", "https://user:secret@example.test/15"])).toThrow(/Invalid Redis URL/u);
   });
 

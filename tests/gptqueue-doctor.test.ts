@@ -514,7 +514,9 @@ describe("gptqueue-doctor CLI", () => {
       const s = await seed();
       const cases: Array<[string[], string]> = [
         [["remap-runtime-mailbox", "--redis-url", TEST_REDIS_URL, "--client", "opencode", "--runtime-id", s.runtimeId, "--from", s.from, "--to", s.to],
-          "--client must be codex or pi"],
+          "--client must be codex or pi (agy uses per-conversation sentinels, not runtime-mailbox mappings)"],
+        [["remap-runtime-mailbox", "--redis-url", TEST_REDIS_URL, "--client", "agy", "--runtime-id", s.runtimeId, "--from", s.from, "--to", s.to],
+          "--client must be codex or pi (agy uses per-conversation sentinels, not runtime-mailbox mappings)"],
         [s.args("--apply", "true"), "Pass --apply yes"],
         [s.args("--accept-incomplete-disclosure", "true"), "Pass --accept-incomplete-disclosure yes"],
         [s.args("--max-correlation-scan", "0"), "--max-correlation-scan must be a positive integer"],

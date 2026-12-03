@@ -21,7 +21,7 @@ export const parseRegisteredShellOptions = (argv: readonly string[]): Registered
   const values = parsePairs(argv);
   const client = values["--client"];
   const redisUrl = values["--redis-url"];
-  if (client !== "codex" && client !== "pi") throw new Error("--client must be codex or pi");
+  if (client !== "codex" && client !== "pi") throw new Error("--client must be codex, pi or agy");
   if (!redisUrl) throw new Error("--redis-url is required and must be explicit");
   // Unix-socket form (/abs/path.sock[?db=N]); throws its own descriptive error.
   if (parseRedisSocketUrl(redisUrl)) return Object.freeze({ client, redisUrl });

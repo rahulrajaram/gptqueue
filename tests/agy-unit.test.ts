@@ -13,6 +13,7 @@ import {
   parseCmdlineBytes,
   validateLoopbackAddress,
 } from "../src/agy/argv.js";
+import { parseAttachArgs } from "../src/agy/attach.js";
 import { decideAgyHook, failOpenHookJson, normalizeAgyHookEvent, renderAgyHookDecision } from "../src/agy/hook.js";
 import { classifyGetConversationResponse } from "../src/agy/ls-client.js";
 import { prepareAgyEnvironment } from "../src/agy/mcp.js";
@@ -324,10 +325,16 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
     const hookSrc = readFileSync(join(root, "src/agy/hook.ts"), "utf8");
     expect(hookSrc).not.toContain(unverifiedField);
 
-    // T5.3: ShellClient in registered-shell/args.ts excludes agy
+    // T5.3 + T5.4: ShellClient in registered-shell/args.ts excludes agy while reporting all supported CLI clients
     expect(() =>
       parseRegisteredShellOptions(["--client", "agy", "--redis-url", "redis://127.0.0.1:6379/0"]),
-    ).toThrow(/codex or pi/u);
+    ).toThrow(/codex, pi or agy/u);
+    expect(parseAttachArgs(["--client=agy", "--name=agy-custom"])).toEqual({
+      kind: "attach",
+      explicitName: "agy-custom",
+      redisUrl: null,
+    });
+    expect(parseAttachArgs(["--client=codex"]).kind).toBe("error");
 
     // T5.1: REQUIRED_ENTRY_POINTS ships all three AGY binaries
     expect(REQUIRED_ENTRY_POINTS).toEqual(

@@ -316,17 +316,59 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     });
     expect(ackB.isError).toBeFalsy();
 
+    // get_agent_details works both pre-registration and with session_id (Finding 2 / REQ-04)
+    const detailsWithSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha", session_id: regA.session_id },
+    });
+    expect(detailsWithSession.isError).toBeFalsy();
+    expect(JSON.parse((detailsWithSession.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      name: "agy-conv-alpha",
+      online: true,
+    });
+
+    const detailsWithoutSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha" },
+    });
+    expect(detailsWithoutSession.isError).toBeFalsy();
+
+    const detailsBadSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha", session_id: "nonexistent-session-id" },
+    });
+    expect(detailsBadSession.isError).toBe(true);
+    expect(JSON.stringify(detailsBadSession.content)).toContain("SESSION_UNAVAILABLE");
+
+    // register_agent honors injected router redisUrl (Finding 4)
+    const registeredManual = await mcpClient.callTool({
+      name: "register_agent",
+      arguments: { name: "agy-manual-role", role: "both", description: "manual test role" },
+    });
+    expect(registeredManual.isError).toBeFalsy();
+
     // T1.4: list_agents and get_queue_status never leak session_id
     const agentsRes = await mcpClient.callTool({ name: "list_agents", arguments: { name_prefix: "agy-conv-" } });
     const statusRes = await mcpClient.callTool({ name: "get_queue_status", arguments: { agent: "agy-conv-alpha" } });
     expect(JSON.stringify(agentsRes.content)).not.toContain(regA.session_id);
     expect(JSON.stringify(statusRes.content)).not.toContain(regA.session_id);
 
-    // Shutting down MCP router must NOT close sentinel-owned sessions regA / regB
-    await router.shutdownAll();
+    // Finding 1 regression: while router stays alive, closing sentinel holderA must NOT leave any leaked heartbeatTimer recreating gptq:heartbeat:agy-conv-alpha!
     const probeRedis = new Redis(REDIS_URL);
     cleanupTasks.push(async () => { probeRedis.disconnect(); });
-    expect(await probeRedis.exists(SESSION_KEYS.lease(regA.session_id))).toBe(1);
+    await holderA.closeCurrentSession();
+    expect(await probeRedis.exists(SESSION_KEYS.heartbeat("agy-conv-alpha"))).toBe(0);
+    expect(await probeRedis.exists(SESSION_KEYS.lease(regA.session_id))).toBe(0);
+
+    const detailsClosed = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha" },
+    });
+    expect(JSON.parse((detailsClosed.content as Array<{ text: string }>)[0]!.text).online).toBe(false);
+
+    // Shutting down MCP router must NOT close still-live sentinel-owned session regB
+    await router.shutdownAll();
+    expect(await probeRedis.exists(SESSION_KEYS.lease(regB.session_id))).toBe(1);
   });
 
   it("T2.1 + T2.2 + T2.3 + T2.4 + T2.5 + T3.1 + T4.5: sentinel wakes on IDLE, defers while RUNNING/CANCELLING, survives restart without duplicate wake, and coordinates journal + TurnState with Stop hook", async () => {

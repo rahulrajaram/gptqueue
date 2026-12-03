@@ -88,7 +88,7 @@ try {
     const unknown = Object.keys(options).filter(key => !REMAP_OPTIONS.includes(key));
     if (unknown.length) throw new UsageError(`Unknown option(s) for remap-runtime-mailbox: ${unknown.join(', ')}`);
     for (const name of ['--redis-url', '--client', '--runtime-id', '--from', '--to']) if (!options[name]) throw new UsageError(`Required ${name}`);
-    if (options['--client'] !== 'codex' && options['--client'] !== 'pi') throw new UsageError('--client must be codex or pi');
+    if (options['--client'] !== 'codex' && options['--client'] !== 'pi') throw new UsageError('--client must be codex or pi (agy uses per-conversation sentinels, not runtime-mailbox mappings)');
     if (options['--apply'] !== undefined && options['--apply'] !== 'yes') throw new UsageError('Pass --apply yes to apply; omit --apply for a dry run');
     if (options['--accept-incomplete-disclosure'] !== undefined && options['--accept-incomplete-disclosure'] !== 'yes') {
       throw new UsageError('Pass --accept-incomplete-disclosure yes, or omit it to require complete correlation disclosure');

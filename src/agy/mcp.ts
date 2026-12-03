@@ -22,11 +22,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { z } from "zod";
 import { matchNamesFile } from "../claude/agent-name.js";
-import { registerClaudePeerDetails } from "../claude/peer-details.js";
+import { AgentDiagnostics } from "../core/agent-diagnostics.js";
 import { InboxEvents } from "../core/inbox-events.js";
 import { RedisClient } from "../mcp-server/redis-client.js";
-import { stableToolError } from "../mcp-server/tool-result.js";
+import { stableToolError, toolResult } from "../mcp-server/tool-result.js";
+import { bindSession } from "../mcp-server/tools/session-binding.js";
 import { traceAcknowledged, traceClaimed, traceMessagesAcknowledged, traceReplySent } from "../mcp-server/tool-trace.js";
 import { acknowledgeMessages, acknowledgeMessagesSchema } from "../mcp-server/tools/acknowledge-messages.js";
 import { acknowledgeTasks, acknowledgeTasksSchema } from "../mcp-server/tools/acknowledge-tasks.js";
@@ -186,6 +188,7 @@ const MAX_POOLED_SESSION_CLIENTS = 32;
 
 export type AgyClientRouter = Readonly<{
   baseClient: RedisClient;
+  createOwnedClient: () => RedisClient;
   withSessionClient: <T>(sessionId: string | undefined, fn: (client: RedisClient) => Promise<T>) => Promise<T>;
   recordOwnedSession: (sessionId: string, client: RedisClient) => void;
   shutdownAll: () => Promise<void>;
@@ -236,7 +239,7 @@ export const createAgyClientRouter = (redisUrl?: string): AgyClientRouter => {
         void evicted?.shutdown().catch(() => undefined);
       }
     }
-    const created = new RedisClient(null, redisUrl);
+    const created = new RedisClient(null, redisUrl, { backgroundRefresh: false });
     borrowed.set(sessionId, created);
     return created;
   };
@@ -254,12 +257,14 @@ export const createAgyClientRouter = (redisUrl?: string): AgyClientRouter => {
         return await fn(client);
       } finally {
         if (!owned.has(sessionId)) {
-          // Sentinel daemon owns lease refresh for attached conversations.
-          client.sessions.stopLeaseRefresh();
+          // Sentinel daemon owns lease & heartbeat refresh for attached conversations.
+          client.stopBackgroundRefresh();
         }
       }
     });
   };
+
+  const createOwnedClient = (): RedisClient => new RedisClient(null, redisUrl);
 
   const recordOwnedSession = (sessionId: string, client: RedisClient): void => {
     owned.set(sessionId, client);
@@ -268,10 +273,14 @@ export const createAgyClientRouter = (redisUrl?: string): AgyClientRouter => {
   const shutdownAll = async (): Promise<void> => {
     const tasks: Promise<unknown>[] = [];
     for (const client of owned.values()) {
-      if (client.registered) {
-        tasks.push(client.closeCurrentSession().catch(() => undefined));
-      }
-      tasks.push(client.shutdown().catch(() => undefined));
+      tasks.push(
+        (async () => {
+          if (client.registered) {
+            await client.closeCurrentSession().catch(() => undefined);
+          }
+          await client.shutdown().catch(() => undefined);
+        })(),
+      );
     }
     for (const client of borrowed.values()) {
       tasks.push(client.shutdown().catch(() => undefined));
@@ -287,6 +296,7 @@ export const createAgyClientRouter = (redisUrl?: string): AgyClientRouter => {
 
   return Object.freeze({
     baseClient,
+    createOwnedClient,
     withSessionClient,
     recordOwnedSession,
     shutdownAll,
@@ -326,7 +336,7 @@ export const registerAgyMcpTools = (
     async (params) =>
       safeToolCall(async () => {
         const parsed = registerAgentSchema.parse(params);
-        const dedicated = new RedisClient(null);
+        const dedicated = router.createOwnedClient();
         const result = await registerAgent(dedicated, parsed);
         const sid = dedicated.sessionId;
         if (sid) {
@@ -587,7 +597,35 @@ export const registerAgyMcpTools = (
       }),
   );
 
-  registerClaudePeerDetails(server, router.baseClient);
+  server.registerTool(
+    "get_agent_details",
+    {
+      description:
+        "[safety: readonly] Inspect an exact mailbox's registration, observed binding and queue counts. Works before registration or with session_id.",
+      inputSchema: z
+        .object({
+          agent: z.string().min(1).max(500),
+          session_id: z.string().optional(),
+        })
+        .strict(),
+      annotations: READ_ONLY,
+    },
+    async ({ agent, session_id }) =>
+      safeToolCall(() =>
+        router.withSessionClient(session_id, async (client) => {
+          if (session_id !== undefined) {
+            await bindSession(client, session_id);
+          }
+          const diagnostics = new AgentDiagnostics(client.adapterConnection);
+          const details = await diagnostics.details(agent);
+          return toolResult({
+            ...details,
+            activation_ready: details.online ? null : details.activation_ready,
+            readiness_evidence: "lease_observation_only",
+          });
+        }),
+      ),
+  );
 };
 
 export const AGY_MCP_INSTRUCTIONS =

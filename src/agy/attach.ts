@@ -60,6 +60,11 @@ export const parseAttachArgs = (argv: readonly string[]): ParsedAttachArgs => {
         return Object.freeze({ kind: "error", message: "--client for gptqueue-agy-attach must be agy" });
       }
       i += 1;
+    } else if (token.startsWith("--client=")) {
+      const val = token.slice("--client=".length);
+      if (val !== "agy") {
+        return Object.freeze({ kind: "error", message: "--client for gptqueue-agy-attach must be agy" });
+      }
     } else if (token === "--name") {
       const val = argv[i + 1];
       if (!val || val.startsWith("-")) {

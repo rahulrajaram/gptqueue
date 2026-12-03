@@ -236,8 +236,15 @@ export class RedisClient {
     return this._ownership === "owned" && this._ownedRegistration !== null;
   }
 
-  constructor(agentName: string | null, redisUrl?: string) {
+  private readonly backgroundRefresh: boolean;
+
+  constructor(
+    agentName: string | null,
+    redisUrl?: string,
+    options: { readonly backgroundRefresh?: boolean } = {},
+  ) {
     this._agentName = agentName;
+    this.backgroundRefresh = options.backgroundRefresh ?? true;
     this.queueBound = parseInt(
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
       10
@@ -467,14 +474,25 @@ export class RedisClient {
     this._ownership = "borrowed";
     this.verifiedRuntimeMapping = null;
 
-    // Refresh the lease to prove we're alive
-    this.sessionStore.startLeaseRefresh(sessionId);
+    if (this.backgroundRefresh) {
+      // Refresh the lease to prove we're alive
+      this.sessionStore.startLeaseRefresh(sessionId);
 
-    // Also maintain legacy heartbeat for backward compat
-    this.startHeartbeat();
+      // Also maintain legacy heartbeat for backward compat
+      this.startHeartbeat();
+    }
     this.notifyIdentity();
 
     return session.agent_name;
+  }
+
+  /** Stop both session lease refresh and legacy heartbeat timers (used by borrowed stateless clients). */
+  stopBackgroundRefresh(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    this.sessionStore.stopLeaseRefresh();
   }
 
   async register(
