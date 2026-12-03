@@ -36,7 +36,15 @@ import { digestSourceTree } from "./build-provenance.mjs";
 
 export const STAGED_ENTRIES = Object.freeze(["dist", "bin", "package.json", "package-lock.json"]);
 /** bin/ entry points a release must ship (operator tools are invoked from <prefix>/current/bin). */
-export const REQUIRED_ENTRY_POINTS = Object.freeze(["gptqueue", "gptqueue-session", "gptqueue-claude-hook", "gptqueue-doctor"]);
+export const REQUIRED_ENTRY_POINTS = Object.freeze([
+  "gptqueue",
+  "gptqueue-session",
+  "gptqueue-claude-hook",
+  "gptqueue-agy-mcp",
+  "gptqueue-agy-hook",
+  "gptqueue-agy-attach",
+  "gptqueue-doctor",
+]);
 export const LUA_SOURCE_DIR = "src/mcp-server/lua";
 export const LUA_DIST_DIR = "dist/mcp-server/lua";
 const DEPS_DIR = "node_modules";
@@ -385,11 +393,12 @@ export async function verifyRelease(dir, { redisUrl, initBoundMs = 3_000, hookBo
     const run = async (label, options) => {
       const trace = join(scratch, `${label}.trace`);
       // Every Redis endpoint alias names the private verification instance (privateRedisEnv).
-      const env = privateRedisEnv({ PATH: process.env.PATH, HOME: scratch, GPTQ_RESOLVE_TRACE: trace }, redisUrl);
+      const env = privateRedisEnv({ PATH: options.pathEnv ?? process.env.PATH, HOME: scratch, GPTQ_RESOLVE_TRACE: trace }, redisUrl);
       const result = await timedChild({ ...options, command: node, args: ["--import", pathToFileURL(hook).href, ...options.args], cwd: scratch, env });
       const { loaded, escapes } = traceEscapes(root, trace);
       // An empty trace means the tracer failed, not that nothing escaped.
-      return { ...result, ok: result.ok && loaded > 0 && escapes.length === 0, modulesLoaded: loaded, escapes };
+      const customValid = options.validateStdout ? options.validateStdout(result.stdout) : true;
+      return { ...result, ok: result.ok && customValid && loaded > 0 && escapes.length === 0, modulesLoaded: loaded, escapes };
     };
     const mcpInitialize = await run("session", {
       args: [join(root, "bin/gptqueue-session"), "--client", "codex", "--redis-url", redisUrl],
@@ -399,13 +408,32 @@ export async function verifyRelease(dir, { redisUrl, initBoundMs = 3_000, hookBo
       args: [join(root, "bin/gptqueue-claude-hook"), "session-start"],
       input: JSON.stringify({ cwd: scratch }), boundMs: hookBoundMs,
     });
-    const ok = integrity.ok && imports.ok && mcpInitialize.ok && claudeHook.ok;
+    const agyHook = await run("agy-hook", {
+      args: [join(root, "bin/gptqueue-agy-hook")],
+      input: JSON.stringify({
+        hookEventName: "SessionStart",
+        conversationId: "00000000-0000-4000-8000-000000000001",
+        cwd: scratch,
+      }),
+      boundMs: hookBoundMs,
+      pathEnv: "",
+      validateStdout: (stdout) => {
+        try {
+          const parsed = JSON.parse(stdout.trim());
+          return typeof parsed === "object" && parsed !== null;
+        } catch {
+          return false;
+        }
+      },
+    });
+    const ok = integrity.ok && imports.ok && mcpInitialize.ok && claudeHook.ok && agyHook.ok;
     return Object.freeze({
       ok, verifiedAt: new Date().toISOString(), node, bounds: { initBoundMs, hookBoundMs },
       integrity: { ok: integrity.ok, changed: integrity.changed.slice(0, 20) },
       imports,
       mcpInitialize: { ok: mcpInitialize.ok, ms: mcpInitialize.ms, reason: mcpInitialize.reason, modulesLoaded: mcpInitialize.modulesLoaded, escapes: mcpInitialize.escapes, stderr: mcpInitialize.ok ? undefined : mcpInitialize.stderr },
       claudeHook: { ok: claudeHook.ok, ms: claudeHook.ms, reason: claudeHook.reason, modulesLoaded: claudeHook.modulesLoaded, escapes: claudeHook.escapes, stderr: claudeHook.ok ? undefined : claudeHook.stderr },
+      agyHook: { ok: agyHook.ok, ms: agyHook.ms, reason: agyHook.reason, modulesLoaded: agyHook.modulesLoaded, escapes: agyHook.escapes, stderr: agyHook.ok ? undefined : agyHook.stderr },
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });

@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// Antigravity CLI (agy) hook: SessionStart | PreInvocation | Stop (JSON on stdin).
+import "../dist/agy/hook-main.js";

@@ -36,7 +36,7 @@ const assertNever = (value: never): never => {
 
 // ---------------------------------------------------------------- config
 
-export type LeadRuntime = "claude" | "codex" | "pi";
+export type LeadRuntime = "claude" | "codex" | "pi" | "agy";
 /**
  * A lead entry: a mailbox name, or an object naming it with optional facts for
  * other readers of the same file (a pane watcher). The watchdog itself uses
@@ -89,7 +89,7 @@ const invalid = (reason: string): ConfigV2Admission => Object.freeze({ ok: false
 type GroupAdmission = Readonly<{ ok: true; group: WatchdogGroup }> | Readonly<{ ok: false; reason: string }>;
 type EntryAdmission = Readonly<{ ok: true; entry: LeadEntry }> | Readonly<{ ok: false; reason: string }>;
 
-const RUNTIMES: ReadonlySet<string> = new Set<LeadRuntime>(["claude", "codex", "pi"]);
+const RUNTIMES: ReadonlySet<string> = new Set<LeadRuntime>(["claude", "codex", "pi", "agy"]);
 const PANE = /^%\d+$/u;
 
 const admitEntry = (value: unknown, where: string): EntryAdmission => {
@@ -98,7 +98,7 @@ const admitEntry = (value: unknown, where: string): EntryAdmission => {
   const e = value as Record<string, unknown>;
   if (!isMailbox(e.name)) return { ok: false, reason: `${where}.name must be a mailbox name (not a reserved name)` };
   if (e.pane !== undefined && (typeof e.pane !== "string" || !PANE.test(e.pane))) return { ok: false, reason: `${where}.pane must be a tmux pane id like %25` };
-  if (e.runtime !== undefined && (typeof e.runtime !== "string" || !RUNTIMES.has(e.runtime))) return { ok: false, reason: `${where}.runtime must be claude, codex or pi` };
+  if (e.runtime !== undefined && (typeof e.runtime !== "string" || !RUNTIMES.has(e.runtime))) return { ok: false, reason: `${where}.runtime must be claude, codex, pi or agy` };
   return {
     ok: true,
     entry: Object.freeze({ name: e.name, ...(e.pane === undefined ? {} : { pane: e.pane as string }), ...(e.runtime === undefined ? {} : { runtime: e.runtime as LeadRuntime }) }),

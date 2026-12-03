@@ -1,0 +1,483 @@
+/**
+ * Antigravity CLI (`agy`) lifecycle hook (`bin/gptqueue-agy-hook`) for
+ * `SessionStart`, `PreInvocation`, and `Stop`.
+ *
+ * - Reads AGY's camelCase JSON payload on stdin (`conversationId`, `cwd`,
+ *   `workspacePaths`, `hookEventName`, `fullyIdle`, `continuationActive`,
+ *   `terminationReason`).
+ * - Coordinates one-continuation-per-event deduplication with the detached wake
+ *   sentinel via the shared `AgyDeliveryJournal` (`journal-<conversationId>.json`,
+ *   REQ-02, REQ-17) without relying on unverified runtime reentry flags.
+ * - Fails open with guaranteed valid JSON (`{"decision":"allow"}` on `Stop`,
+ *   `{}` on `SessionStart` / `PreInvocation`) and exit code `0` on every
+ *   timeout, journal failure, or unexpected error path (REQ-16).
+ * - Reports `TurnStateStore` `running` / `idle` under `runtime: "agy"` and
+ *   AGY's native `conversationId` (REQ-11).
+ */
+import { dirname, join, resolve } from "node:path";
+import type { Redis } from "ioredis";
+import { probeClient } from "../claude/inbox-probe.js";
+import { processAlive, quoteAgent } from "../claude/session-record.js";
+import { isExplicitWorker } from "../claude/worker-mode.js";
+import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
+import { agyRuntimeDir, detectAgyWorkerAncestor } from "./argv.js";
+import {
+  emptyDeliveryJournal,
+  ensureAgyRuntimeDir,
+  isConversationRecordLive,
+  probeAgyInbox,
+  readConversationRecord,
+  readDeliveryJournal,
+  safeConversationKey,
+  writeDeliveryJournal,
+  type AgyConversationRecord,
+  type AgyDeliveryJournal,
+  type AgyInboxSnapshot,
+  type AgyProbeOutcome,
+} from "./state.js";
+
+export type AgyHookEvent = "session-start" | "pre-invocation" | "stop";
+export const AGY_CLI_EVENTS: readonly AgyHookEvent[] = Object.freeze([
+  "session-start",
+  "pre-invocation",
+  "stop",
+]);
+
+export const DEFAULT_HOOK_DEADLINE_MS = 4_000;
+
+const shellQuote = (value: string): string => `'${value.replace(/'/gu, `'\\''`)}'`;
+
+export const attachCommandFor = (binDir: string): string =>
+  shellQuote(join(binDir, "gptqueue-agy-attach"));
+
+export const hookBinDir = (scriptPath: string): string => dirname(resolve(scriptPath));
+
+type RawAgyHookInput = {
+  conversationId?: unknown;
+  rootConversationId?: unknown;
+  cwd?: unknown;
+  workspacePaths?: unknown;
+  hookEventName?: unknown;
+  fullyIdle?: unknown;
+  continuationActive?: unknown;
+  terminationReason?: unknown;
+};
+
+export const parseAgyHookStdin = (stdin: string): RawAgyHookInput => {
+  try {
+    const parsed: unknown = JSON.parse(stdin || "{}");
+    return typeof parsed === "object" && parsed !== null ? (parsed as RawAgyHookInput) : {};
+  } catch {
+    return {};
+  }
+};
+
+export const normalizeAgyHookEvent = (
+  cliArg: string | undefined,
+  hookEventName: unknown,
+): AgyHookEvent | null => {
+  if (cliArg === "session-start" || cliArg === "pre-invocation" || cliArg === "stop") {
+    return cliArg;
+  }
+  if (cliArg !== undefined && cliArg !== "") {
+    return null;
+  }
+  switch (hookEventName) {
+    case "SessionStart":
+      return "session-start";
+    case "PreInvocation":
+      return "pre-invocation";
+    case "Stop":
+      return "stop";
+    default:
+      return null;
+  }
+};
+
+const formatCounts = (s: AgyInboxSnapshot): string =>
+  `${s.unclaimed} unclaimed; held by this conversation: ${s.claimed_by_session}; held by others: ${s.claimed_by_others}${
+    s.expired_by_others > 0 ? ` (${s.expired_by_others} expired and recoverable via claim_tasks)` : ""
+  }`;
+
+const CONSUME_GUIDANCE = (mailbox: string, sessionId: string): string =>
+  `Pass session_id: "${sessionId}" on every gptqueue MCP tool call (claim_tasks, acknowledge_tasks, acknowledge_messages, renew_claim, send_message, list_my_claims) so calls target ${quoteAgent(
+    mailbox,
+  )}. Consume queued mail with claim_tasks, complete the work, and acknowledge_tasks with the claim_id (never receive_message).`;
+
+export type AgyHookDecisionInput = Readonly<{
+  event: Exclude<AgyHookEvent, "pre-invocation">;
+  conversationId: string | null;
+  record: AgyConversationRecord | null;
+  probe: AgyProbeOutcome | null;
+  journal: AgyDeliveryJournal;
+  watchPolicy: "require" | "off";
+  attachCommand: string;
+  nowIso?: string;
+}>;
+
+export type AgyHookDecision =
+  | Readonly<{ kind: "empty" }>
+  | Readonly<{ kind: "inject"; systemMessage: string }>
+  | Readonly<{ kind: "continue"; reason: string; nextJournal: AgyDeliveryJournal }>
+  | Readonly<{ kind: "allow"; nextJournal: AgyDeliveryJournal | null; recordIdle: boolean }>;
+
+/**
+ * Pure decision function for `SessionStart` and `Stop` (REQ-02, REQ-16, REQ-17).
+ * Uses `AgyDeliveryJournal` as the single deduplication authority across both
+ * `Stop` continuations and detached sentinel idle wakes.
+ */
+export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const { record, probe, journal } = input;
+
+  switch (input.event) {
+    case "session-start": {
+      if (record === null) {
+        if (input.watchPolicy === "off") return Object.freeze({ kind: "empty" });
+        return Object.freeze({
+          kind: "inject",
+          systemMessage:
+            `gptqueue: this AGY conversation is not yet attached to a dedicated mailbox sentinel. ` +
+            `Run ${input.attachCommand} once via run_command (exits synchronously with 0 background tasks) ` +
+            `to bind a collision-free mailbox, start behind-the-scenes idle wakes, and obtain your session_id for gptqueue MCP calls.`,
+        });
+      }
+      if (probe === null || !probe.ok) {
+        const detail = probe === null ? "not probed" : `${probe.code}: ${probe.message}`;
+        return Object.freeze({
+          kind: "inject",
+          systemMessage:
+            `gptqueue: conversation bound to mailbox ${quoteAgent(record.mailbox)} (sentinel pid ${record.sentinel_pid}). ` +
+            `Inbox check unavailable (${detail}). ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`,
+        });
+      }
+      const s = probe.snapshot;
+      const totalActionable = s.unclaimed + s.claimed_by_session + s.expired_by_others;
+      return Object.freeze({
+        kind: "inject",
+        systemMessage:
+          `gptqueue: conversation bound to mailbox ${quoteAgent(record.mailbox)} (sentinel pid ${record.sentinel_pid}, 0 background tasks). ` +
+          `Inbox: ${formatCounts(s)}.` +
+          (totalActionable > 0
+            ? ` ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`
+            : ` Pass session_id: "${record.session_id}" on every gptqueue MCP tool call.`),
+      });
+    }
+
+    case "stop": {
+      if (input.conversationId === null) {
+        return Object.freeze({ kind: "allow", nextJournal: null, recordIdle: false });
+      }
+
+      // Unattached conversation: remind once if watchPolicy === "require", then allow.
+      if (record === null) {
+        if (input.watchPolicy === "require" && !journal.watch_reminded) {
+          return Object.freeze({
+            kind: "continue",
+            nextJournal: Object.freeze({
+              ...journal,
+              watch_reminded: true,
+              updated_at: nowIso,
+            }),
+            reason:
+              `gptqueue: no behind-the-scenes wake sentinel is attached for this AGY conversation, so mail arriving while idle will not wake you. ` +
+              `Run ${input.attachCommand} once via run_command, then stop.`,
+          });
+        }
+        return Object.freeze({ kind: "allow", nextJournal: null, recordIdle: false });
+      }
+
+      if (probe === null || !probe.ok) {
+        const code = probe === null ? "probe_skipped" : probe.code;
+        const msg = probe === null ? "probe unavailable" : probe.message;
+        if (!journal.error_reminded) {
+          return Object.freeze({
+            kind: "continue",
+            nextJournal: Object.freeze({
+              ...journal,
+              error_reminded: true,
+              updated_at: nowIso,
+            }),
+            reason:
+              `gptqueue inbox check for ${quoteAgent(record.mailbox)} FAILED (${code}: ${msg}). ` +
+              `The inbox state is unknown, not empty. Report that gptqueue is unreachable or retry once, then stop.`,
+          });
+        }
+        return Object.freeze({ kind: "allow", nextJournal: null, recordIdle: false });
+      }
+
+      const s = probe.snapshot;
+      const hasUnclaimed = s.unclaimed > 0;
+      const hasExpired = s.expired_by_others > 0;
+      const hasMyClaims = s.claimed_by_session > 0 && s.session_claim_key !== null;
+
+      const newUnclaimed =
+        hasUnclaimed &&
+        (s.latest_event_id === null || s.latest_event_id !== journal.last_delivered_event_id);
+      const newExpired = hasExpired && s.expired_by_others > journal.last_delivered_expired_count;
+      const newMyClaims = hasMyClaims && s.session_claim_key !== journal.last_delivered_claim_key;
+
+      if (newUnclaimed || newExpired || newMyClaims) {
+        const nextJournal: AgyDeliveryJournal = Object.freeze({
+          ...journal,
+          last_delivered_event_id: hasUnclaimed
+            ? s.latest_event_id ?? `unclaimed:${s.unclaimed}`
+            : journal.last_delivered_event_id,
+          last_delivered_expired_count: hasExpired ? s.expired_by_others : 0,
+          last_delivered_claim_key: hasMyClaims ? s.session_claim_key : null,
+          error_reminded: false,
+          watch_reminded: false,
+          updated_at: nowIso,
+        });
+        return Object.freeze({
+          kind: "continue",
+          nextJournal,
+          reason:
+            `gptqueue inbox for ${quoteAgent(record.mailbox)}: ${formatCounts(s)}. ` +
+            `${CONSUME_GUIDANCE(record.mailbox, record.session_id)} ` +
+            `Acknowledge or renew claims you already hold; if none need action right now, state why and stop.`,
+        });
+      }
+
+      // Quiet or already reminded for the exact current event/claims: allow stop cleanly.
+      const needsReset =
+        journal.error_reminded ||
+        journal.watch_reminded ||
+        (!hasMyClaims && journal.last_delivered_claim_key !== null) ||
+        (!hasExpired && journal.last_delivered_expired_count !== 0);
+      const clearedJournal = needsReset
+        ? Object.freeze({
+            ...journal,
+            last_delivered_expired_count: hasExpired ? journal.last_delivered_expired_count : 0,
+            last_delivered_claim_key: hasMyClaims ? journal.last_delivered_claim_key : null,
+            error_reminded: false,
+            watch_reminded: false,
+            updated_at: nowIso,
+          })
+        : null;
+
+      return Object.freeze({
+        kind: "allow",
+        nextJournal: clearedJournal,
+        recordIdle: true,
+      });
+    }
+
+    default: {
+      const exhaustive: never = input.event;
+      throw new Error(`Unhandled AGY hook event: ${String(exhaustive)}`);
+    }
+  }
+};
+
+export const renderAgyHookDecision = (
+  event: AgyHookEvent,
+  decision: AgyHookDecision,
+): string => {
+  if (event === "pre-invocation") return "{}";
+  switch (decision.kind) {
+    case "empty":
+      return "{}";
+    case "inject":
+      return JSON.stringify({
+        injectSteps: [{ systemMessage: { systemMessage: decision.systemMessage } }],
+      });
+    case "continue":
+      return JSON.stringify({
+        decision: "continue",
+        reason: decision.reason,
+      });
+    case "allow":
+      return JSON.stringify({ decision: "allow" });
+    default: {
+      const exhaustive: never = decision;
+      throw new Error(`Unhandled AGY hook decision: ${JSON.stringify(exhaustive)}`);
+    }
+  }
+};
+
+export const failOpenHookJson = (event: AgyHookEvent): string =>
+  event === "stop" ? JSON.stringify({ decision: "allow" }) : "{}";
+
+const reportAgyTurnPhase = async (
+  redis: Redis,
+  mailbox: string,
+  conversationId: string,
+  phase: TurnPhase,
+  atIso: string,
+): Promise<void> => {
+  try {
+    await new TurnStateStore(redis).report(mailbox, {
+      phase,
+      at: atIso,
+      runtime: "agy",
+      session_id: conversationId,
+    });
+  } catch {
+    // TurnStateStore updates are advisory and never block a hook.
+  }
+};
+
+export type AgyHookRunOptions = Readonly<{
+  alive?: (pid: number, start?: string) => boolean;
+  deadlineMs?: number;
+}>;
+
+/**
+ * Execute one AGY hook invocation under a hard `deadlineMs` ceiling (REQ-16).
+ * Always resolves with valid JSON `stdout` and `exitCode: 0` (except CLI usage
+ * errors on unknown subcommands, which return `exitCode: 2`).
+ */
+export const runAgyHook = async (
+  argv: readonly string[],
+  stdin: string,
+  binDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+  options: AgyHookRunOptions = {},
+): Promise<{ stdout: string; exitCode: number }> => {
+  const raw = parseAgyHookStdin(stdin);
+  const event = normalizeAgyHookEvent(argv[0], raw.hookEventName);
+  if (event === null) {
+    return { stdout: "", exitCode: 2 };
+  }
+
+  const parsedDeadline = Number(env.GPTQ_AGY_HOOK_DEADLINE_MS);
+  const deadlineMs =
+    options.deadlineMs ??
+    (Number.isFinite(parsedDeadline) && parsedDeadline > 0 ? parsedDeadline : DEFAULT_HOOK_DEADLINE_MS);
+  const startedAtIso = new Date().toISOString();
+
+  // Headless worker sessions (`GPTQUEUE_WORKER=1` or `agy -p`): zero Redis I/O.
+  if (isExplicitWorker(env) || (env.GPTQUEUE_WORKER !== "0" && detectAgyWorkerAncestor())) {
+    return { stdout: failOpenHookJson(event), exitCode: 0 };
+  }
+
+  let activeRedis: Redis | null = null;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<{ stdout: string; exitCode: number }>((resolveTimeout) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        activeRedis?.disconnect();
+      } catch {
+        // already closed
+      }
+      resolveTimeout({ stdout: failOpenHookJson(event), exitCode: 0 });
+    }, deadlineMs);
+    timer.unref?.();
+  });
+
+  const workPromise = (async (): Promise<{ stdout: string; exitCode: number }> => {
+    try {
+      const rawCid =
+        typeof raw.conversationId === "string" && raw.conversationId
+          ? raw.conversationId
+          : env.ANTIGRAVITY_CONVERSATION_ID ?? "";
+      const conversationId = safeConversationKey(rawCid);
+      const alive = options.alive ?? processAlive;
+
+      let runtimeDir: string | null = null;
+      try {
+        runtimeDir = ensureAgyRuntimeDir(env);
+      } catch {
+        runtimeDir = null;
+      }
+
+      const candidateRecord =
+        runtimeDir !== null && conversationId !== null
+          ? readConversationRecord(runtimeDir, conversationId)
+          : null;
+      const liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
+
+      if (event === "pre-invocation") {
+        if (liveRecord !== null && conversationId !== null && !timedOut) {
+          const redis = probeClient(env.REDIS_URL, { commandTimeoutMs: Math.min(1_500, deadlineMs) });
+          activeRedis = redis;
+          try {
+            await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "running", startedAtIso);
+          } finally {
+            redis.disconnect();
+            activeRedis = null;
+          }
+        }
+        return { stdout: "{}", exitCode: 0 };
+      }
+
+      const journalMailbox = liveRecord?.mailbox ?? "__unattached__";
+      const journal =
+        runtimeDir !== null && conversationId !== null
+          ? readDeliveryJournal(runtimeDir, conversationId, journalMailbox)
+          : emptyDeliveryJournal(conversationId ?? "unknown", journalMailbox, startedAtIso);
+
+      let probe: AgyProbeOutcome | null = null;
+      if (liveRecord !== null && !timedOut) {
+        const redis = probeClient(env.REDIS_URL, { commandTimeoutMs: Math.max(250, deadlineMs - 400) });
+        activeRedis = redis;
+        try {
+          probe = await probeAgyInbox(redis, liveRecord.mailbox, liveRecord.session_id);
+        } finally {
+          redis.disconnect();
+          activeRedis = null;
+        }
+      }
+
+      if (timedOut) {
+        return { stdout: failOpenHookJson(event), exitCode: 0 };
+      }
+
+      const decision = decideAgyHook({
+        event,
+        conversationId,
+        record: liveRecord,
+        probe,
+        journal,
+        watchPolicy: env.GPTQ_AGY_WATCH === "off" ? "off" : "require",
+        attachCommand: attachCommandFor(binDir),
+        nowIso: startedAtIso,
+      });
+
+      if (event === "stop") {
+        if (decision.kind === "continue") {
+          // Persist journal BEFORE emitting "continue"; fail open to "allow" if write fails (REQ-02, REQ-16).
+          if (runtimeDir === null || !writeDeliveryJournal(runtimeDir, decision.nextJournal)) {
+            return { stdout: JSON.stringify({ decision: "allow" }), exitCode: 0 };
+          }
+        } else if (decision.kind === "allow") {
+          if (decision.nextJournal !== null && runtimeDir !== null) {
+            writeDeliveryJournal(runtimeDir, decision.nextJournal);
+          }
+          if (decision.recordIdle && liveRecord !== null && conversationId !== null && !timedOut) {
+            const redis = probeClient(env.REDIS_URL, { commandTimeoutMs: 1_000 });
+            activeRedis = redis;
+            try {
+              await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "idle", new Date().toISOString());
+            } finally {
+              redis.disconnect();
+              activeRedis = null;
+            }
+          }
+        }
+      }
+
+      return { stdout: renderAgyHookDecision(event, decision), exitCode: 0 };
+    } catch {
+      return { stdout: failOpenHookJson(event), exitCode: 0 };
+    } finally {
+      try {
+        activeRedis?.disconnect();
+      } catch {
+        // ignore
+      }
+    }
+  })();
+
+  try {
+    return await Promise.race([workPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    // Keep any stale runtime dir reference tidy without side effects.
+    void agyRuntimeDir;
+  }
+};

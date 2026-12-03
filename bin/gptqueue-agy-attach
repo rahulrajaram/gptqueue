@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// Synchronous attachment & detached behind-the-scenes wake sentinel for Antigravity CLI (agy).
+import { resolve } from "node:path";
+import { runAgyAttachCli } from "../dist/agy/attach.js";
+
+runAgyAttachCli(process.argv.slice(2), resolve(process.argv[1] ?? ".")).then(
+  ({ stdout, stderr, exitCode }) => {
+    if (stdout) process.stdout.write(stdout);
+    if (stderr) process.stderr.write(stderr);
+    process.exitCode = exitCode;
+  },
+  (error) => {
+    process.stderr.write(
+      `${JSON.stringify({ status: "error", message: error instanceof Error ? error.message : String(error) })}\n`,
+    );
+    process.exitCode = 1;
+  },
+);

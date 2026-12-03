@@ -1,9 +1,26 @@
 #!/usr/bin/env node
+import { resolve } from "node:path";
 import { runRegisteredShell } from "../dist/registered-shell/server.js";
-runRegisteredShell().catch((error) => {
-  // Fail loudly: a rejected startup (e.g. an invalid GPTQ_AGENT_NAME) must be
-  // visible on stderr, not just a silent nonzero exit (it precedes the
-  // lifecycle log, which only exists once registration starts).
-  process.stderr.write(`${JSON.stringify({ event: "registered_shell_failed", message: error instanceof Error ? error.message : String(error) })}\n`);
-  process.exitCode ||= 1;
-});
+
+const argv = process.argv.slice(2);
+const clientIdx = argv.indexOf("--client");
+const isAgyClient = clientIdx >= 0 && argv[clientIdx + 1] === "agy";
+
+if (isAgyClient) {
+  const { runAgyAttachCli } = await import("../dist/agy/attach.js");
+  const { stdout, stderr, exitCode } = await runAgyAttachCli(
+    argv,
+    resolve(import.meta.dirname, "gptqueue-agy-attach"),
+  );
+  if (stdout) process.stdout.write(stdout);
+  if (stderr) process.stderr.write(stderr);
+  process.exitCode = exitCode;
+} else {
+  runRegisteredShell().catch((error) => {
+    // Fail loudly: a rejected startup (e.g. an invalid GPTQ_AGENT_NAME) must be
+    // visible on stderr, not just a silent nonzero exit (it precedes the
+    // lifecycle log, which only exists once registration starts).
+    process.stderr.write(`${JSON.stringify({ event: "registered_shell_failed", message: error instanceof Error ? error.message : String(error) })}\n`);
+    process.exitCode ||= 1;
+  });
+}

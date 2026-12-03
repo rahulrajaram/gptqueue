@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 export const CLAUDE_WRAPPERS = Object.freeze(["gptqueue-claude-hook", "gptqueue-claude-mcp", "gptqueue-claude-name", "gptqueue-inbox-peek"]);
+export const AGY_WRAPPERS = Object.freeze(["gptqueue-agy-mcp", "gptqueue-agy-hook", "gptqueue-agy-attach"]);
 const SERVER_NAME = "gptqueue-shared";
 
 const read = (path) => (existsSync(path) ? readFileSync(path, "utf8") : undefined);
@@ -88,7 +89,7 @@ export function buildPlan({ home, prefix, fromRoot = detectFromRoot(home), node 
     ...(shim.note ? [shim.note] : []),
   ]);
 
-  for (const name of CLAUDE_WRAPPERS) {
+  for (const name of [...CLAUDE_WRAPPERS, ...AGY_WRAPPERS]) {
     const path = join(home, ".local/bin", name);
     const before = read(path);
     const notes = [];

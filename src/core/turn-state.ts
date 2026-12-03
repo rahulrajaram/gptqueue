@@ -20,7 +20,7 @@ import type { Redis } from "ioredis";
 import { SESSION_KEYS } from "./keys.js";
 
 export type TurnPhase = "running" | "idle";
-export type TurnRuntime = "claude" | "codex" | "pi";
+export type TurnRuntime = "claude" | "codex" | "pi" | "agy";
 export type TurnSource = "hook" | "external";
 
 export interface TurnState {
@@ -111,7 +111,7 @@ return 1
 export const TURN_STATE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
 const PHASES: ReadonlySet<string> = new Set<TurnPhase>(["running", "idle"]);
-const RUNTIMES: ReadonlySet<string> = new Set<TurnRuntime>(["claude", "codex", "pi"]);
+const RUNTIMES: ReadonlySet<string> = new Set<TurnRuntime>(["claude", "codex", "pi", "agy"]);
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 const isTime = (value: unknown): value is string => isText(value) && !Number.isNaN(Date.parse(value));
 
