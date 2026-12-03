@@ -166,14 +166,54 @@ export const parentSessionIdOf = (context: PiContext | undefined): string | unde
 
 export const PI_HEADLESS_WORKER_REASON =
   "headless worker (GPTQUEUE_WORKER=1): this session has no mailbox; unset it (or set 0) to use gptqueue";
+export const PI_PRINT_WORKER_REASON =
+  "headless worker (pi -p / --print): this print-mode session has no mailbox; set GPTQUEUE_WORKER=0 or GPTQ_AGENT_NAME to opt in";
+
+/** Pi CLI options that unconditionally consume the following argv token (`dist/cli/args.js`). */
+const PI_VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt",
+  "--name", "-n", "--session", "--session-id", "--fork", "--session-dir", "--models",
+  "--tools", "-t", "--exclude-tools", "-xt", "--thinking", "--export", "--extension",
+  "-e", "--skill", "--prompt-template", "--theme",
+]);
+
+/** True when Pi's CLI arguments select non-interactive print mode (`-p` / `--print`, f-3066). */
+export const hasPiPrintFlag = (argv: readonly string[] = process.argv.slice(2), index = 0): boolean => {
+  if (index >= argv.length) return false;
+  const arg = argv[index]!;
+  if (arg === "--") return false;
+  if (arg === "--print" || arg === "-p") return true;
+  return hasPiPrintFlag(argv, index + (PI_VALUE_FLAGS.has(arg) ? 2 : 1));
+};
+
+export type PiWorkerReason =
+  | { readonly kind: "explicit"; readonly reason: string }
+  | { readonly kind: "print"; readonly reason: string };
+
+/**
+ * Worker-mode classification for the Pi host process (f-3066): explicit
+ * `GPTQUEUE_WORKER=1`, or plain non-interactive print mode (`pi -p` / `--print`)
+ * unless `GPTQUEUE_WORKER=0` or an explicit `GPTQ_AGENT_NAME` opts it in.
+ */
+export const classifyPiWorker = (
+  env: NodeJS.ProcessEnv = process.env,
+  argv: readonly string[] = process.argv.slice(2),
+): PiWorkerReason | undefined => {
+  if (isExplicitWorker(env)) return Object.freeze({ kind: "explicit", reason: PI_HEADLESS_WORKER_REASON });
+  if (env.GPTQUEUE_WORKER !== "0" && !env.GPTQ_AGENT_NAME && hasPiPrintFlag(argv)) {
+    return Object.freeze({ kind: "print", reason: PI_PRINT_WORKER_REASON });
+  }
+  return undefined;
+};
+
 /**
  * Worker mode: no sidecar spawn, no registration, no GPTQueue tools. The
  * extension stays in its degraded state with a fixed reason and no retry.
  */
-const installHeadlessWorker = (pi: PiAPI): void => {
-  const degraded = new PiGptqueueUnavailableError("headless_worker", PI_HEADLESS_WORKER_REASON);
-  console.error(`[gptqueue] Pi extension: ${PI_HEADLESS_WORKER_REASON}`);
-  const note = `GPTQueue is not available in this session (${degraded.code}: ${PI_HEADLESS_WORKER_REASON}). Continue the user's work normally.`;
+const installHeadlessWorker = (pi: PiAPI, reason = PI_HEADLESS_WORKER_REASON): void => {
+  const degraded = new PiGptqueueUnavailableError("headless_worker", reason);
+  console.error(`[gptqueue] Pi extension: ${reason}`);
+  const note = `GPTQueue is not available in this session (${degraded.code}: ${reason}). Continue the user's work normally.`;
   pi.on("before_agent_start", async (event) => ({ systemPrompt: `${event.systemPrompt}\n\n${note}` }));
   pi.on("session_start", (_event, context) => {
     try { context?.ui?.setStatus?.(STATUS_KEY, `GPTQueue unavailable (${degraded.code})`); } catch { /* best effort */ }
@@ -183,10 +223,16 @@ const installHeadlessWorker = (pi: PiAPI): void => {
 
 export const createPiExtension = (
   makeClient: (signal: AbortSignal, context?: PiContext) => Promise<SessionClient>, timeout = STARTUP_TIMEOUT_MS,
-  options: { readonly runtimeEnabled?: boolean; readonly retry?: PiRetryOptions; readonly env?: NodeJS.ProcessEnv } = {}
+  options: {
+    readonly runtimeEnabled?: boolean;
+    readonly retry?: PiRetryOptions;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly argv?: readonly string[];
+  } = {}
 ) => async (pi: PiAPI): Promise<void> => {
   // Checked in the Pi process: the stdio transport does not forward GPTQUEUE_WORKER to the sidecar.
-  if (isExplicitWorker(options.env ?? process.env)) { installHeadlessWorker(pi); return; }
+  const worker = classifyPiWorker(options.env ?? process.env, options.argv ?? process.argv.slice(2));
+  if (worker) { installHeadlessWorker(pi, worker.reason); return; }
   let client: SessionClient | undefined;
   let runtime: ReturnType<typeof createPiRuntime> | undefined;
   let binding: RuntimeBinding | undefined;
