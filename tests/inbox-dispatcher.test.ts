@@ -1,12 +1,13 @@
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { Redis } from "ioredis";
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { MailboxStore } from "../src/core/mailbox-store.js";
 import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { TaskClaimStore } from "../src/core/task-claim-store.js";
 import { startInboxDispatcher } from "../src/registered-shell/inbox-dispatcher.js";
 import { createCodexRuntime, type CodexNotification, type CodexRpcClient } from "../src/registered-shell/codex-runtime.js";
+import { CodexSocketClient } from "../src/registered-shell/codex-socket.js";
 import { runCodexStop } from "../src/registered-shell/codex-stop-gate.js";
 import { createPiRuntime, type PiRuntimeHost } from "../src/registered-shell/pi-runtime.js";
 import type { RuntimeAdapter, RuntimeBinding } from "../src/registered-shell/runtime.js";
@@ -389,6 +390,8 @@ describe("inbox dispatcher", () => {
           case "thread/resume":
             resumed = true;
             return { thread: { id: target.runtime_id } };
+          case "mcpServer/tool/call":
+            return { structuredContent: { status: "ok", agent } };
           case "turn/start":
             starts.push(String(params.clientUserMessageId));
             return { turn: { id: `follow-up-${starts.length}` } };
@@ -396,6 +399,9 @@ describe("inbox dispatcher", () => {
         }
       },
     };
+    const socketSpy = vi.spyOn(CodexSocketClient.prototype, "request").mockResolvedValue({
+      structuredContent: { status: "ok", agent },
+    });
     await redis.set(mapping, JSON.stringify({ agent, working_directory: target.working_directory }));
     const mailbox = new MailboxStore(redis, redis);
     const claims = new TaskClaimStore(redis);
@@ -444,6 +450,7 @@ describe("inbox dispatcher", () => {
       expect(starts).toHaveLength(drainInStop ? 0 : 1);
       expect(await redis.llen(SESSION_KEYS.queue(sender))).toBe(1);
     } finally {
+      socketSpy.mockRestore();
       await redis.del(mapping, SESSION_KEYS.stopGate("codex", target.runtime_id));
     }
   });

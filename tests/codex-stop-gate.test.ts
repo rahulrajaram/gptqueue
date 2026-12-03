@@ -5,7 +5,7 @@
 import { testRedisUrl, testRedisTarget } from "./helpers/test-redis.js";
 import { spawn } from "node:child_process";
 import { createServer, type Server, type Socket } from "node:net";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -251,21 +251,68 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
   });
 
   it("R1: the built hook probes --redis-url even when REDIS_URL points elsewhere", async () => {
-    const { thread, send } = await boundThread();
+    const { name, thread, send } = await boundThread();
     await send();
-    const wrongDb = `${testRedisTarget().path}?db=14`;
-    const out = await new Promise<{ stdout: string; code: number | null }>((done) => {
-      const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook"), "--redis-url", REDIS_URL], {
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL: wrongDb, GPTQ_LOG_DIR: logDir }, stdio: ["pipe", "pipe", "ignore"],
+    const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const wsFrame = (body: Buffer) => {
+      const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([header, body]);
+    };
+    const appSock = join(logDir, `codex-r1-${randomUUID().slice(0, 8)}.sock`);
+    const appServer = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      let ready = false;
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!ready) {
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          const key = /Sec-WebSocket-Key: (.+)/iu.exec(buf.subarray(0, end).toString())?.[1]?.trim() ?? "";
+          const accept = createHash("sha1").update(key + guid).digest("base64");
+          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+          buf = buf.subarray(end + 4);
+          ready = true;
+        }
+        while (buf.length >= 2) {
+          const opcode = buf[0]! & 0x0f;
+          const lenCode = buf[1]! & 127;
+          let hdr = 2;
+          let len = lenCode;
+          if (lenCode === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); hdr = 4; }
+          if (buf.length < hdr + 4 + len) return;
+          const mask = buf.subarray(hdr, hdr + 4);
+          const payload = Buffer.alloc(len);
+          for (let i = 0; i < len; i += 1) payload[i] = buf[hdr + 4 + i]! ^ mask[i % 4]!;
+          buf = buf.subarray(hdr + 4 + len);
+          if (opcode === 1) {
+            const msg = JSON.parse(payload.toString()) as { id?: number; method?: string };
+            if (msg.id === undefined) continue;
+            const result = msg.method === "mcpServer/tool/call"
+              ? { structuredContent: { status: "ok", agent: name } }
+              : { ok: true };
+            socket.write(wsFrame(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }))));
+          }
+        }
       });
-      let stdout = "";
-      child.stdout.on("data", (d) => { stdout += d; });
-      child.on("close", (code) => done({ stdout: stdout.trim(), code }));
-      child.stdin.end(JSON.stringify({ session_id: thread, cwd: "/workspace/project", hook_event_name: "Stop", stop_hook_active: false }));
     });
-    expect(out.code).toBe(0);
-    // Without the URL the hook probes REDIS_URL (db 14: no mapping) and silently allows every Stop.
-    expect(JSON.parse(out.stdout)).toMatchObject({ decision: "block" });
+    await new Promise<void>((r) => appServer.listen(appSock, r));
+    try {
+      const wrongDb = `${testRedisTarget().path}?db=14`;
+      const out = await new Promise<{ stdout: string; code: number | null }>((done) => {
+        const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook"), "--redis-url", REDIS_URL], {
+          env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL: wrongDb, GPTQ_LOG_DIR: logDir, GPTQUEUE_CODEX_APP_SERVER_SOCKET: appSock }, stdio: ["pipe", "pipe", "ignore"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.on("close", (code) => done({ stdout: stdout.trim(), code }));
+        child.stdin.end(JSON.stringify({ session_id: thread, cwd: "/workspace/project", hook_event_name: "Stop", stop_hook_active: false }));
+      });
+      expect(out.code).toBe(0);
+      // Without the URL the hook probes REDIS_URL (db 14: no mapping) and silently allows every Stop.
+      expect(JSON.parse(out.stdout)).toMatchObject({ decision: "block" });
+    } finally {
+      await new Promise((r) => appServer.close(r));
+    }
   });
 });
 

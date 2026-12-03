@@ -145,7 +145,7 @@ const gate = async (event: CodexStopEvent, redis: Redis, now: () => Date): Promi
     } catch { /* stderr is best effort */ }
     return "{}";
   }
-  if (!await ownsMappedInbox(event.session_id, agent)) return \"{}\";
+  if (!await ownsMappedInbox(event.session_id, agent)) return "{}";
 
   const priorKey = SESSION_KEYS.stopGate("codex", event.session_id);
   const prior = await redis.get(priorKey).then((raw) => parseJson(raw, priorSchema), () => null);
