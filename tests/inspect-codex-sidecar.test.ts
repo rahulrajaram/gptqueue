@@ -20,7 +20,7 @@ const fixture = () => {
     pid, ppid: daemonPid, nsPid, startTicks: state.startTicks,
     argv: ["node", "/fixture/bin/gptqueue-session", "--client", "codex", "--redis-url", "redis://fixture"],
   }));
-  const rpc = vi.fn(async (method: string, params: Record<string, unknown>) => {
+  const rpc = vi.fn(async (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> => {
     switch (method) {
       case "thread/loaded/list":
         return state.secondPage
