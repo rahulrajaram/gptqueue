@@ -26,11 +26,11 @@ import { Redis } from "ioredis";
 
 export const RUN_DIR_PREFIX = "gptq-redis-";
 const RUN_DIR = /^gptq-redis-[A-Za-z0-9]{6}$/u;
-const SOCKET_NAME = "redis.sock";
+export const SOCKET_NAME = "redis.sock";
 const OWNER_FILE = "owner.json";
 const DEFAULT_SERVER = "/usr/bin/redis-server";
 /** sun_path holds 108 bytes including the terminating NUL. */
-const MAX_SOCKET_PATH_BYTES = 107;
+export const MAX_SOCKET_PATH_BYTES = 107;
 /** A run dir in another (invisible) pid namespace is reaped only when nothing serves it for this long. */
 const FOREIGN_STALE_MS = 60_000;
 

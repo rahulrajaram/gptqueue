@@ -1,4 +1,12 @@
 import { defineConfig } from "vitest/config";
+import { randomUUID } from "node:crypto";
+// @ts-expect-error untyped local ESM tooling module
+import { validateTestTempDir } from "./scripts/lib/test-temp-preflight.mjs";
+
+// Vitest evaluates config before globalSetup, so reject unsafe TMPDIR values
+// before Redis startup and worker/temp-directory setup can incur their cost.
+validateTestTempDir();
+process.env.GPTQUEUE_TEST_RUN_ID ??= randomUUID();
 
 // Redis: every run gets its own private, socket-only redis-server from
 // tests/helpers/global-setup.ts (scripts/lib/owned-redis.mjs). It replaces any

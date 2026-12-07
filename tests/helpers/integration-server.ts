@@ -19,7 +19,7 @@
  * caller is done.
  */
 
-import { execSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdtempSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +27,8 @@ import { Redis } from "ioredis";
 import { flushTestKeys } from "./redis-test-utils.js";
 import { privateRedisEnv, testRedisUrl } from "./test-redis.js";
 import { WAKE_SLEEPY_SCRIPT, WAKE_EXIT_SCRIPT } from "./wake-launch.js";
+// @ts-expect-error untyped local ESM tooling module
+import { ensureTestBuild } from "../../scripts/lib/ensure-test-build.mjs";
 
 // ---- Launch-allowlist scaffold for the spawned server --------------------
 // The server child enforces the operator launch allowlist fail-closed at
@@ -78,7 +80,7 @@ let buildPromise: Promise<void> | null = null;
 function ensureBuilt(): Promise<void> {
   if (!buildPromise) {
     buildPromise = (async () => {
-      execSync("npm run build", { cwd: ROOT, stdio: "inherit", env: privateRedisEnv(process.env) });
+      await ensureTestBuild(ROOT);
     })();
   }
   return buildPromise;

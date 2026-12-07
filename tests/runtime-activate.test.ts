@@ -4,7 +4,7 @@
 // bad, late and unreachable health; rollback with journal capture; pointer
 // preconditions; and never inferring the new release's health from the old
 // release's logs (the journal window starts at the new restart).
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -322,7 +322,11 @@ describe("activateWithReadiness", () => {
     rr.activate(prefix, "old");
     const effects = makeEffects([{ statusCode: null, body: "refused" }]);
     const realFetch = effects.fetchHealth;
-    effects.fetchHealth = async (...a) => { const r = await realFetch(...a); rmSync(join(prefix, "current")); return r; };
+    // "Cleared" means the link is removed. `rmSync` cannot do this: `current`
+    // is a symlink to a directory and non-recursive rm throws ERR_FS_EISDIR on
+    // that (Node 22/24), so the simulation itself failed before reaching the
+    // behaviour under test. `unlink` removes the link, as an operator would.
+    effects.fetchHealth = async (...a) => { const r = await realFetch(...a); unlinkSync(join(prefix, "current")); return r; };
     const { now } = fakeClock(100);
     const result = await ra.activateWithReadiness({ prefix, id: "new", healthUrl: "u", effects, now, sleep: noSleep, deadlineMs: 500 });
     expect(result.error).toBe("readiness_deadline");

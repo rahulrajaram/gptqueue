@@ -1,8 +1,8 @@
-import { privateRedisEnv, testRedisUrl } from "./helpers/test-redis.js";
+import { privateRedisEnv, REDIS_ENDPOINT_ENV, testRedisUrl } from "./helpers/test-redis.js";
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
 import type { AddressInfo } from "node:net";
 import { createServer, type Server } from "node:http";
-import { execSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
@@ -12,11 +12,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
+import { HTTP_USAGE, parseHttpArgs } from "../src/transports/http-args.js";
+import { VERSION } from "../src/version.js";
 
 // Mirrors src/transports/http.ts sessionLogTag: logs must carry a tag, never the bearer session id.
 const sessionLogTag = (sid: string): string =>
   `sid-sha256:${createHash("sha256").update(sid).digest("hex").slice(0, 12)}`;
 import { registerTools } from "../src/transports/setup-tools.js";
+// Shared, lock-serialized build helper: one verified dist build per unchanged
+// source revision across all test files in a run (harness patch).
+// @ts-expect-error untyped local ESM tooling module
+import { ensureTestBuild } from "../scripts/lib/ensure-test-build.mjs";
 
 const TEST_REDIS_URL = testRedisUrl();
 /** OS-assigned port of the in-process server (no fixed port: concurrent runs never collide). */
@@ -46,7 +52,7 @@ let buildPromise: Promise<void> | null = null;
 function ensureBuilt(): Promise<void> {
   if (!buildPromise) {
     buildPromise = (async () => {
-      execSync("npm run build", { cwd: ROOT, stdio: "pipe", env: privateRedisEnv(process.env) });
+      await ensureTestBuild(ROOT);
     })();
   }
   return buildPromise;
@@ -154,6 +160,39 @@ async function waitForStdout(
   throw new Error(
     `stdout never contained '${marker}' within ${timeoutMs}ms.\nSTDOUT:\n${s.stdout}\nSTDERR:\n${s.stderr}`
   );
+}
+
+/**
+ * Run the built server to completion with the given argv and wait for its exit
+ * code. A server that fails to exit is SIGKILLed so the suite never hangs.
+ * With `redis: false` every Redis endpoint variable is removed from the child's
+ * environment, so the child cannot reach any Redis by any supported name.
+ */
+async function runHttpServerToExit(
+  args: string[],
+  env: Record<string, string>,
+  { redis = true }: { redis?: boolean } = {}
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  await ensureBuilt();
+  const base = { ...process.env, ...env };
+  if (!redis) for (const name of REDIS_ENDPOINT_ENV) delete base[name];
+  const child = spawn(process.execPath, ["dist/transports/http.js", ...args], {
+    cwd: ROOT,
+    env: redis ? privateRedisEnv(base, TEST_REDIS_URL) : base,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const rec = { stdout: "", stderr: "" };
+  child.stdout?.on("data", (d: Buffer) => (rec.stdout += d.toString()));
+  child.stderr?.on("data", (d: Buffer) => (rec.stderr += d.toString()));
+  const code = await new Promise<number | null>((resolve) => {
+    child.on("exit", (c) => resolve(c));
+    // Safety net: never hang the suite if the child fails to exit.
+    setTimeout(() => {
+      child.kill("SIGKILL");
+      resolve(child.exitCode);
+    }, 8000).unref?.();
+  });
+  return { code, ...rec };
 }
 
 
@@ -498,35 +537,12 @@ describe("HTTP transport security (loopback bind + Bearer token)", () => {
   });
 
   it("on a non-loopback host without a token, refuses to start (exit non-zero, clear message)", async () => {
-    await ensureBuilt();
-    const child = spawn(
-      process.execPath,
-      ["dist/transports/http.js", "--port", "0"],
-      {
-        cwd: ROOT,
-        // GPTQUEUE_HOST set to a non-loopback; token explicitly emptied so the
-        // host env can never leak a value into this refusal test.
-        env: privateRedisEnv({
-          ...process.env,
-          GPTQUEUE_HOST: "0.0.0.0",
-          GPTQUEUE_HTTP_TOKEN: "",
-        }, TEST_REDIS_URL),
-        stdio: ["ignore", "pipe", "pipe"],
-      }
+    // GPTQUEUE_HOST set to a non-loopback; token explicitly emptied so the
+    // host env can never leak a value into this refusal test.
+    const { code, stdout, stderr } = await runHttpServerToExit(
+      ["--port", "0"],
+      { GPTQUEUE_HOST: "0.0.0.0", GPTQUEUE_HTTP_TOKEN: "" }
     );
-    let stderr = "";
-    let stdout = "";
-    child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
-    child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-
-    const code = await new Promise<number | null>((resolve) => {
-      child.on("exit", (c) => resolve(c));
-      // Safety net: never hang the suite if the child fails to exit.
-      setTimeout(() => {
-        child.kill("SIGKILL");
-        resolve(child.exitCode);
-      }, 8000).unref?.();
-    });
 
     expect(code).not.toBe(0);
     expect(stderr).toContain("REFUSING TO START");
@@ -683,5 +699,191 @@ describe("HTTP idle-session sweep (GPTQUEUE_HTTP_IDLE_TIMEOUT_MS)", () => {
     stream.abort();
     await waitForStdout(s, `closing idle session ${sessionLogTag(sid)}`);
     expect(s.stdout).not.toContain(sid);
+  });
+});
+
+describe("HTTP transport argv parsing (pure parser)", () => {
+  // --port keeps the exact semantics of the original `parsePort()` (984048b):
+  // first literal --port token, parseInt(_, 10), fall back to GPTQ_HTTP_PORT
+  // then the default. This suite pins those semantics so the help/version fix
+  // cannot drift into a behavior change.
+
+  it("no arguments: run on the default port", () => {
+    expect(parseHttpArgs([], undefined)).toEqual({ kind: "run", port: 3001 });
+  });
+
+  it("--port N sets the port; explicit 0 asks the OS for a port", () => {
+    expect(parseHttpArgs(["--port", "8080"], undefined)).toEqual({ kind: "run", port: 8080 });
+    expect(parseHttpArgs(["--port", "0"], undefined)).toEqual({ kind: "run", port: 0 });
+    // Precedence over the environment is preserved.
+    expect(parseHttpArgs(["--port", "9000"], "7000")).toEqual({ kind: "run", port: 9000 });
+  });
+
+  it("an EMPTY --port value falls back to the default, unlike an explicit 0", () => {
+    // "" is falsy: the original skipped it and read GPTQ_HTTP_PORT / default.
+    // This distinction is load-bearing: "" must never be read as port 0.
+    expect(parseHttpArgs(["--port", ""], undefined)).toEqual({ kind: "run", port: 3001 });
+    expect(parseHttpArgs(["--port", ""], "7000")).toEqual({ kind: "run", port: 7000 });
+    expect(parseHttpArgs(["--port"], undefined)).toEqual({ kind: "run", port: 3001 });
+    expect(parseHttpArgs(["--port"], "7000")).toEqual({ kind: "run", port: 7000 });
+  });
+
+  it("--port value is read with parseInt(_, 10), as it always was (no new validation)", () => {
+    expect(parseHttpArgs(["--port", "8080abc"], undefined)).toEqual({ kind: "run", port: 8080 });
+    expect(parseHttpArgs(["--port", "1.5"], undefined)).toEqual({ kind: "run", port: 1 });
+    // Non-numeric falls back to the environment / default.
+    expect(parseHttpArgs(["--port", "abc"], undefined)).toEqual({ kind: "run", port: 3001 });
+    expect(parseHttpArgs(["--port", "abc"], "7000")).toEqual({ kind: "run", port: 7000 });
+  });
+
+  it("only the FIRST --port token is consulted, even when it yields no port", () => {
+    // `indexOf("--port")` never looked at a later token. A later valid value
+    // must not rescue an empty first one.
+    expect(parseHttpArgs(["--port", "9000", "--port", "7000"], undefined)).toEqual({ kind: "run", port: 9000 });
+    expect(parseHttpArgs(["--port", "", "--port", "9000"], undefined)).toEqual({ kind: "run", port: 3001 });
+    expect(parseHttpArgs(["--port", "", "--port", "9000"], "7000")).toEqual({ kind: "run", port: 7000 });
+  });
+
+  it("GPTQ_HTTP_PORT is read with parseInt as before; blank or unset means the default", () => {
+    expect(parseHttpArgs([], "7000")).toEqual({ kind: "run", port: 7000 });
+    expect(parseHttpArgs([], "")).toEqual({ kind: "run", port: 3001 });
+    expect(parseHttpArgs([], "7000abc")).toEqual({ kind: "run", port: 7000 });
+    // A purely non-numeric env value yields NaN, which `listen` rejects -- as before.
+    expect(parseHttpArgs([], "abc")).toEqual({ kind: "run", port: NaN });
+  });
+
+  it("--help and -h are a help request wherever they appear", () => {
+    expect(parseHttpArgs(["--help"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["-h"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--port", "8080", "--help"], undefined)).toEqual({ kind: "help" });
+  });
+
+  it("--version is a version request", () => {
+    expect(parseHttpArgs(["--version"], undefined)).toEqual({ kind: "version" });
+  });
+
+  it("an unknown argument is ignored and the server runs, exactly as before", () => {
+    // Operator ruling (2026-12-05): this change is limited to help/version.
+    // Unknown arguments keep their pre-change behavior -- ignored, not an error.
+    for (const argv of [["--bogus"], ["extra"], ["-x"], ["--port=8080"], ["--port", "8080", "--typo"]]) {
+      expect(parseHttpArgs(argv, undefined)).toEqual({ kind: "run", port: argv[0] === "--port" ? 8080 : 3001 });
+    }
+    // --port=N was never supported and is ignored: the env/default port is used.
+    expect(parseHttpArgs(["--port=8080"], "7000")).toEqual({ kind: "run", port: 7000 });
+  });
+
+  it("the usage text names every option and environment variable the server reads", () => {
+    for (const token of ["--port", "-h, --help", "--version", "GPTQUEUE_HOST", "GPTQUEUE_HTTP_PORT", "GPTQUEUE_HTTP_TOKEN", "GPTQUEUE_HTTP_SOCKET"]) {
+      expect(HTTP_USAGE).toContain(token);
+    }
+  });
+});
+
+describe("HTTP transport --help / -h / --version (exit 0, no Redis, no listener)", () => {
+  // No Redis is reachable under this env: every endpoint variable is removed.
+  const noRedis = { redis: false } as const;
+
+  it.each([["--help"], ["-h"]])("%s prints usage and exits 0 without Redis or a listener", async (flag) => {
+    const { code, stdout, stderr } = await runHttpServerToExit([flag], {}, noRedis);
+    expect(code).toBe(0);
+    expect(stdout).toBe(HTTP_USAGE);
+    expect(stderr).toBe("");
+    // Help must never start the server.
+    expect(stdout).not.toContain("listening");
+  });
+
+  it("--version prints the package version and exits 0 without Redis or a listener", async () => {
+    const { code, stdout, stderr } = await runHttpServerToExit(["--version"], {}, noRedis);
+    expect(code).toBe(0);
+    expect(stdout).toBe(`${VERSION}\n`);
+    expect(stderr).toBe("");
+  });
+
+  it("an unknown argument is ignored: the server starts on the resolved port, as before", async () => {
+    // Mirrors the operator ruling: argument handling beyond help/version is
+    // unchanged. Read the startup line only, then kill; never leave a listener.
+    await ensureBuilt();
+    const child = spawn(process.execPath, ["dist/transports/http.js", "--bogus"], {
+      cwd: ROOT,
+      env: privateRedisEnv({ ...process.env, GPTQ_HTTP_PORT: "39502" }, TEST_REDIS_URL),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
+    child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+    try {
+      const deadline = Date.now() + 10_000;
+      while (!/listening on 127\.0\.0\.1:39502/u.test(stdout)) {
+        if (child.exitCode !== null || Date.now() > deadline) {
+          throw new Error(`server did not start with an ignored argument\nSTDOUT:\n${stdout}\nSTDERR:\n${stderr}`);
+        }
+        await new Promise((res) => setTimeout(res, 50));
+      }
+      expect(stderr).toBe("");
+    } finally {
+      child.kill("SIGKILL");
+      await new Promise((res) => setTimeout(res, 150));
+    }
+  });
+
+  it("--help takes precedence when a port is also given", async () => {
+    const help = await runHttpServerToExit(["--port", "0", "--help"], {}, noRedis);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toBe(HTTP_USAGE);
+  });
+
+  it("--port '' falls back to the default port while an explicit --port 0 is ephemeral (end to end)", async () => {
+    // Pins the pre-change distinction the pure-parser suite covers, against the
+    // real binary: an empty value is "not given" (default 3001), NOT port 0.
+    // Use GPTQ_HTTP_PORT so "default" is a value nothing else uses; a real
+    // listener must not be left behind, so only the startup line is read.
+    const read = async (args: string[]) => {
+      await ensureBuilt();
+      const child = spawn(process.execPath, ["dist/transports/http.js", ...args], {
+        cwd: ROOT,
+        env: privateRedisEnv({ ...process.env, GPTQ_HTTP_PORT: "39501" }, TEST_REDIS_URL),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
+      child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+      const bound = await new Promise<number | null>((resolve) => {
+        const deadline = Date.now() + 10_000;
+        const tick = () => {
+          const m = /gptqueue HTTP server listening on \S+:(\d+)/u.exec(stdout);
+          if (m) return resolve(Number(m[1]));
+          if (child.exitCode !== null || Date.now() > deadline) return resolve(null);
+          setTimeout(tick, 50);
+        };
+        tick();
+      });
+      const code = child.exitCode;
+      child.kill("SIGKILL");
+      await new Promise((r) => setTimeout(r, 150));
+      return { bound, code, stdout, stderr };
+    };
+
+    const empty = await read(["--port", ""]);
+    expect(empty.bound).toBe(39501);
+    expect(empty.stdout).toContain("listening on 127.0.0.1:39501");
+
+    const zero = await read(["--port", "0"]);
+    expect(zero.bound).not.toBeNull();
+    expect(zero.bound).not.toBe(39501);
+    expect(zero.bound).toBeGreaterThan(0);
+  });
+
+  it("--help exits 0 even with GPTQUEUE_HOST pointing at a non-loopback host and no token", async () => {
+    // Help must not depend on configuration that would otherwise refuse to start.
+    const { code, stdout, stderr } = await runHttpServerToExit(
+      ["--help"],
+      { GPTQUEUE_HOST: "0.0.0.0", GPTQUEUE_HTTP_TOKEN: "" },
+      noRedis
+    );
+    expect(code).toBe(0);
+    expect(stdout).toBe(HTTP_USAGE);
+    expect(stderr).not.toContain("REFUSING TO START");
   });
 });

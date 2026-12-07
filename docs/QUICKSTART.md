@@ -29,6 +29,20 @@ The server speaks MCP over Streamable HTTP at `http://127.0.0.1:8101/mcp`
 (it binds loopback; see "Security" in the README for remote binds). A stdio
 entry exists too: `bin/gptqueue-server`.
 
+**Daemon mode (opt-in).** By default every agent process is its own Redis
+client. To make the server the only Redis client, point stdio clients at it —
+no other change and no new flag:
+
+```bash
+GPTQUEUE_DAEMON_URL=http://127.0.0.1:8101/mcp GPTQ_AGENT_NAME=alice \
+  bin/gptqueue-server
+```
+
+The thin client then holds no Redis connection at all. Use the port you started;
+this quickstart uses 8101 throughout, the README examples use 3001 — pick one and
+be consistent, and check `curl http://127.0.0.1:<port>/health` before pointing
+agents at it. See [OWNERSHIP-AND-LIFECYCLE.md](./OWNERSHIP-AND-LIFECYCLE.md).
+
 ## 2. Connect two agents
 
 Every agent is its own MCP client connection — two agents must NOT share

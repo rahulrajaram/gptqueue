@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   rmSync,
-  readdirSync, readlinkSync, statSync, writeFileSync,
+  readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -472,5 +472,28 @@ describe("RT-1 hot-swap plan", () => {
     expect(by(".claude/settings.json").notes[0]).toContain("timeout 10 s, unchanged");
     expect(text).toContain(`- ExecStart=${node} /work/gq/dist/transports/http.js --port 8101`);
     expect(text).toContain(`+ ExecStart=${node} /srv/x/gptqueue/current/dist/transports/http.js --port 8101`);
+  });
+});
+
+describe("setPointer crash recovery", () => {
+  it("recovers when a crash left a stale current.new staging symlink", () => {
+    // `setPointer` clears a leftover staging entry before symlinking. A crash
+    // between the symlink and the rename leaves `current.new` pointing at a
+    // release DIRECTORY, and non-recursive `rmSync` throws ERR_FS_EISDIR on a
+    // symlink to a directory on current Node -- which would turn a recoverable
+    // state into a permanently failing activation.
+    const prefix = mkdtempSync(join(tmpdir(), "gptq-pointer-recovery-"));
+    try {
+      mkdirSync(join(prefix, "releases", "r1"), { recursive: true });
+      symlinkSync(join("releases", "r1"), join(prefix, "current.new"));
+      expect(existsSync(join(prefix, "current.new"))).toBe(true);
+
+      rr.setPointer(prefix, "current", "r1");
+
+      expect(rr.pointerTarget(prefix, "current")).toBe("r1");
+      expect(existsSync(join(prefix, "current.new")), "the stale staging link is gone").toBe(false);
+    } finally {
+      rmSync(prefix, { recursive: true, force: true });
+    }
   });
 });

@@ -7,13 +7,15 @@
  * dispatcher's dist imports must exist after the build.
  */
 import { describe, expect, it, beforeAll } from "vitest";
-import { execSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { testRedisUrl } from "./helpers/test-redis.js";
 // @ts-expect-error untyped .mjs tooling module
 import * as rr from "../scripts/lib/runtime-release.mjs";
+// @ts-expect-error untyped local ESM tooling module
+import { ensureTestBuild } from "../scripts/lib/ensure-test-build.mjs";
 
 const ROOT = process.cwd();
 const BIN = join(ROOT, "bin", "gptqueue");
@@ -25,8 +27,8 @@ const run = (args: readonly string[]) => {
 
 describe("gptqueue dispatcher CLI", () => {
   // The dispatcher imports from dist/, so build once before the suite.
-  beforeAll(() => {
-    execSync("npm run build", { cwd: ROOT, stdio: "inherit" });
+  beforeAll(async () => {
+    await ensureTestBuild(ROOT);
   }, 180_000);
 
   it("prints usage and exits 2 without a command or with an unknown command", () => {

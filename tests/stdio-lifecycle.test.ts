@@ -1,20 +1,22 @@
 import { privateRedisEnv, REDIS_ENDPOINT_ENV } from "./helpers/test-redis.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { execSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { Redis } from "ioredis";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
+// @ts-expect-error untyped local ESM tooling module
+import { ensureTestBuild } from "../scripts/lib/ensure-test-build.mjs";
 
 const TEST_REDIS_URL = testRedisUrl();
 const ROOT = resolve(import.meta.dirname, "..");
 
 describe("stdio server lifecycle", () => {
   let redis: Redis;
-  beforeAll(() => {
-    execSync("npm run build", { cwd: ROOT, stdio: "pipe" });
+  beforeAll(async () => {
+    await ensureTestBuild(ROOT);
     redis = new Redis(TEST_REDIS_URL);
   }, 120_000);
   afterAll(async () => {
