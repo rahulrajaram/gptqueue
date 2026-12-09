@@ -135,6 +135,13 @@ direct-Redis behaviour, unchanged.
   the existing `gptqueue-http [--port <port>]` entry point. No new CLI flag is
   introduced; the switch is the environment variable, so existing invocations
   and `--help`/`--version` are unaffected.
+- `gptqueue-http` resolves help and version before it reads any port, over the
+  whole command line: `-h`/`--help` and `--version` are recognised anywhere,
+  including immediately after `--port`, so `gptqueue-http --port --help` prints
+  usage instead of treating `--help` as a port value. Priority is help over
+  version regardless of order (`--version --help` prints usage); unrecognised
+  arguments are still ignored, and `--port` still falls back to `GPTQ_HTTP_PORT`
+  and then the default when its value is missing, empty or non-numeric.
 
 ### What the thin client does
 It is an MCP **proxy**: it lists the daemon's tool catalog and verifies that it

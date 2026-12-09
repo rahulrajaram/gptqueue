@@ -25,6 +25,15 @@ curl http://127.0.0.1:8101/health
 HTTP transport on the chosen port. Do not run `scripts/install.sh` on this checkout unless
 you intend to deploy a long-lived server on this machine.
 
+`bin/gptqueue-http --help` (or `-h`) prints usage and `--version` prints the
+version; both exit 0 without connecting to Redis or binding a listener. They are
+recognised anywhere on the command line, so `bin/gptqueue-http --port --help`
+prints usage rather than reading `--help` as a port, and when both are given
+help wins over version (`--version --help` prints usage). Any other unrecognised
+argument is ignored, as it always was, and `--port` still falls back to
+`GPTQ_HTTP_PORT` and then the default when its value is missing, empty or
+non-numeric.
+
 The server speaks MCP over Streamable HTTP at `http://127.0.0.1:8101/mcp`
 (it binds loopback; see "Security" in the README for remote binds). A stdio
 entry exists too: `bin/gptqueue-server`.

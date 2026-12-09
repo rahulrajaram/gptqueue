@@ -758,8 +758,35 @@ describe("HTTP transport argv parsing (pure parser)", () => {
     expect(parseHttpArgs(["--port", "8080", "--help"], undefined)).toEqual({ kind: "help" });
   });
 
+  it("a help or version flag is never consumed as the --port value", () => {
+    // The reported defect: `--port --help` read `--help` as a port, got NaN, fell
+    // back to the default and started the server -- so help was swallowed.
+    expect(parseHttpArgs(["--port", "--help"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--port", "-h"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--port", "--version"], undefined)).toEqual({ kind: "version" });
+    // Also with an environment port set: the flag still wins over the fallback.
+    expect(parseHttpArgs(["--port", "--help"], "7000")).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--port", "--version"], "7000")).toEqual({ kind: "version" });
+  });
+
   it("--version is a version request", () => {
     expect(parseHttpArgs(["--version"], undefined)).toEqual({ kind: "version" });
+    expect(parseHttpArgs(["--port", "8080", "--version"], undefined)).toEqual({ kind: "version" });
+  });
+
+  it("help wins over version when both are given, in either order", () => {
+    // Documented priority: help > version > everything else. Order-independent,
+    // so `--version --help` cannot print the version instead of the usage.
+    expect(parseHttpArgs(["--help", "--version"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--version", "--help"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--version", "-h"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--port", "--version", "--help"], undefined)).toEqual({ kind: "help" });
+  });
+
+  it("help and version win over an otherwise valid port, and over unknown arguments", () => {
+    expect(parseHttpArgs(["--port", "8080", "--version"], "7000")).toEqual({ kind: "version" });
+    expect(parseHttpArgs(["--bogus", "--help"], undefined)).toEqual({ kind: "help" });
+    expect(parseHttpArgs(["--typo", "--version"], undefined)).toEqual({ kind: "version" });
   });
 
   it("an unknown argument is ignored and the server runs, exactly as before", () => {
@@ -780,6 +807,14 @@ describe("HTTP transport argv parsing (pure parser)", () => {
     // process.env.GPTQ_HTTP_PORT). Advertising a variable nothing reads sends
     // operators to a silently ignored setting.
     expect(HTTP_USAGE).not.toContain("GPTQUEUE_HTTP_PORT");
+  });
+
+  it("the usage text documents the precedence rule it implements", () => {
+    // The defect was partly a documentation gap: nothing said a flag after
+    // --port is still a flag, or which of help/version wins.
+    expect(HTTP_USAGE).toMatch(/recognised anywhere/u);
+    expect(HTTP_USAGE).toMatch(/--port --help/u);
+    expect(HTTP_USAGE).toMatch(/help wins over\s+version/u);
   });
 });
 
@@ -835,6 +870,35 @@ describe("HTTP transport --help / -h / --version (exit 0, no Redis, no listener)
     const help = await runHttpServerToExit(["--port", "0", "--help"], {}, noRedis);
     expect(help.code).toBe(0);
     expect(help.stdout).toBe(HTTP_USAGE);
+  });
+
+  it.each([
+    ["--port", "--help"],
+    ["--port", "-h"],
+  ])("%s prints usage and exits 0 instead of reading the flag as a port", async (...args) => {
+    // The reported defect, against the real binary: this used to bind the default
+    // port and keep running, swallowing the help request.
+    const { code, stdout, stderr } = await runHttpServerToExit(args, {}, noRedis);
+    expect(code).toBe(0);
+    expect(stdout).toBe(HTTP_USAGE);
+    expect(stderr).toBe("");
+    expect(stdout).not.toContain("listening");
+  });
+
+  it("--port --version prints the version and exits 0 instead of reading the flag as a port", async () => {
+    const { code, stdout, stderr } = await runHttpServerToExit(["--port", "--version"], {}, noRedis);
+    expect(code).toBe(0);
+    expect(stdout).toBe(`${VERSION}\n`);
+    expect(stderr).toBe("");
+    expect(stdout).not.toContain("listening");
+  });
+
+  it("help wins over version end to end, in either order", async () => {
+    for (const args of [["--help", "--version"], ["--version", "--help"]]) {
+      const { code, stdout } = await runHttpServerToExit(args, {}, noRedis);
+      expect(code, args.join(" ")).toBe(0);
+      expect(stdout, args.join(" ")).toBe(HTTP_USAGE);
+    }
   });
 
   it("--port '' falls back to the default port while an explicit --port 0 is ephemeral (end to end)", async () => {
