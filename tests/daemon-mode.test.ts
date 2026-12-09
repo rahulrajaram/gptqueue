@@ -26,6 +26,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { privateRedisEnv, REDIS_ENDPOINT_ENV, testRedisUrl } from "./helpers/test-redis.js";
 import { daemonModeFromEnv, resolveDaemonUrl, DAEMON_URL_ENV } from "../src/mcp-server/daemon-mode.js";
 import { startupRegistrationName, PROXY_REQUEST_TIMEOUT_MS, isUnboundedWait, createRawResponseTap, chainSignals, catalogDifferences, canonicalJson, withBoundedRetry, alreadyRegisteredIdentity } from "../src/mcp-server/daemon-proxy.js";
+import { Redis } from "ioredis";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { GPTQUEUE_INSTRUCTIONS, TOOL_CATALOG } from "../src/transports/setup-tools.js";
 // Shared, lock-serialized build helper: one verified dist build per unchanged
@@ -614,16 +615,38 @@ describe("daemon mode: raw replies are consumed before the SDK dispatcher", () =
     const d = await startDaemon();
     const a = await thinClient(d.url, { GPTQ_AGENT_NAME: "dm-raw-consume" });
     const sender = await thinClient(d.url, { GPTQ_AGENT_NAME: "dm-raw-sender" });
-    const first = a.client.callTool({ name: "receive_message", arguments: { timeout: 0 } });
-    const peer = a.client.callTool({ name: "receive_message", arguments: { timeout: 0 } });
-    await sleep(400);
-    await sender.client.callTool({ name: "send_message", arguments: { to: "dm-raw-consume", content: "P1", type: "task" } });
-    expect(text(await first).payload.content).toBe("P1");
-    // The peer must still be pending and healthy, not failed as a side effect.
-    await sender.client.callTool({ name: "send_message", arguments: { to: "dm-raw-consume", content: "P2", type: "task" } });
-    expect(text(await peer).payload.content).toBe("P2");
-    await sender.client.close();
-    await a.client.close();
+    const redis = new Redis(testRedisUrl(), { maxRetriesPerRequest: 3 });
+    try {
+      // Two concurrent UNBOUNDED receives on ONE session. Which one pops a given
+      // message is not specified (both block on the same inbox), so nothing is
+      // awaited in a fixed order: P1 resolves the race, P2 lets both finish.
+      const first = a.client.callTool({ name: "receive_message", arguments: { timeout: 0 } });
+      const peer = a.client.callTool({ name: "receive_message", arguments: { timeout: 0 } });
+
+      // Deterministic readiness instead of a sleep: a blocking receive holds a
+      // dedicated BLPOP connection in the daemon, so Redis's own CLIENT LIST shows
+      // exactly how many receives are pending. Wait (bounded) until BOTH are.
+      const blockingPops = async (): Promise<number> =>
+        String(await redis.client("LIST")).split("\n").filter((line) => line.includes("cmd=blpop")).length;
+      expect(await until(async () => (await blockingPops()) === 2, 10_000), "both receives are blocking on the daemon").toBeGreaterThanOrEqual(0);
+
+      await sender.client.callTool({ name: "send_message", arguments: { to: "dm-raw-consume", content: "P1", type: "task" } });
+      // Exactly one receive resolves P1; a rejected receive would reject the race,
+      // so a side-effect failure surfaces here instead of being swallowed.
+      const settled = await Promise.race([first, peer]);
+      expect(text(settled).payload.content).toBe("P1");
+
+      await sender.client.callTool({ name: "send_message", arguments: { to: "dm-raw-consume", content: "P2", type: "task" } });
+      const both = await Promise.all([first, peer]);
+      expect(
+        both.map((result) => text(result).payload.content).sort(),
+        "each message delivered exactly once; neither receive failed",
+      ).toEqual(["P1", "P2"]);
+    } finally {
+      await redis.quit().catch(() => {});
+      await sender.client.close().catch(() => {});
+      await a.client.close().catch(() => {});
+    }
   }, 25_000);
 });
 
