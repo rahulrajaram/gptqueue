@@ -29,6 +29,7 @@ import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-sc
 import { resolveDaemonUrl } from "./daemon-mode.js";
 import { isWorkerSession } from "../claude/worker-mode.js";
 import {
+  isRetryableRegistrationError,
   registerClaudeAware,
   startClaudeSessionRecord,
   type ClaudeRecordHandle,
@@ -542,6 +543,67 @@ export async function endDaemonSession(url: URL, sessionId: string, timeoutMs = 
 }
 
 /**
+ * Run `attempt` with a BOUNDED retry over transient failures.
+ *
+ * Direct mode retries registration in the background after it has already
+ * answered initialize; this process must finish startup before it can serve, so
+ * its retry is bounded: a transient blip is retried with capped backoff, and a
+ * persistent failure ends startup with the last error rather than hanging. A
+ * non-retryable failure (a held name, a mismatched catalog) throws at once.
+ *
+ * `alreadyDone` is the duplicate guard: if an earlier attempt actually succeeded
+ * but its reply was lost, it reports that result, so a retry never creates a
+ * second registration for the same name.
+ */
+export async function withBoundedRetry<T>(
+  attempt: () => Promise<T>,
+  options: {
+    attempts: number;
+    baseMs: number;
+    maxMs: number;
+    isRetryable: (error: unknown) => boolean;
+    alreadyDone?: () => T | null;
+    onRetry?: (error: unknown, attempt: number, delayMs: number) => void;
+    sleep?: (ms: number) => Promise<void>;
+  }
+): Promise<T> {
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let lastError: unknown = null;
+  for (let n = 1; n <= options.attempts; n += 1) {
+    const done = options.alreadyDone?.();
+    if (done !== undefined && done !== null) return done;
+    try {
+      return await attempt();
+    } catch (error) {
+      lastError = error;
+      if (!options.isRetryable(error) || n === options.attempts) throw error;
+      const delayMs = Math.min(options.maxMs, options.baseMs * 2 ** (n - 1));
+      options.onRetry?.(error, n, delayMs);
+      await sleep(delayMs);
+    }
+  }
+  throw lastError ?? new Error("retry loop exhausted without an attempt");
+}
+
+/**
+ * The registration this client ALREADY holds, if any.
+ *
+ * Startup registration only runs while the connection is unregistered, so a
+ * non-null relayed identity means an earlier attempt succeeded and only its reply
+ * was lost. Deliberately NAME-AGNOSTIC: registerClaudeAware may legitimately land
+ * on a FALLBACK name (the requested name was held), and re-running it under the
+ * requested name would create a second, orphaned registration.
+ */
+export function alreadyRegisteredIdentity(identity: {
+  agentName: string | null;
+  sessionId: string | null;
+}): { name: string; session_id: string; origin: NameOrigin } | null {
+  const name = identity.agentName;
+  if (name === null) return null;
+  return { name, session_id: identity.sessionId ?? "", origin: "requested" };
+}
+
+/**
  * Run the stdio server in daemon mode. Resolves only after the stdio
  * transport has closed (agent went away); the process then exits.
  */
@@ -585,14 +647,35 @@ export async function startStdioServerInDaemonMode(
 
   if (initialName) {
     const registrar = createDaemonRegistrar(client, env);
+    // Startup registration retries TRANSIENT failures with capped backoff, as
+    // direct mode does, instead of dying on the first blip. It is BOUNDED here
+    // (direct mode retries in the background after answering initialize, while
+    // this process has to finish startup before it can serve), so an
+    // unreachable daemon still fails clearly and promptly rather than hanging.
     try {
-      // The SAME helper direct mode uses: shared-name startup (register_agent
-      // carries shared:true when GPTQ_AGENT_SHARED=1) and the Claude held-name
-      // wait / fallback policy, with typed errors carried across the hop.
-      const registration = await registerClaudeAware(registrar, initialName, env, undefined, (origin: NameOrigin) => claudeRecord?.setOrigin(origin));
+      const registration = await withBoundedRetry(
+        () => registerClaudeAware(registrar, initialName, env, undefined, (origin: NameOrigin) => claudeRecord?.setOrigin(origin)),
+        {
+          attempts: 5,
+          baseMs: 250,
+          maxMs: 4_000,
+          isRetryable: isRetryableRegistrationError,
+          // Duplicate guard: an earlier attempt may have registered server-side
+          // while its reply was lost; the relayed identity tells us.
+          alreadyDone: () => alreadyRegisteredIdentity(identity),
+          onRetry: (error, n, delayMs) => logDaemonEvent("startup_registration_retry", {
+            name: initialName,
+            attempt: n,
+            delay_ms: delayMs,
+            message: (error as Error).message.slice(0, 300),
+          }),
+        }
+      );
       identity.set(registration.name, registration.session_id);
       logDaemonEvent("startup_registered", { name: registration.name, origin: registration.origin });
     } catch (error) {
+      // Same documented event as direct mode: the specific registration failure,
+      // with its code, before the outer daemon-mode failure is logged.
       logDaemonEvent("startup_registration_failed", {
         name: initialName,
         code: (error as { code?: string }).code ?? null,
@@ -602,17 +685,11 @@ export async function startStdioServerInDaemonMode(
     }
   }
 
-  // Own shutdown signal: every in-flight forwarded call (bounded or unbounded)
-  // is released when this process shuts down.
-  const shutdownController = new AbortController();
-
   // Set once the daemon reports that it no longer knows this session.
   let sessionLost = false;
+  // Own shutdown signal: every in-flight forwarded call is released on shutdown.
+  const shutdownController = new AbortController();
 
-  // Same server identity AND the same shared instructions as direct mode and the
-  // daemon: an agent must be told how to use GPTQueue identically whichever entry
-  // point it reached. (The instructions are part of the initialize result, not a
-  // tool, so this adds no tool surface.)
   const server = new McpServer({ name: "gptqueue", version: VERSION }, { instructions: GPTQUEUE_INSTRUCTIONS });
   registerProxiedTools(server, async (name, args, callerSignal) => {
     if (sessionLost) return daemonFailureAsToolResult(daemonSessionExpiredError());

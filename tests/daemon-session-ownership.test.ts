@@ -178,9 +178,14 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     return { holder, regB, mixed, regA, ownedName: `owned-a-${suffix}` };
   }
 
-  async function expectOwnedAStillLive(regA: { session_id: string }, ownedName: string) {
+  /**
+   * A is untouched by an operation aimed at B: its session, registry entry and
+   * queue survive. Liveness is deliberately NOT asserted: one connection has one
+   * heartbeat, a rebind moves it to B, so A's 30 s TTL lapses on its own — which
+   * is the documented behaviour, not a product failure to test for.
+   */
+  async function expectOwnedAStillRegistered(regA: { session_id: string }, ownedName: string) {
     expect(await sessionExists(regA.session_id), "A's session is untouched").toBe(true);
-    expect(await heartbeatAlive(ownedName), "A is still online").toBe(true);
     expect(await registryEntry(ownedName), "A's registry entry intact").toBeTruthy();
     expect(await queued(ownedName), "A's queue is intact").toBe(1);
   }
@@ -202,7 +207,7 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     expect(await heartbeatAlive("holder-b-close")).toBe(false);
 
     // A is UNTOUCHED by the explicit close, and still owned for teardown.
-    await expectOwnedAStillLive(regA, ownedName);
+    await expectOwnedAStillRegistered(regA, ownedName);
     expect(mixed.ownsRegistration, "A's record is retained for teardown").toBe(true);
 
     // The transport teardown is what releases A, non-destructively.
@@ -223,7 +228,7 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     expect(await queued("holder-b-unregister"), "B's queue deleted").toBe(0);
 
     // A untouched by unregister: nothing of A's is deleted.
-    await expectOwnedAStillLive(regA, ownedName);
+    await expectOwnedAStillRegistered(regA, ownedName);
     expect(mixed.ownsRegistration, "A's record is retained for teardown").toBe(true);
 
     expect(await mixed.releaseOwnedRegistration()).toBe(ownedName);
@@ -232,19 +237,87 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     await holder.releaseOwnedRegistration();
   });
 
-  it("a newer registration is not clobbered by the retained record (rotation safety)", async () => {
+  it("a newer registration wins at teardown and the superseded one is released, not clobbered", async () => {
     const { holder, mixed, regA, ownedName } = await ownedThenBorrowed("rotate");
     await mixed.closeCurrentSession(); // B closed, A retained
 
-    // A NEW registration replaces the owned record; it must win at teardown.
+    // A NEW registration supersedes the owned record. It must (a) become the one
+    // teardown releases and (b) release the superseded A non-destructively, so A
+    // cannot keep its lease pinned. Name+session matching keeps the two apart.
     const regC = await mixed.register("both", "newer-c");
+    expect(await sessionExists(regA.session_id), "the superseded A session is closed").toBe(false);
+    expect(await registryEntry(ownedName), "A's registry entry is kept").toBeTruthy();
+    expect(await queued(ownedName), "A's queue is kept").toBe(1);
+
     expect(await mixed.releaseOwnedRegistration(), "teardown releases the NEWER registration").toBe("newer-c");
     expect(await sessionExists(regC.session_id), "the newer registration is closed").toBe(false);
     expect(await heartbeatAlive("newer-c")).toBe(false);
+    // A is not released a second time: it is no longer tracked.
+    expect(await mixed.releaseOwnedRegistration()).toBeNull();
+    await holder.releaseOwnedRegistration();
+  });
 
-    // A was not touched by that teardown: name+session matching protected it.
-    await expectOwnedAStillLive(regA, ownedName);
-    await mixed.releaseOwnedRegistration();
+  it("registering again after a borrow releases the superseded owned registration non-destructively", async () => {
+    // Owned A -> borrow B -> register C. Without the fix, register() overwrote the
+    // owned record, so teardown never released A: its session kept refreshing and
+    // the name stayed pinned until the lease TTL.
+    const holder = client();
+    const regB = await holder.register("both", "supersede-b");
+    const mixed = client();
+    const regA = await mixed.register("both", "supersede-a");
+    await redis.rpush(SESSION_KEYS.queue("supersede-a"), JSON.stringify({ id: "q1", from: "t", to: "supersede-a", type: "task", payload: {} }));
+    await mixed.reconnectSession(regB.session_id);
+    expect(mixed.ownsRegistration).toBe(false);
+
+    const regC = await mixed.register("both", "supersede-c");
+    expect(mixed.ownsRegistration, "C is the current owned registration").toBe(true);
+
+    // A is released by the register call itself: session closed, heartbeat gone...
+    expect(await sessionExists(regA.session_id), "A's session is closed, not leaked").toBe(false);
+    expect(await heartbeatAlive("supersede-a"), "A is offline").toBe(false);
+    // ...and non-destructively: registry, mailbox and queued mail survive.
+    expect(await registryEntry("supersede-a"), "A's registry entry kept").toBeTruthy();
+    expect(await mailboxExists("supersede-a"), "A's mailbox kept").toBe(true);
+    expect(await redis.llen(SESSION_KEYS.queue("supersede-a")), "A's queue kept").toBe(1);
+
+    // Teardown then releases C, not A.
+    expect(await mixed.releaseOwnedRegistration()).toBe("supersede-c");
+    expect(await sessionExists(regC.session_id)).toBe(false);
+    await holder.releaseOwnedRegistration();
+  });
+
+  it("does not delete a rotated name's heartbeat when the superseded record is released", async () => {
+    // X registers A (S1) -> borrows B -> A is ROTATED to a new owner S2 -> X
+    // registers C. Releasing X's stale A record must not delete heartbeat(A):
+    // that key is the live owner's liveness, and a thin-client owner has nothing
+    // else refreshing it.
+    const holder = client();
+    const regB = await holder.register("both", "rot-b");
+    const x = client();
+    const regA = await x.register("both", "rot-a");
+    await x.reconnectSession(regB.session_id);
+
+    // Simulate the rotation with a task-local fixture: a second live session owns
+    // the same name and has just refreshed the shared heartbeat.
+    await redis.sadd(SESSION_KEYS.agentSessions("rot-a"), "rotated-successor-session");
+    await redis.set(SESSION_KEYS.heartbeat("rot-a"), "alive", "EX", 30);
+    await redis.del(SESSION_KEYS.heartbeat("rot-a")).catch(() => {});
+    await redis.set(SESSION_KEYS.heartbeat("rot-a"), "alive", "EX", 30);
+
+    await x.register("both", "rot-c");
+
+    expect(await x.ownsRegistration, "C is now the owned registration").toBe(true);
+    expect(await heartbeatAlive("rot-a"), "the rotated owner's heartbeat SURVIVES").toBe(true);
+    expect(
+      await redis.sismember(SESSION_KEYS.agentSessions("rot-a"), "rotated-successor-session"),
+      "and its membership is untouched",
+    ).toBe(1);
+    expect(await sessionExists(regA.session_id), "X's own stale session is closed").toBe(false);
+
+    // Teardown must be equally careful: releasing C leaves A's heartbeat alone.
+    await x.releaseOwnedRegistration();
+    expect(await heartbeatAlive("rot-a"), "teardown does not touch the rotated name").toBe(true);
+    await redis.srem(SESSION_KEYS.agentSessions("rot-a"), "rotated-successor-session");
     await holder.releaseOwnedRegistration();
   });
 });

@@ -267,14 +267,11 @@ never admits a non-shared claimant, or the reverse), or set
 `GPTQ_AGENT_SHARED=1` as the default for processes that cannot pass the
 flag. Reconnecting by `session_id` is unaffected.
 
-### Inspecting parked mail
+### Bounded offline reaper sweep
 
-A service owner with an existing administrative Redis connection can read one exact mailbox using the built doctor CLI.
-
-```sh
-bin/gptqueue-doctor mailbox-headers --redis-url "$GPTQUEUE_ADMIN_REDIS_URL" --agent "$MAILBOX" --limit 100
-```
-
-Each page gives queue and dead-letter counts and the message ID, sender, recipient, type, timestamp and reply correlation for each entry. Unreadable envelopes have null fields and still count. Pass the returned next offset as `--offset N` to continue. Each page observes one atomic snapshot. If traffic changes between pages, repeat the inventory and reconcile by ID before acting. An acknowledgement of a parent request does not settle its queued replies.
-
-For a bounded offline reaper sweep, start with `reap-offline --dry-run --limit N --json`. Pass the returned `next_after` as `--after-name NAME` on the following page. A protected name consumes one evaluation slot. The remaining count covers names still awaiting state checks. On a refused batch, retry the same page after resolving the refusal. For a new sweep start without a cursor, so earlier names and newly eligible registrations are considered again.
+Use `reap-offline --dry-run --limit N --json`, then `--apply` once the report is
+acceptable. A dry run writes nothing; a refused batch exits 4 with
+`report.refused` and nothing written, so resolve the refusal and run it again.
+The report's `remaining` count covers names still awaiting state checks. There is
+no cursor or pagination option: each run scans from the beginning, so repeated
+runs reconsider earlier names and newly eligible registrations.

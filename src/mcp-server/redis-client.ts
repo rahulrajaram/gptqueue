@@ -517,11 +517,33 @@ export class RedisClient {
         .catch(() => {});
     }
 
+    // A registration this connection owned BEFORE this call must not be dropped
+    // from tracking. Only the registration being renamed is carried forward by
+    // the rename above; anything else (owned A, then borrow B, then register C)
+    // is released non-destructively so teardown cannot leak it.
+    const previousOwned = this._ownedRegistration;
+    const renamedOwned = renaming && previousOwned !== null
+      && previousOwned.name === oldName && previousOwned.sessionId === oldSessionId;
+
     this._agentName = name;
     this._sessionId = session.session_id;
     // This connection created the registration: it owns it.
     this._ownership = "owned";
     this._ownedRegistration = Object.freeze({ name, sessionId: session.session_id });
+
+    if (previousOwned !== null && !renamedOwned) {
+      try {
+        if (previousOwned.name === name) {
+          // Same name, new session: close only the superseded session. The
+          // heartbeat key now belongs to the registration just created.
+          await this.sessionStore.closeSession(previousOwned.sessionId);
+        } else {
+          await this.closeRegistration(previousOwned.name, previousOwned.sessionId);
+        }
+      } catch {
+        /* the superseded session may already be gone; this registration stands */
+      }
+    }
 
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
@@ -592,8 +614,42 @@ export class RedisClient {
    * entry and mailbox: the non-destructive close applied to a specific identity.
    */
   private async closeRegistration(name: string, sessionId: string | null): Promise<void> {
-    if (sessionId) await this.sessionStore.closeSession(sessionId);
-    await this.redis.del(SESSION_KEYS.heartbeat(name));
+    if (sessionId === null) {
+      // Without a session id nothing proves this connection still holds the
+      // name, so its heartbeat is left to its owner (and expires on its own TTL)
+      // rather than deleted out from under another registration.
+      return;
+    }
+    // Delete the heartbeat FIRST, while membership still proves ownership, and in
+    // ONE atomic step so a rotation cannot slip between check and delete. After a
+    // rotation (another owner resumed or re-registered this name) the heartbeat
+    // belongs to that owner; deleting it would take a live agent offline.
+    await this.releaseHeartbeatIfLastHolder(name, sessionId);
+    await this.sessionStore.closeSession(sessionId);
+  }
+
+  /**
+   * Release this session's hold on a name, deleting the name's heartbeat only when
+   * this session was the LAST holder.
+   *
+   * A heartbeat is keyed by NAME, not by session, so it is shared liveness for
+   * whoever currently holds the name. After a rotation another session also holds
+   * it; deleting the key then would take that live owner offline. The step is
+   * atomic and also detaches only OUR OWN membership, so it cannot disturb a
+   * co-holder or a successor.
+   */
+  private async releaseHeartbeatIfLastHolder(name: string, sessionId: string): Promise<boolean> {
+    const deleted = await this.redis.eval(
+      "redis.call('SREM', KEYS[1], ARGV[1])\n" +
+        "if redis.call('SCARD', KEYS[1]) > 0 then return 0 end\n" +
+        "redis.call('DEL', KEYS[2])\n" +
+        "return 1",
+      2,
+      SESSION_KEYS.agentSessions(name),
+      SESSION_KEYS.heartbeat(name),
+      sessionId
+    );
+    return Number(deleted) === 1;
   }
 
   /** Full delete of one registration (destructive), preserving the old key set. */

@@ -23,7 +23,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { privateRedisEnv, REDIS_ENDPOINT_ENV, testRedisUrl } from "./helpers/test-redis.js";
 import { daemonModeFromEnv, resolveDaemonUrl, DAEMON_URL_ENV } from "../src/mcp-server/daemon-mode.js";
-import { startupRegistrationName, PROXY_REQUEST_TIMEOUT_MS, isUnboundedWait, createRawResponseTap, chainSignals, catalogDifferences, canonicalJson } from "../src/mcp-server/daemon-proxy.js";
+import { startupRegistrationName, PROXY_REQUEST_TIMEOUT_MS, isUnboundedWait, createRawResponseTap, chainSignals, catalogDifferences, canonicalJson, withBoundedRetry, alreadyRegisteredIdentity } from "../src/mcp-server/daemon-proxy.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { GPTQUEUE_INSTRUCTIONS, TOOL_CATALOG } from "../src/transports/setup-tools.js";
 // Shared, lock-serialized build helper: one verified dist build per unchanged
@@ -916,6 +916,101 @@ describe("daemon mode: shared instructions parity (initialize result)", () => {
     expect(stdioInstructions, "direct mode shares the same text").toBe(GPTQUEUE_INSTRUCTIONS);
     expect(new Set([proxyInstructions, daemonInstructions, stdioInstructions]).size, "all three are identical").toBe(1);
   }, 30_000);
+});
+
+describe("daemon mode: bounded startup retry (transient failures, no duplicates)", () => {
+  const noSleep = () => Promise.resolve();
+
+  it("retries a transient failure and then succeeds", async () => {
+    let calls = 0;
+    const result = await withBoundedRetry(
+      async () => {
+        calls += 1;
+        if (calls < 3) throw Object.assign(new Error("daemon unavailable"), { code: "DAEMON_UNAVAILABLE" });
+        return "registered";
+      },
+      { attempts: 5, baseMs: 1, maxMs: 4, isRetryable: () => true, sleep: noSleep }
+    );
+    expect(result).toBe("registered");
+    expect(calls, "retried until it succeeded").toBe(3);
+  });
+
+  it("gives up after the bound and throws the last failure", async () => {
+    let calls = 0;
+    await expect(withBoundedRetry(
+      async () => { calls += 1; throw Object.assign(new Error("still down"), { code: "DAEMON_UNAVAILABLE" }); },
+      { attempts: 3, baseMs: 1, maxMs: 2, isRetryable: () => true, sleep: noSleep }
+    )).rejects.toThrow("still down");
+    expect(calls, "bounded, so startup still fails clearly").toBe(3);
+  });
+
+  it("does NOT retry a non-retryable failure (a held name stays a fast failure)", async () => {
+    let calls = 0;
+    await expect(withBoundedRetry(
+      async () => { calls += 1; throw Object.assign(new Error("AGENT_NAME_HELD"), { code: "AGENT_NAME_HELD" }); },
+      { attempts: 5, baseMs: 1, maxMs: 2, isRetryable: (e) => (e as { code?: string }).code === "DAEMON_UNAVAILABLE", sleep: noSleep }
+    )).rejects.toThrow("AGENT_NAME_HELD");
+    expect(calls).toBe(1);
+  });
+
+  it("never registers twice when an attempt already succeeded server-side", async () => {
+    // The duplicate guard: the attempt that would create a second registration is
+    // never called, because the relayed identity already reports the name.
+    let calls = 0;
+    const result = await withBoundedRetry(
+      async () => { calls += 1; throw new Error("reply lost"); },
+      { attempts: 5, baseMs: 1, maxMs: 2, isRetryable: () => true, sleep: noSleep,
+        alreadyDone: () => (calls >= 1 ? { name: "alice" } : null) }
+    );
+    expect(result).toEqual({ name: "alice" });
+    expect(calls, "the second register call is skipped").toBe(1);
+  });
+
+  it("escalates the delay but never past the cap", async () => {
+    const delays: number[] = [];
+    await expect(withBoundedRetry(
+      async () => { throw new Error("blip"); },
+      { attempts: 5, baseMs: 100, maxMs: 250, isRetryable: () => true, sleep: noSleep,
+        onRetry: (_e, _n, ms) => delays.push(ms) }
+    )).rejects.toThrow("blip");
+    expect(delays).toEqual([100, 200, 250, 250]);
+  });
+});
+
+describe("daemon mode: duplicate guard covers fallback names", () => {
+  it("treats a FALLBACK registration as done, so a lost reply is never registered twice", async () => {
+    // registerClaudeAware may land on a fallback name when the requested one is
+    // held. A name-keyed guard misses that and re-registers under the requested
+    // name, which would leave two live names on one connection.
+    const identity = { agentName: null as string | null, sessionId: null as string | null };
+    let calls = 0;
+    const result = await withBoundedRetry(
+      async () => {
+        calls += 1;
+        // The daemon registered a FALLBACK name server-side, then the reply was
+        // lost to a retryable transport error.
+        identity.agentName = "stable-parent12";
+        identity.sessionId = "session-2";
+        throw Object.assign(new Error("daemon unavailable"), { code: "DAEMON_UNAVAILABLE" });
+      },
+      {
+        attempts: 5,
+        baseMs: 1,
+        maxMs: 2,
+        isRetryable: () => true,
+        sleep: () => Promise.resolve(),
+        alreadyDone: () => alreadyRegisteredIdentity(identity),
+      }
+    );
+    expect(calls, "the fallback registration is not re-attempted").toBe(1);
+    expect(result).toEqual({ name: "stable-parent12", session_id: "session-2", origin: "requested" });
+  });
+
+  it("returns null while the connection still holds no identity (guard is not always-on)", () => {
+    expect(alreadyRegisteredIdentity({ agentName: null, sessionId: null })).toBeNull();
+    expect(alreadyRegisteredIdentity({ agentName: "alice", sessionId: null }))
+      .toEqual({ name: "alice", session_id: "", origin: "requested" });
+  });
 });
 
 describe("daemon mode: default path is unchanged", () => {

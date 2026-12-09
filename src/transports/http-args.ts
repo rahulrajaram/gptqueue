@@ -21,7 +21,7 @@ Options:
 
 Environment:
   GPTQUEUE_HOST               bind host (default: 127.0.0.1; a non-loopback host requires GPTQUEUE_HTTP_TOKEN)
-  GPTQUEUE_HTTP_PORT          port when --port is not given (or its value is empty or non-numeric)
+  GPTQ_HTTP_PORT              port when --port is not given (or its value is empty or non-numeric)
   GPTQUEUE_HTTP_TOKEN         shared Bearer token required on /mcp when set
   GPTQUEUE_HTTP_SOCKET        listen on this Unix-domain socket path instead of TCP
   GPTQUEUE_HTTP_IDLE_TIMEOUT_MS   close idle sessions after this many ms (default: 3600000; 0 disables)

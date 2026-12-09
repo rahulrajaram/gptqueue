@@ -773,9 +773,13 @@ describe("HTTP transport argv parsing (pure parser)", () => {
   });
 
   it("the usage text names every option and environment variable the server reads", () => {
-    for (const token of ["--port", "-h, --help", "--version", "GPTQUEUE_HOST", "GPTQUEUE_HTTP_PORT", "GPTQUEUE_HTTP_TOKEN", "GPTQUEUE_HTTP_SOCKET"]) {
+    for (const token of ["--port", "-h, --help", "--version", "GPTQUEUE_HOST", "GPTQ_HTTP_PORT", "GPTQUEUE_HTTP_TOKEN", "GPTQUEUE_HTTP_SOCKET"]) {
       expect(HTTP_USAGE).toContain(token);
     }
+    // The port variable the server actually reads (http.ts passes
+    // process.env.GPTQ_HTTP_PORT). Advertising a variable nothing reads sends
+    // operators to a silently ignored setting.
+    expect(HTTP_USAGE).not.toContain("GPTQUEUE_HTTP_PORT");
   });
 });
 
