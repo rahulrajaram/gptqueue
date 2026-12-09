@@ -432,4 +432,105 @@ describe("session activity: a refusal must not erase a newer grace (D1)", () => 
     expect(t.read("d2")!.disconnectedAt).toBe(deadline);
     expect(t.disconnectedPast(deadline + 5_000, 5_000)).toEqual(["d2"]);
   });
+
+});
+
+describe("session activity: overlapping pending attempts preserve the newest grace", () => {
+  /**
+   * The reviewer's scenario, driven on an INJECTED clock so the timing is exact:
+   *   stream A accepted -> attempt B arrives (pause) -> A closes (real deadline T
+   *   appears) -> attempt C arrives WHILE B is still pending -> B and C refused.
+   * Before the fix, C's arrival cleared T while the pause had saved only null, so
+   * the grace was lost and the session was stranded until the idle timeout.
+   */
+  const setup = () => {
+    let now = 1_000_000;
+    const tracker = new SessionActivityTracker(() => now);
+    tracker.ensureSession("ov", now);
+
+    const streamA = new FakeResponse();
+    tracker.attemptStream("ov", streamA, now).acceptIfStreaming(SSE, false);
+    expect(tracker.read("ov")!.stream).toBe(true);
+
+    now += 10;
+    const attemptB = tracker.attemptStream("ov", new FakeResponse(), now);
+    now += 10;
+    streamA.emit("close"); // a real grace deadline starts, at this clock value
+    const T = tracker.read("ov")!.disconnectedAt;
+    expect(T, "A's close started a real deadline").not.toBeNull();
+    expect(T).toBe(now);
+    return { tracker, attemptB, T: T!, advance: (ms: number) => { now += ms; } };
+  };
+
+  it("test 1: a second pending attempt preserves T and the pause; refusals restore T", () => {
+    const { tracker, attemptB, T } = setup();
+    const attemptC = tracker.attemptStream("ov", new FakeResponse(), T + 100);
+
+    const paused = tracker.read("ov")!;
+    expect(paused.disconnectedAt, "the pause is preserved while attempts are pending").toBeNull();
+    expect(paused.priorDeadline, "and the NEWER deadline is what was saved").toBe(T);
+    expect(paused.pendingAttempts).toBe(2);
+    expect(tracker.disconnectedPast(T + 5_000, 5_000), "a pending attempt is never selected").toEqual([]);
+
+    attemptB.acceptIfStreaming(JSON_CT, true); // refused
+    attemptC.acceptIfStreaming(JSON_CT, true); // refused -> last classification restores
+    expect(tracker.read("ov")!.disconnectedAt, "the ORIGINAL deadline T is restored, not null").toBe(T);
+    expect(tracker.disconnectedPast(T + 4_999, 5_000), "not before the grace").toEqual([]);
+    expect(tracker.disconnectedPast(T + 5_000, 5_000), "expires on T: the grace was not lost").toEqual(["ov"]);
+  });
+
+  it("test 2: ACCEPT exit — an accepted second attempt ends the pause and owns liveness", () => {
+    const { tracker, attemptB, T } = setup();
+    const accepted = new FakeResponse();
+    const attemptC = tracker.attemptStream("ov", accepted, T + 100);
+    attemptC.acceptIfStreaming(SSE, false);
+
+    expect(tracker.read("ov")!.stream, "the accepted stream owns liveness").toBe(true);
+    expect(tracker.read("ov")!.disconnectedAt, "no deadline while it is live").toBeNull();
+    expect(tracker.disconnectedPast(T + 600_000, 5_000), "a live stream is never expired").toEqual([]);
+
+    // The other pending attempt then refusing settles the pause without stranding it.
+    attemptB.acceptIfStreaming(JSON_CT, true);
+    const settled = tracker.read("ov")!;
+    expect(settled.stream, "still live").toBe(true);
+    expect(settled.disconnectedAt, "still no deadline").toBeNull();
+    expect(settled.priorDeadline, "the pause is fully cleared once every attempt is classified").toBeNull();
+    expect(settled.pendingAttempts).toBe(0);
+  });
+
+  it("test 3: MIXED exit — the first attempt accepts, the second refuses, liveness survives", () => {
+    const { tracker, attemptB, T } = setup();
+    const accepted = new FakeResponse();
+    const attemptC = tracker.attemptStream("ov", accepted, T + 100);
+    attemptB.acceptIfStreaming(SSE, false); // B accepted
+    attemptC.acceptIfStreaming(JSON_CT, true); // C refused
+    const state = tracker.read("ov")!;
+    expect(state.stream).toBe(true);
+    expect(state.disconnectedAt).toBeNull();
+    expect(state.pendingAttempts).toBe(0);
+  });
+
+  it("test 4: at depth 3 a later attempt still adopts the newest deadline", () => {
+    const { tracker, attemptB, T, advance } = setup();
+    const attemptC = tracker.attemptStream("ov", new FakeResponse(), T + 100);
+    expect(tracker.read("ov")!.priorDeadline, "the pause still holds T").toBe(T);
+
+    // A genuinely ACCEPTED stream arrives and is then lost: a newer deadline T2.
+    const liveE = new FakeResponse();
+    const attemptE = tracker.attemptStream("ov", liveE, T + 200);
+    attemptE.acceptIfStreaming(SSE, false);
+    advance(100);
+    liveE.emit("close");
+    const T2 = tracker.read("ov")!.disconnectedAt;
+    expect(T2, "the accepted stream's close started a second deadline").not.toBeNull();
+    expect(T2).not.toBe(T);
+
+    // A third attempt now arrives while B and C are still pending: it must adopt T2.
+    const attemptF = tracker.attemptStream("ov", new FakeResponse(), T2! + 100);
+    expect(tracker.read("ov")!.priorDeadline, "the NEWEST deadline is adopted").toBe(T2);
+    expect(tracker.read("ov")!.disconnectedAt, "and the pause is preserved").toBeNull();
+
+    for (const attempt of [attemptB, attemptC, attemptF]) attempt.acceptIfStreaming(JSON_CT, true);
+    expect(tracker.read("ov")!.disconnectedAt, "the newest deadline survives all refusals").toBe(T2);
+  });
 });

@@ -161,6 +161,13 @@ export class SessionActivityTracker {
     if (entry.pendingAttempts === 0) {
       entry.priorDeadline = entry.disconnectedAt;
       entry.pendingSince = now;
+    } else if (entry.disconnectedAt !== null) {
+      // A NEWER deadline appeared while we were already paused (an accepted
+      // stream closed while an earlier attempt was pending). Adopt it, so a
+      // refusal restores the newest deadline instead of the stale one the pause
+      // saved earlier. Without this, a second arriving attempt would record null
+      // and the session's grace would be lost entirely.
+      entry.priorDeadline = entry.disconnectedAt;
     }
     entry.pendingAttempts += 1;
     entry.disconnectedAt = null;
