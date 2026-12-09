@@ -762,17 +762,10 @@ export class RedisClient {
     // Acts on the CURRENT identity only -- borrowed or owned.
     await this.closeRegistration(name, sessionId);
 
-    this._agentName = null;
-    this._sessionId = null;
     // A borrow replaces the current identity, so a registration this connection
-    // created earlier is no longer current: retain it (matched on name AND
+    // created earlier is no longer current: it is retained (matched on name AND
     // session, so a rotation is never confused for it) for teardown to release.
-    if (owned !== null && owned.name === name && owned.sessionId === sessionId) {
-      this._ownership = null;
-      this._ownedRegistration = null;
-    } else if (owned !== null) {
-      this._ownership = "owned";
-    }
+    this.endCurrentIdentity(owned, name, sessionId);
     this.notifyIdentity();
     return name;
   }
@@ -800,15 +793,31 @@ export class RedisClient {
     // connection owns is retained and released non-destructively at teardown.
     await this.deleteRegistration(name, sessionId);
 
+    this.endCurrentIdentity(owned, name, sessionId);
+    this.notifyIdentity();
+  }
+
+  /**
+   * End the current identity, keeping only what this connection still owns.
+   *
+   * Derived, never assumed: a retained owned registration keeps the connection
+   * "owned" so teardown releases it, and with none left the state is "none". In
+   * particular a borrowed identity does not outlive the identity it was bound to:
+   * it is cleared, not left behind as a stale "borrowed". Callers own the
+   * notification; this only rewrites state.
+   */
+  private endCurrentIdentity(
+    owned: Readonly<{ name: string; sessionId: string }> | null,
+    name: string,
+    sessionId: string | null,
+  ): void {
     this._agentName = null;
     this._sessionId = null;
     if (owned !== null && owned.name === name && owned.sessionId === sessionId) {
-      this._ownership = null;
+      // The owned registration WAS the current identity: this close consumed it.
       this._ownedRegistration = null;
-    } else if (owned !== null) {
-      this._ownership = "owned";
     }
-    this.notifyIdentity();
+    this._ownership = this._ownedRegistration !== null ? "owned" : null;
   }
 
   /**

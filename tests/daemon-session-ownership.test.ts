@@ -320,6 +320,56 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     await holder.releaseOwnedRegistration();
   });
 
+  describe("identity state after ending the current identity", () => {
+    /** The documented identity state; no public accessor exists for it. */
+    const stateOf = (c: RedisClient) => (c as unknown as { _ownership: "owned" | "borrowed" | null })._ownership;
+
+    /** A guest session resumed by id, with no registration of its own. */
+    async function borrowedOnly(name: string) {
+      const owner = client();
+      const session = await owner.register("both", name);
+      const guest = client();
+      await guest.reconnectSession(session.session_id);
+      expect(stateOf(guest)).toBe("borrowed");
+      return { guest };
+    }
+
+    it("close_session on a borrowed identity leaves no identity, not a stale borrowed", async () => {
+      const { guest } = await borrowedOnly("borrow-close");
+      expect(await guest.closeCurrentSession()).toBe("borrow-close");
+      expect(guest.registered).toBe(false);
+      expect(guest.ownsRegistration).toBe(false);
+      expect(stateOf(guest), "'none' after a close, as the lifecycle doc states").toBeNull();
+    });
+
+    it("unregister on a borrowed identity leaves no identity, not a stale borrowed", async () => {
+      const { guest } = await borrowedOnly("borrow-unregister");
+      await guest.unregister();
+      expect(guest.registered).toBe(false);
+      expect(guest.ownsRegistration).toBe(false);
+      expect(stateOf(guest), "'none' after an unregister, as the lifecycle doc states").toBeNull();
+    });
+
+    it("a retained owned registration survives either path as owned", async () => {
+      const c = client();
+      const owned = await c.register("both", "retain-owned-a");
+      const holder = client();
+      const b = await holder.register("both", "retain-borrowed-b");
+      await c.reconnectSession(b.session_id);
+      expect(stateOf(c)).toBe("borrowed");
+
+      await c.closeCurrentSession();
+      // The borrow is gone but A is still ours: "owned", never "none" or "borrowed".
+      expect(stateOf(c), "the owned registration is retained for teardown").toBe("owned");
+      expect(c.ownsRegistration).toBe(true);
+      expect(await sessionExists(owned.session_id)).toBe(true);
+
+      await c.releaseOwnedRegistration();
+      expect(stateOf(c)).toBeNull();
+      expect(await sessionExists(owned.session_id), "teardown still releases it").toBe(false);
+    });
+  });
+
   describe("fenced adoption of a borrowed provisional session", () => {
     it("releases a registration this connection already owned, so nothing is orphaned", async () => {
       const c = client();

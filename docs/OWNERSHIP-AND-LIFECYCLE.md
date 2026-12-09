@@ -129,7 +129,10 @@ A connection's **current** identity can be one of:
 | none | after a close/unregister, or before registering | No session identity |
 
 A connection can hold a borrowed identity while still owning an earlier
-registration. That distinction is what keeps cleanup safe.
+registration. That distinction is what keeps cleanup safe. After a close or
+unregister the current identity is always none; when a DIFFERENT owned
+registration is retained (rule 2) the connection still reports that registration
+as owned, and only teardown releases it.
 
 ```mermaid
 stateDiagram-v2
