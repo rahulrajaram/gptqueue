@@ -620,7 +620,6 @@ export class RedisClient {
     this.heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL * 1000);
   }
 
-  /** Close the current session but preserve the mailbox and registry entry. */
   /**
    * End one registration's session and drop its heartbeat, KEEPING its registry
    * entry and mailbox: the non-destructive close applied to a specific identity.

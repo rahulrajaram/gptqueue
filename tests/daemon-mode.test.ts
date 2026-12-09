@@ -8,8 +8,10 @@
  * a clear startup failure with no Redis fallback (D3); only loopback (S1).
  *
  * Every test here runs the real built binaries. Redis is the vitest run's
- * private instance. Daemon ports are OS-assigned so concurrent runs never
- * collide. Every child is killed in a finally; nothing is left listening.
+ * private instance. Daemon ports are probed for a free port and then passed
+ * explicitly with --port, so parallel runs use distinct ports (the
+ * probe-to-bind window is a narrow race, not a guarantee). Every child is
+ * killed in a finally; nothing is left listening.
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";

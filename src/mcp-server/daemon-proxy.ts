@@ -604,8 +604,11 @@ export function alreadyRegisteredIdentity(identity: {
 }
 
 /**
- * Run the stdio server in daemon mode. Resolves only after the stdio
- * transport has closed (agent went away); the process then exits.
+ * Run the stdio server in daemon mode. Returns once the stdio transport is
+ * connected; the process then stays alive until the agent goes away (stdin end,
+ * SIGINT/SIGTERM, or transport close), at which point shutdown() runs and the
+ * process exits. Callers must not treat a resolved promise as "the session has
+ * ended".
  */
 export async function startStdioServerInDaemonMode(
   url: URL,

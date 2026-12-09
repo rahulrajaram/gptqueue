@@ -122,8 +122,10 @@ that hold none. Proxied tools are the same tools, so **delivery semantics in
   reconnect. After that the session closes — the agent goes **offline and its
   NAME becomes free**, so a sleeping laptop or a dropped SSH session can lose the
   name to another session within about five seconds (expect this, not an
-  `AGENT_NAME_HELD` mystery). `0` disables that sweep, leaving only the idle
-  timeout (default 1 h) for clients that never opened a stream.
+  `AGENT_NAME_HELD` mystery). `0` disables that sweep; a session whose accepted
+  stream has closed is then closed only by `GPTQUEUE_HTTP_IDLE_TIMEOUT_MS`
+  (default 1 h), the same idle rule that already applies to a client that never
+  opened a stream.
 - `receive_message` with `timeout: 0` means "wait until a message arrives" and
   holds a request on the daemon indefinitely; size the daemon for the polls you
   expect. Cancelling the call releases it; cancelling **while it is still waiting**
