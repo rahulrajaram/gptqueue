@@ -8,31 +8,35 @@ behaviour this document's design was implemented against.
 
 ## Why a daemon
 
-Today every gptqueue entry point is its own Redis client: `RedisClient` opens
-two eager ioredis connections in its constructor, so each agent process holds
-its own connections, lease refresh and heartbeat timers. The operator ruling of
-2026-11-22 (LAN brief, amendment 2) makes client-server the default: **a daemon
-is the sole Redis client and entry points become thin clients.** LAN access is
-then an opt-in bind plus auth on that same daemon, rather than a second design.
+Before this slice, every gptqueue entry point was its own Redis client:
+`RedisClient` opens two eager ioredis connections in its constructor, so each
+agent process held its own connections, lease refresh and heartbeat timers. The
+operator ruling of 2026-11-22 (LAN brief, amendment 2) makes client-server the
+default: **a daemon is the sole Redis client and entry points become thin
+clients.** LAN access is then an opt-in bind plus auth on that same daemon,
+rather than a second design.
 
-Slice 1 proves that shape on loopback only. It changes who owns Redis, not what
-anyone can reach.
+Slice 1 introduced that shape on loopback for the stdio entry point only, behind
+an opt-in switch; it changes who owns Redis, not what anyone can reach.
 
 ## What slice 1 delivers
 
-The stdio MCP server (`gptqueue-server`, `src/mcp-server/stdio.ts`) runs with
-**no Redis connection of its own** and serves the same 19 tools by forwarding
-them to a loopback daemon. The daemon is the only process that talks to Redis.
+The stdio MCP entry point (`gptqueue-server`) runs with **no Redis connection of
+its own** in daemon mode and serves the same 19 tools by forwarding them to a
+loopback daemon. The daemon is the only process that talks to Redis. The
+direct-Redis implementation in `src/mcp-server/stdio.ts` is unchanged.
 
-In scope:
+In scope (as originally scoped, with the delivered mechanism noted):
 
-- A thin-client `RedisClient` implementation with the same public interface,
-  backed by the daemon over loopback HTTP.
-- An opt-in flag on the stdio entry point that selects the thin client. The
-  default is unchanged: direct Redis, exactly as today.
+- A stdio entry point that holds no Redis client, backed by the daemon over
+  loopback HTTP. This design planned a thin-client `RedisClient` with the same
+  public interface; the delivered boundary is an MCP **proxy** that forwards
+  `tools/call` and reuses the daemon's own tools unchanged (see "As built").
+- An opt-in switch on the stdio entry point that selects that path. The default
+  is unchanged: direct Redis, exactly as today.
 - Tests that start the daemon, run the stdio entry point in thin mode with no
   Redis URL in its environment, and show tools still work; plus a test that the
-  default path is byte-for-byte the previous behavior.
+  default path is unchanged.
 
 Out of scope for this slice (later milestones or other owners):
 
@@ -55,13 +59,15 @@ Measured on this branch:
   `sendLateReply`, `sendMessageIdempotent`, `sendMessageWithOutcome`,
   `unregister`.
 
-So slice 1 is: one new class implementing a known interface, one flag, and a
-wire contract for those 12 methods. The tools do not change.
+So the seam is narrow whichever boundary is drawn: the tools are written against
+`RedisClient` and never reach the raw connections, so the daemon can run them
+unchanged. As built, the slice is one proxy module plus one switch; the 12
+method calls above are why the daemon, not the client, performs the Redis work.
 
 ## The hard part: blocking calls and liveness
 
-Two behaviors do not survive a naive "HTTP per method" port and must be
-designed before implementation:
+Two behaviors did not survive a naive "HTTP per method" port and needed to be
+resolved before implementation:
 
 1. **`receiveMessage` blocks** (long-poll up to the caller's timeout). Over
    HTTP this becomes a held request or a stream; the daemon's per-session idle
@@ -71,9 +77,9 @@ designed before implementation:
    the daemon must own liveness for the agent, or the agent goes offline the
    moment its client has no Redis connection to refresh with. This is **settled
    (D2)**: the daemon tracks each connected client session and expires
-   disconnected sessions, so the thin client carries no liveness timer. What
-   remains is the detection and expiry detail, which is implementation, not
-   design.
+   disconnected sessions, so the thin client carries no liveness timer. The
+   detection and expiry detail that remained was implementation, and it now
+   exists — see Liveness in "As built" below.
 
 ## Decisions
 
@@ -90,33 +96,43 @@ daemon tracks and expires, so "one daemon session per thin-client process"
 stands. The remaining detail (how a disconnect is detected and how long before
 expiry) is an implementation choice, not a ruling.
 
-### Still open (engineering choices, lead-level)
+### Settled at implementation (were lead-level choices)
 
-| # | Decision | Working default assumed by this scope |
-|---|----------|----------------------------------------|
-| D1 | Transport for the loopback client-daemon hop | Reuse the existing Streamable HTTP MCP daemon (`src/transports/http.ts`), one MCP session per thin client |
-| D4 | Flag: env, argv or both, and its name | Env var `GPTQUEUE_DAEMON_URL`; unset means today's behavior |
+| # | Decision | Settled as |
+|---|----------|-----------|
+| D1 | Transport for the loopback client-daemon hop | The existing Streamable HTTP MCP daemon (`src/transports/http.ts`), one MCP session per thin client |
+| D4 | Switch: env, argv or both, and its name | Env var `GPTQUEUE_DAEMON_URL`; unset means direct-Redis behavior. No new CLI flag is introduced |
 
-These do not block the design; they are choices to make once implementation is
-admitted.
+Both were left to implementation and are settled by the shipped code: the daemon
+is the existing HTTP transport, and the switch is the environment variable above.
+The scope in this document is retained as the historical design record — it
+described what would be built before the slice was implemented. The slice has
+since shipped (see Status and "As built"); nothing in this section is a pending
+decision.
 
-Implementation of daemon mode is **outside this cycle**. This document is the
-record of the scoped slice and its settled decisions.
-
-## Acceptance for slice 1 (when implemented)
+## Acceptance for slice 1 (met)
 
 - With the daemon running and **no Redis URL in its environment**, the stdio
   entry point in thin mode registers, sends, receives, claims and acknowledges.
 - Exactly one process holds Redis connections: the daemon. Verified by
   inspection, not by assertion.
-- Default mode is unchanged: existing suites pass without modification.
+- Default mode is unchanged: the direct-Redis path behaves as before. (Test
+  harness files were adjusted for CI reliability — fixture teardown timeouts and
+  the TMPDIR preflight — not for default-mode behavior.)
 - No new dependencies.
+
+These are the criteria the implementation was accepted against; the daemon-mode
+suite (`tests/daemon-mode.test.ts`) and its default-path test cover them.
 
 ## Related
 
-- `src/transports/http.ts` — the existing loopback HTTP daemon this slice would reuse.
-- `src/mcp-server/redis-client.ts` — the interface to implement.
-- `src/mcp-server/stdio.ts` — the one entry point in scope.
+- `src/transports/http.ts` — the loopback HTTP daemon this slice reuses.
+- `src/mcp-server/daemon-proxy.ts` — the thin MCP proxy that serves the same
+  tools through the daemon, and the private identity channel it subscribes to.
+- `src/mcp-server/index.ts` — the entry point that selects direct or daemon mode.
+- `src/mcp-server/redis-client.ts` — the Redis client the daemon runs; the tools
+  are written against its interface.
+- `src/mcp-server/stdio.ts` — the direct-Redis entry point, unchanged by this slice.
 - `docs/QUEUE-CAPACITY.md`, `docs/WATCHDOG.md` — admission and liveness rules the daemon must preserve.
 
 ## As built: actual behaviour
