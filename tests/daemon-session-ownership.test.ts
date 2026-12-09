@@ -405,6 +405,42 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     });
   });
 
+  describe("final teardown retries a transient close", () => {
+    it("releases the owned session in the same teardown call after one failure", async () => {
+      const c = client();
+      const owned = await c.register("both", "teardown-retry");
+      // The transport's onclose calls releaseOwnedRegistration() ONCE and then
+      // shuts down, so the retry has to happen inside that call.
+      const spy = vi.spyOn(SessionStore.prototype, "closeSession").mockRejectedValueOnce(new Error("transient redis failure"));
+      try {
+        expect(await c.releaseOwnedRegistration()).toBe("teardown-retry");
+        expect(spy, "the close was attempted again, not swallowed").toHaveBeenCalledTimes(2);
+        expect(await sessionExists(owned.session_id), "released by the retry, in this same teardown").toBe(false);
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("teardown-retry"), owned.session_id)).toBe(0);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it("stays bounded when every attempt fails, then a later close still releases it", async () => {
+      const c = client();
+      const owned = await c.register("both", "teardown-giveup");
+      const spy = vi.spyOn(SessionStore.prototype, "closeSession").mockRejectedValue(new Error("redis down"));
+      try {
+        await c.releaseOwnedRegistration();
+        expect(spy.mock.calls.length, "bounded: exactly the configured attempts, no unbounded loop").toBe(3);
+      } finally {
+        spy.mockRestore();
+      }
+      // Every attempt failed, so the entry is retained rather than dropped...
+      expect(await sessionExists(owned.session_id), "a total failure leaves it for later").toBe(true);
+      // ...and that retention is reachable: the next close releases it.
+      await c.releaseOwnedRegistration();
+      expect(await sessionExists(owned.session_id), "a later teardown and not a forgotten leak").toBe(false);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("teardown-giveup"), owned.session_id)).toBe(0);
+    });
+  });
+
   describe("retained same-name sessions", () => {
     const registryEntry = async (name: string) => redis.hget(SESSION_KEYS.registry, name);
     const queued = async (name: string) => redis.llen(SESSION_KEYS.queue(name));
