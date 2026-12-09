@@ -152,7 +152,7 @@ Rules, as shipped:
 1. **`close_session` and `unregister_agent` act on the current identity only.**
    Unregister is destructive for the identity it targeted; it does not touch a
    *different* registration this connection happens to own.
-2. Note the deliberate asymmetry: `close_session` is per-session, but
+   Note the asymmetry inside that rule: `close_session` is per-session, but
    `unregister_agent` is destructive **by name**. The registry entry, queue,
    mailbox metadata and heartbeat are keyed by name, so unregistering one holder
    of a shared name removes them for the other holders too (only its own session
@@ -161,7 +161,9 @@ Rules, as shipped:
 2. **A different owned registration is retained, not forgotten.** Cleanup would
    otherwise leak it: an agent left online with its name held and no owner to
    reap it. Records are matched on **name and session**, so a rotation is never
-   mistaken for the retained one.
+   mistaken for the retained one. A release attempt that fails transiently keeps
+   the entry tracked and retries it at teardown; only a record that is gone or no
+   longer ours is dropped.
 3. **Teardown releases an owned registration non-destructively**: its session
    and heartbeat end (the agent goes offline, the name becomes free) while its
    mailbox and queued mail are kept.

@@ -17,10 +17,11 @@
  * and id from Redis. These are unit tests against the private test Redis; no live
  * session or supervision bus is touched.
  */
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
+import { SessionStore } from "../src/core/session-store.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 
@@ -319,6 +320,41 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     await holder.releaseOwnedRegistration();
   });
 
+  describe("fenced adoption of a borrowed provisional session", () => {
+    it("releases a registration this connection already owned, so nothing is orphaned", async () => {
+      const c = client();
+      // A registration this connection OWNS, then a provisional source borrowed
+      // from another connection, then a fenced adoption of that source.
+      const owned = await c.register("both", "adopt-owned");
+      const holder = client();
+      const provisional = await holder.register("both", "adopt-provisional");
+
+      // An idle target: a registry entry but no heartbeat, lease, claim or
+      // runtime binding, so the occupancy guard sees it as free.
+      await redis.hset(
+        SESSION_KEYS.registry,
+        "adopt-target",
+        JSON.stringify({ name: "adopt-target", role: "both", registered_at: new Date().toISOString(), pid: 1 }),
+      );
+      const mappingKey = SESSION_KEYS.runtimeBinding("adopt-fixture-mapping");
+      const expectedMapping = JSON.stringify({ agent: "adopt-target" });
+      await redis.set(mappingKey, expectedMapping);
+
+      await c.reconnectSession(provisional.session_id);
+      await c.adoptIdentity("adopt-provisional", "adopt-target", mappingKey, expectedMapping);
+      expect(await c.ownsRegistration, "the adopted registration is owned").toBe(true);
+
+      // Teardown releases the adopted registration AND the earlier owned one: the
+      // adoption transferred only the source, so A must not be left orphaned with
+      // its session record and membership alive and no owner to free its name.
+      await c.releaseOwnedRegistration();
+      expect(await sessionExists(owned.session_id), "the earlier owned registration is released").toBe(false);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-owned"), owned.session_id)).toBe(0);
+      expect(await heartbeatAlive("adopt-owned"), "its name is freed now, not on the TTL").toBe(false);
+      expect(await registryEntry("adopt-owned"), "non-destructive: the mailbox outlives the session").toBeTruthy();
+    });
+  });
+
   describe("retained same-name sessions", () => {
     const registryEntry = async (name: string) => redis.hget(SESSION_KEYS.registry, name);
     const queued = async (name: string) => redis.llen(SESSION_KEYS.queue(name));
@@ -371,6 +407,90 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       expect(await sessionExists(first.session_id), "retained session record deleted").toBe(false);
       expect(await registryEntry("same-unregister")).toBeNull();
       expect(await queued("same-unregister")).toBe(0);
+    });
+
+    it("a transient failure while releasing a retained session keeps it tracked for a later retry", async () => {
+      const { c, first } = await reRegistered("same-retry");
+      const spy = vi.spyOn(SessionStore.prototype, "getSession").mockRejectedValueOnce(new Error("transient redis failure"));
+      try {
+        await c.releaseOwnedRegistration();
+        expect(spy, "the release attempted the retained session").toHaveBeenCalledTimes(1);
+        expect(await sessionExists(first.session_id), "the failed attempt does not drop it from tracking").toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      // Teardown retries what it still tracks instead of leaking it.
+      await c.releaseOwnedRegistration();
+      expect(await sessionExists(first.session_id), "a later teardown releases it").toBe(false);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("same-retry"), first.session_id)).toBe(0);
+    });
+
+    it("unregister deletes the name's records exactly once, after closing retained sessions", async () => {
+      const { c, first, second } = await reRegistered("same-once");
+      const del = vi.spyOn(
+        c as unknown as { deleteRegistration: (name: string, sessionId: string) => Promise<void> },
+        "deleteRegistration",
+      );
+      try {
+        await c.unregister();
+        // One name-keyed delete only: retained ids share that one registry/mailbox,
+        // so a per-entry delete could race a mailbox recreated between deletes.
+        expect(del, "the targeted name is deleted once, not once per retained session").toHaveBeenCalledTimes(1);
+        expect(del.mock.calls[0], "for the CURRENT session, with retained ones already closed").toEqual([
+          "same-once",
+          second.session_id,
+        ]);
+        expect(await sessionExists(first.session_id), "the retained session was closed by the cleanup").toBe(false);
+      } finally {
+        del.mockRestore();
+      }
+    });
+
+    it("unregister removes every key of the targeted name, retained session included", async () => {
+      const { c, first, second } = await reRegistered("same-full");
+      await redis.rpush(
+        SESSION_KEYS.queue("same-full"),
+        JSON.stringify({ id: "q-full", from: "t", to: "same-full", type: "task", payload: {} }),
+      );
+      await c.unregister();
+
+      // Nothing of the name survives: not just the session records, but every
+      // name-keyed structure (the same-name mailbox really is deleted by target).
+      expect(await redis.hget(SESSION_KEYS.registry, "same-full")).toBeNull();
+      for (const [label, key] of [
+        ["queue", SESSION_KEYS.queue("same-full")],
+        ["mailbox meta", SESSION_KEYS.mailboxMeta("same-full")],
+        ["heartbeat", SESSION_KEYS.heartbeat("same-full")],
+        ["inbox events", SESSION_KEYS.inboxEvents("same-full")],
+      ] as const) {
+        expect(await redis.exists(key), `${label} removed`).toBe(0);
+      }
+      for (const [label, id] of [["retained", first.session_id], ["current", second.session_id]] as const) {
+        expect(await redis.exists(SESSION_KEYS.session(id)), `${label} session removed`).toBe(0);
+        expect(await redis.exists(SESSION_KEYS.lease(id)), `${label} lease removed`).toBe(0);
+      }
+      expect(await redis.scard(SESSION_KEYS.agentSessions("same-full"))).toBe(0);
+    });
+
+    it("unregister never destroys a DIFFERENT name this connection still retains", async () => {
+      const c = client();
+      // Two registrations of one name: the earlier session is retained under that
+      // name (a rename of an owned name with co-holders is refused, so borrow).
+      const earlier = await c.register("both", "retain-other");
+      expect((await c.register("both", "retain-other")).session_id).not.toBe(earlier.session_id);
+      const holder = client();
+      const borrowed = await holder.register("both", "retain-borrowed");
+      await c.reconnectSession(borrowed.session_id);
+      await c.register("both", "retain-current");
+      await c.unregister();
+
+      // Destructive only for the targeted name: the retained OTHER name keeps its
+      // registry entry and mailbox, which this unregister never targeted.
+      expect(await registryEntry("retain-current")).toBeNull();
+      expect(await mailboxExists("retain-current")).toBe(false);
+      expect(await registryEntry("retain-other"), "a different name is not destroyed").toBeTruthy();
+      expect(await mailboxExists("retain-other"), "its mailbox survives").toBe(true);
+      expect(await sessionExists(earlier.session_id), "but its session is released").toBe(false);
     });
 
     it("fenced: a retained id handed to another agent is NOT closed", async () => {

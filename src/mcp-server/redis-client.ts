@@ -105,14 +105,23 @@ export class RedisClient {
   /** The registration this connection OWNS, scoped independently of the current identity. */
   private _ownedRegistration: Readonly<{ name: string; sessionId: string }> | null = null;
   /**
-   * Owned sessions SUPERSEDED by a same-name re-registration on this connection.
+   * Owned registrations this connection still has to release but no longer holds.
    *
-   * Re-registering a name keeps the earlier session by established contract, so
-   * it must stay alive until this connection releases it — otherwise nothing owns
-   * it: the session record and its membership would persist, and teardown could
-   * never free the name (the heartbeat delete would see a stale member).
+   * Two ways in, and the point is the same in both: an owned registration that is
+   * no longer current must never be dropped from tracking, because nothing else
+   * owns it — its session record and membership would persist and teardown could
+   * never free the name.
+   *
+   * 1. A same-name re-registration keeps the earlier session by established
+   *    contract, so it stays alive until this connection releases it.
+   * 2. Releasing a superseded registration failed transiently, so the entry is
+   *    retained and retried at teardown instead of being forgotten.
+   *
+   * Always released NON-destructively (close: session and lease end, registry entry
+   * and mailbox kept). An unregister closes them first and then deletes the name's
+   * records ONCE — never per entry, since retained ids share that one mailbox.
    */
-  private _supersededOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
+  private _retainedOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
   private readonly custodyStore: CustodyStore;
@@ -324,11 +333,16 @@ export class RedisClient {
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
     this._agentName = target;
-    // A fenced continuity adoption transfers the registration TO this
-    // connection, so teardown may release it (docs say so).
+    // A fenced continuity adoption transfers the SOURCE registration — this same
+    // session — to `target`, so teardown may release it (docs say so). Any OTHER
+    // registration this connection owned beforehand is NOT the one transferred:
+    // release it non-destructively (or retain it for teardown if that fails) so it
+    // is never dropped from tracking with no owner left to free its name.
+    const previousOwned = this._ownedRegistration;
     if (this._sessionId) {
       this._ownership = "owned";
       this._ownedRegistration = Object.freeze({ name: target, sessionId: this._sessionId });
+      if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
     }
     this.startHeartbeat();
     this.notifyIdentity();
@@ -544,16 +558,11 @@ export class RedisClient {
       if (previousOwned.name === name) {
         // Same name: the earlier session stays alive (established contract) AND is
         // tracked, so teardown, an explicit close or an unregister releases it.
-        if (!this._supersededOwned.some((entry) => entry.sessionId === previousOwned.sessionId)) {
-          this._supersededOwned.push(previousOwned);
-        }
+        this.retainForRelease(previousOwned);
       } else {
-        // A different superseded name is released at once, non-destructively.
-        try {
-          await this.closeRegistration(previousOwned.name, previousOwned.sessionId);
-        } catch {
-          /* the superseded session may already be gone; this registration stands */
-        }
+        // A different superseded name is released at once, non-destructively (and
+        // retained for teardown if that release fails).
+        await this.releaseIfSuperseded(previousOwned);
       }
     }
 
@@ -640,23 +649,55 @@ export class RedisClient {
   }
 
   /**
-   * Close the owned sessions superseded by same-name re-registrations.
+   * Release the owned registrations this connection no longer holds.
    *
-   * Fenced: a session is closed only while its record still names the agent we
+   * Fenced: a session is released only while its record still names the agent we
    * tracked it under, so a recycled or handed-over session id is left alone. Only
-   * this connection's own superseded ids are touched, so a borrowed session or a
+   * this connection's own retained ids are touched, so a borrowed session or a
    * successor is never disturbed.
+   *
+   * Non-destructive ONLY: each entry's session and lease end and its membership
+   * is removed, while the name's registry entry and mailbox stay. Retained ids
+   * share ONE name-keyed registry/mailbox, so a destructive caller (unregister)
+   * runs this first and then deletes those name records exactly once — deleting
+   * per entry could race a mailbox recreated between the deletes.
+   *
+   * An entry is dropped only when its record is GONE or no longer ours. A
+   * transient failure re-retains it: dropping it there would leave an owned
+   * registration with no owner to release it — the leak this mechanism exists to
+   * prevent.
    */
-  private async releaseSupersededSessions(): Promise<void> {
-    const superseded = this._supersededOwned.splice(0);
-    for (const { name, sessionId } of superseded) {
+  private async releaseRetained(): Promise<void> {
+    const retained = this._retainedOwned.splice(0);
+    for (const entry of retained) {
       try {
-        const record = await this.sessionStore.getSession(sessionId);
-        if (!record || record.agent_name !== name) continue;
-        await this.sessionStore.closeSession(sessionId);
+        const record = await this.sessionStore.getSession(entry.sessionId);
+        if (!record || record.agent_name !== entry.name) continue;
+        await this.closeRegistration(entry.name, entry.sessionId);
       } catch {
-        /* already gone: nothing left to release */
+        this.retainForRelease(entry);
       }
+    }
+  }
+
+  /** Track an owned registration for release; matched on session so a retry never duplicates it. */
+  private retainForRelease(entry: Readonly<{ name: string; sessionId: string }>): void {
+    if (!this._retainedOwned.some((other) => other.sessionId === entry.sessionId)) {
+      this._retainedOwned.push(entry);
+    }
+  }
+
+  /**
+   * Release one owned registration that is no longer current, retaining it if the
+   * release fails. The session this connection is currently on is the registration
+   * itself (a rename or adoption in place), so it is never released here.
+   */
+  private async releaseIfSuperseded(entry: Readonly<{ name: string; sessionId: string }>): Promise<void> {
+    if (entry.sessionId === this._sessionId) return;
+    try {
+      await this.closeRegistration(entry.name, entry.sessionId);
+    } catch {
+      this.retainForRelease(entry);
     }
   }
 
@@ -717,7 +758,7 @@ export class RedisClient {
 
     // Retained same-name sessions belong to this connection too: release them
     // first so the name's heartbeat can actually be freed, then close the current.
-    await this.releaseSupersededSessions();
+    await this.releaseRetained();
     // Acts on the CURRENT identity only -- borrowed or owned.
     await this.closeRegistration(name, sessionId);
 
@@ -736,7 +777,13 @@ export class RedisClient {
     return name;
   }
 
-  /** Full unregister: close session AND delete the mailbox (destructive). */
+  /**
+   * Full unregister: destructive BY NAME. Retained sessions of this connection are
+   * closed first (their own session records and leases end), then the targeted
+   * name's registry entry, queue, mailbox metadata and heartbeat are deleted in
+   * exactly ONE step — the retained ids share that one name-keyed mailbox, and a
+   * per-entry delete could race a mailbox recreated between deletes.
+   */
   async unregister(): Promise<void> {
     const name = this.requireRegistered();
     const sessionId = this._sessionId ?? "";
@@ -745,9 +792,10 @@ export class RedisClient {
     this.heartbeatTimer = null;
     this.sessionStore.stopLeaseRefresh();
 
-    // Retained same-name sessions are this connection's own registrations: delete
-    // their records too, so an unregister leaves nothing of ours behind.
-    await this.releaseSupersededSessions();
+    // Retained sessions are this connection's own: end them first, then the ONE
+    // destructive delete removes the targeted name's records (never per entry, so
+    // an unregister cannot destroy a mailbox recreated between deletes).
+    await this.releaseRetained();
     // Destructive for the TARGETED identity only; a different registration this
     // connection owns is retained and released non-destructively at teardown.
     await this.deleteRegistration(name, sessionId);
@@ -778,7 +826,7 @@ export class RedisClient {
 
     // Release retained same-name sessions BEFORE the owned one, so the heartbeat
     // step sees no stale member and the name is freed immediately, not on a TTL.
-    await this.releaseSupersededSessions();
+    await this.releaseRetained();
 
     if (!owned) {
       this._agentName = null;
