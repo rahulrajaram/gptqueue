@@ -301,8 +301,6 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     // the same name and has just refreshed the shared heartbeat.
     await redis.sadd(SESSION_KEYS.agentSessions("rot-a"), "rotated-successor-session");
     await redis.set(SESSION_KEYS.heartbeat("rot-a"), "alive", "EX", 30);
-    await redis.del(SESSION_KEYS.heartbeat("rot-a")).catch(() => {});
-    await redis.set(SESSION_KEYS.heartbeat("rot-a"), "alive", "EX", 30);
 
     await x.register("both", "rot-c");
 
@@ -319,5 +317,69 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
     expect(await heartbeatAlive("rot-a"), "teardown does not touch the rotated name").toBe(true);
     await redis.srem(SESSION_KEYS.agentSessions("rot-a"), "rotated-successor-session");
     await holder.releaseOwnedRegistration();
+  });
+
+  describe("retained same-name sessions", () => {
+    const registryEntry = async (name: string) => redis.hget(SESSION_KEYS.registry, name);
+    const queued = async (name: string) => redis.llen(SESSION_KEYS.queue(name));
+
+    /** Register the same name twice on one connection: S1 retained, S2 current. */
+    async function reRegistered(name: string) {
+      const c = client();
+      const first = await c.register("both", name);
+      const second = await c.register("both", name);
+      return { c, first, second };
+    }
+
+    it("keeps the earlier session alive after re-registration (established contract)", async () => {
+      const { c, first, second } = await reRegistered("same-keep");
+      expect(first.session_id).not.toBe(second.session_id);
+      expect(await sessionExists(first.session_id), "S1 survives re-registration").toBe(true);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("same-keep"), first.session_id)).toBe(1);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("same-keep"), second.session_id)).toBe(1);
+      await c.releaseOwnedRegistration();
+    });
+
+    it("teardown releases the retained session too, so the name is freed immediately", async () => {
+      const { c, first, second } = await reRegistered("same-teardown");
+      expect(await c.releaseOwnedRegistration()).toBe("same-teardown");
+
+      // Both sessions closed: no stale member can block the heartbeat delete.
+      expect(await sessionExists(second.session_id), "the current session is closed").toBe(false);
+      expect(await sessionExists(first.session_id), "the retained session is released, not leaked").toBe(false);
+      expect(await redis.exists(SESSION_KEYS.agentSessions("same-teardown"))).toBe(0);
+      // The name is freed NOW rather than after the 30 s heartbeat TTL.
+      expect(await heartbeatAlive("same-teardown"), "heartbeat deleted immediately").toBe(false);
+      expect(await registryEntry("same-teardown"), "registry entry kept (non-destructive)").toBeTruthy();
+      expect(await mailboxExists("same-teardown"), "mailbox kept").toBe(true);
+    });
+
+    it("an explicit close releases the retained session as well", async () => {
+      const { c, first, second } = await reRegistered("same-close");
+      expect(await c.closeCurrentSession()).toBe("same-close");
+      expect(await sessionExists(second.session_id)).toBe(false);
+      expect(await sessionExists(first.session_id), "no retained session left behind").toBe(false);
+      expect(await heartbeatAlive("same-close"), "name freed immediately").toBe(false);
+      expect(await mailboxExists("same-close"), "mailbox kept").toBe(true);
+    });
+
+    it("unregister deletes the retained session's record too", async () => {
+      const { c, first, second } = await reRegistered("same-unregister");
+      await redis.rpush(SESSION_KEYS.queue("same-unregister"), JSON.stringify({ id: "q", from: "t", to: "same-unregister", type: "task", payload: {} }));
+      await c.unregister();
+      expect(await sessionExists(second.session_id)).toBe(false);
+      expect(await sessionExists(first.session_id), "retained session record deleted").toBe(false);
+      expect(await registryEntry("same-unregister")).toBeNull();
+      expect(await queued("same-unregister")).toBe(0);
+    });
+
+    it("fenced: a retained id handed to another agent is NOT closed", async () => {
+      const { c, first } = await reRegistered("same-fence");
+      // Simulate the id being recycled/handed over: its record no longer names us.
+      await redis.hset(SESSION_KEYS.session(first.session_id), "agent_name", "someone-else");
+      await c.releaseOwnedRegistration();
+      expect(await sessionExists(first.session_id), "a successor's session is left alone").toBe(true);
+      await c.closeCurrentSession().catch(() => {});
+    });
   });
 });

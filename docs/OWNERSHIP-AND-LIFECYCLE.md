@@ -152,6 +152,12 @@ Rules, as shipped:
 1. **`close_session` and `unregister_agent` act on the current identity only.**
    Unregister is destructive for the identity it targeted; it does not touch a
    *different* registration this connection happens to own.
+2. Note the deliberate asymmetry: `close_session` is per-session, but
+   `unregister_agent` is destructive **by name**. The registry entry, queue,
+   mailbox metadata and heartbeat are keyed by name, so unregistering one holder
+   of a shared name removes them for the other holders too (only its own session
+   record and membership are removed individually). Use `close_session` when a
+   shared name must survive.
 2. **A different owned registration is retained, not forgotten.** Cleanup would
    otherwise leak it: an agent left online with its name held and no owner to
    reap it. Records are matched on **name and session**, so a rotation is never

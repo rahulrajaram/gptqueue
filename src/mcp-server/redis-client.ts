@@ -104,6 +104,15 @@ export class RedisClient {
   private _ownership: "owned" | "borrowed" | null = null;
   /** The registration this connection OWNS, scoped independently of the current identity. */
   private _ownedRegistration: Readonly<{ name: string; sessionId: string }> | null = null;
+  /**
+   * Owned sessions SUPERSEDED by a same-name re-registration on this connection.
+   *
+   * Re-registering a name keeps the earlier session by established contract, so
+   * it must stay alive until this connection releases it — otherwise nothing owns
+   * it: the session record and its membership would persist, and teardown could
+   * never free the name (the heartbeat delete would see a stale member).
+   */
+  private _supersededOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
   private readonly custodyStore: CustodyStore;
@@ -532,16 +541,19 @@ export class RedisClient {
     this._ownedRegistration = Object.freeze({ name, sessionId: session.session_id });
 
     if (previousOwned !== null && !renamedOwned) {
-      try {
-        if (previousOwned.name === name) {
-          // Same name, new session: close only the superseded session. The
-          // heartbeat key now belongs to the registration just created.
-          await this.sessionStore.closeSession(previousOwned.sessionId);
-        } else {
-          await this.closeRegistration(previousOwned.name, previousOwned.sessionId);
+      if (previousOwned.name === name) {
+        // Same name: the earlier session stays alive (established contract) AND is
+        // tracked, so teardown, an explicit close or an unregister releases it.
+        if (!this._supersededOwned.some((entry) => entry.sessionId === previousOwned.sessionId)) {
+          this._supersededOwned.push(previousOwned);
         }
-      } catch {
-        /* the superseded session may already be gone; this registration stands */
+      } else {
+        // A different superseded name is released at once, non-destructively.
+        try {
+          await this.closeRegistration(previousOwned.name, previousOwned.sessionId);
+        } catch {
+          /* the superseded session may already be gone; this registration stands */
+        }
       }
     }
 
@@ -629,6 +641,27 @@ export class RedisClient {
   }
 
   /**
+   * Close the owned sessions superseded by same-name re-registrations.
+   *
+   * Fenced: a session is closed only while its record still names the agent we
+   * tracked it under, so a recycled or handed-over session id is left alone. Only
+   * this connection's own superseded ids are touched, so a borrowed session or a
+   * successor is never disturbed.
+   */
+  private async releaseSupersededSessions(): Promise<void> {
+    const superseded = this._supersededOwned.splice(0);
+    for (const { name, sessionId } of superseded) {
+      try {
+        const record = await this.sessionStore.getSession(sessionId);
+        if (!record || record.agent_name !== name) continue;
+        await this.sessionStore.closeSession(sessionId);
+      } catch {
+        /* already gone: nothing left to release */
+      }
+    }
+  }
+
+  /**
    * Release this session's hold on a name, deleting the name's heartbeat only when
    * this session was the LAST holder.
    *
@@ -683,6 +716,9 @@ export class RedisClient {
     this.heartbeatTimer = null;
     this.sessionStore.stopLeaseRefresh();
 
+    // Retained same-name sessions belong to this connection too: release them
+    // first so the name's heartbeat can actually be freed, then close the current.
+    await this.releaseSupersededSessions();
     // Acts on the CURRENT identity only -- borrowed or owned.
     await this.closeRegistration(name, sessionId);
 
@@ -710,6 +746,9 @@ export class RedisClient {
     this.heartbeatTimer = null;
     this.sessionStore.stopLeaseRefresh();
 
+    // Retained same-name sessions are this connection's own registrations: delete
+    // their records too, so an unregister leaves nothing of ours behind.
+    await this.releaseSupersededSessions();
     // Destructive for the TARGETED identity only; a different registration this
     // connection owns is retained and released non-destructively at teardown.
     await this.deleteRegistration(name, sessionId);
@@ -737,6 +776,10 @@ export class RedisClient {
 
     this._ownership = null;
     this._ownedRegistration = null;
+
+    // Release retained same-name sessions BEFORE the owned one, so the heartbeat
+    // step sees no stale member and the name is freed immediately, not on a TTL.
+    await this.releaseSupersededSessions();
 
     if (!owned) {
       this._agentName = null;
