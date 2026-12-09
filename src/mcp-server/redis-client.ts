@@ -34,8 +34,8 @@ import { GptQueueError } from "./errors.js";
  * Bounded retry for the FINAL teardown close. The transport's onclose calls
  * `releaseOwnedRegistration()` once and then shuts down, so a single transient
  * failure there would strand the session record and its membership with nobody
- * left to release them — retention alone cannot help that caller. Three attempts
- * with a short fixed delay bound the extra wait to a fraction of a second.
+ * left to release them — retention alone cannot help that caller. Each entry gets at most three close attempts
+ * with two 50 ms delays. Redis operation time is additional.
  */
 const TEARDOWN_CLOSE_ATTEMPTS = 3;
 const TEARDOWN_CLOSE_RETRY_MS = 50;
