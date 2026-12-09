@@ -354,18 +354,11 @@ describe("daemon mode: D2 -- session liveness owned by the daemon", () => {
     await other.client.close();
   }, 30_000);
 
-  it("timeout: 0 is UNBOUNDED: the wait outlives the SDK's 60 s default and ends on arrival", async () => {
-    // The proxy must impose no deadline on an unbounded receive. To prove that
-    // without a 60 s test, the wait is held well past the SDK's default for a
-    // *bounded* call and past any plausible artificial cap, by NOT delivering
-    // for CAP_MS and asserting the promise is still pending, then delivering.
-    // CAP_MS is chosen so that a build with an artificial cap of <= CAP_MS
-    // would fail this test (see "catches an artificial transport cap").
+  it("keeps a timeout: 0 receive pending until a delayed message arrives", async () => {
     const CAP_MS = 3_000;
     const d = await startDaemon();
     const thin = await thinClient(d.url, { GPTQ_AGENT_NAME: "dm-unbounded" });
     let settled: "pending" | "arrived" | "error" = "pending";
-    const started = Date.now();
     const pending = thin.client
       .callTool({ name: "receive_message", arguments: { timeout: 0 } })
       .then((r) => { settled = text(r)?.payload?.content === "late" ? "arrived" : "error"; return r; })
@@ -375,9 +368,7 @@ describe("daemon mode: D2 -- session liveness owned by the daemon", () => {
     const sender = await thinClient(d.url, { GPTQ_AGENT_NAME: "dm-unbounded-sender" });
     await sender.client.callTool({ name: "send_message", arguments: { to: "dm-unbounded", content: "late", type: "task" } });
     await pending;
-    const elapsed = Date.now() - started;
     expect(settled).toBe("arrived");
-    expect(elapsed).toBeGreaterThanOrEqual(CAP_MS);
     await sender.client.close();
     await thin.client.close();
   }, 20_000);
@@ -386,13 +377,23 @@ describe("daemon mode: D2 -- session liveness owned by the daemon", () => {
     const d = await startDaemon();
     const thin = await thinClient(d.url, { GPTQ_AGENT_NAME: "dm-cancel" });
     const controller = new AbortController();
-    const started = Date.now();
-    const pending = thin.client.callTool({ name: "receive_message", arguments: { timeout: 0 } }, undefined, { signal: controller.signal }).then(() => "returned", () => "cancelled");
+    let settled: "pending" | "returned" | "cancelled" = "pending";
+    const pending = thin.client
+      .callTool({ name: "receive_message", arguments: { timeout: 0 } }, undefined, { signal: controller.signal })
+      .then(() => { settled = "returned"; }, () => { settled = "cancelled"; });
+
+    // Check the receive state before cancellation, independently of timer precision.
     await sleep(CAP_MS_FOR_CANCEL);
+    expect(settled, "still pending after the short cap (no artificial deadline)").toBe("pending");
+
+    // Prompt release is measured FROM THE ABORT, which is the behaviour under
+    // test: the signal must reach the daemon and end the blocked wait quickly.
+    const abortedAt = Date.now();
     controller.abort();
-    expect(await pending).toBe("cancelled");
-    const elapsed = Date.now() - started;
-    expect(elapsed, "cancelled well after any short cap and long before any long one").toBeGreaterThanOrEqual(CAP_MS_FOR_CANCEL);
+    await pending;
+    expect(settled).toBe("cancelled");
+    const releasedIn = Date.now() - abortedAt;
+    expect(releasedIn, "the abort releases the pending receive promptly").toBeLessThan(CAP_MS_FOR_CANCEL);
     expect(PROXY_REQUEST_TIMEOUT_MS).toBeGreaterThan(60_000);
     expect(isUnboundedWait("receive_message", { timeout: 0 })).toBe(true);
     expect(isUnboundedWait("receive_message", { timeout: 5 })).toBe(false);
