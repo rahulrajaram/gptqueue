@@ -56,7 +56,14 @@ beforeAll(async () => {
   refDeps = join(prefix, "releases", result.id, "node_modules");
 }, 240_000);
 
-afterAll(() => rr.removeTree(scratch));
+// Teardown removes every install prefix, and each holds a full copied
+// node_modules (~12 prefixes x ~6.3k files, ~120k paths). removeTree walks the
+// tree twice (setReadOnly, then rmSync), so this is stat/chmod-bound: measured
+// 0.36 s for 24k files locally, i.e. ~1.8 s for the real tree, and the CI
+// runner is several times slower for that work, which is what exceeded the
+// 10 s default hookTimeout. Bounded well above the measured cold cleanup (and
+// below the 240 s install hook above), so it cannot hide a hang.
+afterAll(() => rr.removeTree(scratch), 120_000);
 
 describe("RT-1 release staging", () => {
   it("PROV-1 rejects dist built for a different source commit", () => {
