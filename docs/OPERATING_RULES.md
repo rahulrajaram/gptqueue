@@ -126,9 +126,9 @@ sequence explicitly with correlation ids in payloads.
     case with the same code;
   - **accepted** when the replier proves the ledgered runtime (a restarted
     runtime: the rule the late-reply path also applies);
-  - **accepted, as before ID-5,** when the ledger recorded no runtime: generic
-    stdio, HTTP or other MCP clients, Claude Code in daemon mode, and every
-    task ledgered before this upgrade. The server logs
+  - **accepted, as before ID-5,** when the ledger recorded no runtime: stdio,
+    HTTP or other MCP clients that declare none (no `runtime_identity` on
+    `register_agent`), and every task ledgered before this upgrade. The server logs
     `{"event":"reply_registration_unverified",...}` to stderr for each such
     reply.
   Runtimes are recorded by: codex and pi sidecars (runtime-mailbox binding);
@@ -136,7 +136,14 @@ sequence explicitly with correlation ids in payloads.
   id, else the Claude process) and the agy sentinel (conversation id), through
   an expiring record written at every registration
   (`src/core/runtime-continuity.ts`); a session resumed by `session_id`
-  inherits the owner's record. These identifiers are not secrets (session and
+  inherits the owner's record. Any other client can do the same by passing an
+  optional `runtime_identity` (`client`, `runtime_id`, optional
+  `working_directory`) to `register_agent` and passing the same value again
+  when it re-registers after a restart; Claude Code in daemon mode does this
+  automatically (the thin client supplies the identity direct mode would
+  declare). A host-declared identity always wins over a supplied one
+  (`runtime_identity_ignored` is logged), and a supplied identity is never
+  sender proof. These identifiers are not secrets (session and
   conversation ids, the working directory), so ID-5 prevents accidental
   cross-runtime replies under a reused name, not deliberate impersonation by a
   local process that knows them (single-user trust model). A stale

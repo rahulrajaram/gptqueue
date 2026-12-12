@@ -31,6 +31,17 @@ All notable changes to this project are documented here. The format follows
   runtime through their runtime-mailbox binding; OpenCode, the Claude Code
   stdio server and the agy sentinel through a new expiring runtime-continuity
   record.
+- **`register_agent` takes an optional `runtime_identity`** (`client`,
+  `runtime_id`, optional `working_directory`; strict, length- and
+  charset-checked). A client that re-registers after a restart with the same
+  identity can still answer tasks received before it; a different identity is
+  refused with `RECIPIENT_REGISTRATION_CHANGED`. Claude Code in daemon mode now
+  supplies its Claude session (or process) automatically, so it records
+  continuity like the direct-mode stdio server. Clients that omit it are
+  unchanged (accepted, logged `reply_registration_unverified`). A host-declared
+  identity always wins over a supplied one, and it is never sender proof. The
+  `register_agent` schema change means a thin client refuses a daemon from an
+  older build (catalog mismatch), as for any schema change.
 
 ## [0.2.0] - 2026-12-06
 

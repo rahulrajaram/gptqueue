@@ -164,8 +164,8 @@ These apply to loopback under S1, independent of LAN credentials.
   (nothing written, request not settled) only when the ledger recorded a
   runtime and the replier does not prove that same runtime, the late-reply
   rule (`late-correlated-reply.lua`); the late-reply path returns the same
-  code. When the ledger recorded no runtime (generic stdio/HTTP clients,
-  Claude Code in daemon mode, any task ledgered before the upgrade) the reply
+  code. When the ledger recorded no runtime (stdio/HTTP clients that declare
+  no `runtime_identity`, any task ledgered before the upgrade) the reply
   is accepted as before and logged as `reply_registration_unverified`, so an
   upgrade never strands open requests. Runtimes are recorded by codex/pi
   (runtime-mailbox binding) and by OpenCode, the Claude Code stdio server and
@@ -173,11 +173,16 @@ These apply to loopback under S1, independent of LAN credentials.
   continuity record per (client, runtime, agent) at every registration
   (`src/core/runtime-continuity.ts`, outside `gptq:runtime-mailbox:*` so it
   never pins a name against the reaper); sessions resumed by `session_id`
-  inherit it. A stale continuity record never fails the ID-2 sender proof.
+  inherit it. Other clients supply the same identity as an optional
+  `register_agent` argument, `runtime_identity` (`client`, `runtime_id`,
+  optional `working_directory`; approved by the operator 2026-12-12): HTTP
+  clients pass it themselves, and the daemon-mode thin client passes the
+  Claude identity direct mode declares, replacing any model-supplied value. A
+  host-declared identity always wins over a supplied one. It is validated for
+  length and charset only and is never sender proof. A stale continuity
+  record never fails the ID-2 sender proof.
   The identifiers are not secrets, so this prevents accidental cross-runtime
   replies, not deliberate impersonation under the loopback trust model.
-  Covering daemon-mode Claude and fresh HTTP registrations needs a runtime
-  identity on `register_agent` (open).
 
 ## Other open questions
 
