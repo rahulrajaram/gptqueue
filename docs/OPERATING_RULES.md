@@ -80,6 +80,12 @@ field. Claims scan at most the first 1025 entries (the longest queue ordinary
 sends can build); a waking entry that lossless writers (recovery, requeue,
 migration) pushed further back is claimed once the head drains.
 
+Waking-first is strict, so quiet mail can starve: while a consumer claims
+fewer entries than the waking backlog and waking mail keeps arriving, quiet
+entries can wait indefinitely. Quiet mail still occupies the inbox meanwhile,
+so under such load quiet senders may see `full` more often. The cap rule
+itself is unchanged.
+
 `receive_message` ignores classes and pops the head: strictly FIFO (§2).
 
 Recovery and `release_claim` re-enter tasks at the tail of the inbox, where

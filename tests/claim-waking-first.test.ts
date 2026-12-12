@@ -117,11 +117,20 @@ describe("claim_tasks waking-first ordering (P1)", () => {
     expect(await claim(1)).toBeNull();
   });
 
-  it("removes exactly the selected entries when other entries have identical bytes", async () => {
+  it("with byte-identical quiet entries queued, claims the waking ones plus one copy and leaves the other copy", async () => {
     const dup = JSON.stringify(status("same"));
     await redis.rpush(SESSION_KEYS.queue(actor), dup, JSON.stringify(task("A")), dup, JSON.stringify(task("B")));
     expect(await claimIds(3)).toEqual(["A", "B", "same"]);
     expect(await redis.lrange(SESSION_KEYS.queue(actor), 0, -1)).toEqual([dup]);
+  });
+
+  it("an undecodable entry is claimed as waking, as admission counts it", async () => {
+    await enqueue(status("s1"));
+    await redis.rpush(SESSION_KEYS.queue(actor), "{not json");
+    await enqueue(task("A"));
+    const c = await claim(2);
+    expect(c!.tasks).toEqual(["{not json", JSON.stringify(task("A"))]);
+    expect(await inboxIds()).toEqual(["s1"]);
   });
 
   it("recovery re-queues an expired claim at the tail and the next claim is still waking-first", async () => {

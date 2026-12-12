@@ -1,8 +1,10 @@
 # Priorities: waking-first claim ordering
 
-**Status:** decision P1 is **Decided (2026-12-05)** as the design, for
-`claim_tasks` only (scope decided 2026-12-12). It is not implemented. The existing FIFO claim behaviour remains the baseline until an
-implementation is approved. No priority-level field or rollout is authorized.
+**Status:** decision P1 is **Decided (2026-12-05)** for `claim_tasks` only
+(scope decided 2026-12-12) and is **implemented** in the claim script (see
+[Implementation](#implementation)). `receive_message` stays FIFO. No
+priority-level field is authorized. User-facing behaviour is documented in
+[OPERATING_RULES.md](../OPERATING_RULES.md) §5.
 
 ## Decision P1
 
@@ -68,28 +70,41 @@ no priority field. RFC 2156 defines a three-level advisory `Importance`
 (`low` / `normal` / `high`). These support a small, advisory enum ordered
 class-first, then FIFO within class, if levels are ever added.
 
-## Implementation note (not started)
+## Implementation
 
-Confined to the claim path. In 0.1.1, `src/mcp-server/lua/claims-batch-claim.lua`
-`LPOP`s from the head of the inbox. Under P1 it would select the first waking
-entry instead of the head, reusing the classifier already in
-`src/mcp-server/lua/waking-admission-lib.lua` (`adm_entry_wakes`, which admission
-uses to count waking entries). Admission scripts (`bounded-push*.lua`) are not
+Confined to the claim path; admission scripts (`bounded-push*.lua`) are not
 changed.
+
+- **One list.** The inbox stays a single list; there are no per-class queues,
+  so `max_size`, every writer and mixed-version peers are unaffected.
+- **Bounded head scan.** `src/mcp-server/lua/claims-batch-claim.lua` reads the
+  inbox head in chunks of 32, stopping once `max_batch` waking entries are
+  found and never past 1025 entries (`ADM_CEILING + 1`, the longest queue
+  ordinary sends can build). Quiet fill takes the earliest quiet entries in that
+  prefix. A waking entry that a lossless writer (recovery, requeue, migration)
+  pushed beyond the window is claimed once the head drains.
+- **Same classifier as admission.** `waking-admission-lib.lua` is composed in
+  front of the claim script and entries are classified with `adm_entry_wakes`,
+  at claim time, so admission and claiming always agree. An undecodable entry
+  counts as waking in both.
+- **Exact removal.** Chosen positions are overwritten with a claim-unique
+  tombstone and removed with one `LREM`, atomically with the claim record.
+- **No migration.** Entries are never rewritten; mail queued before the upgrade
+  is classified when claimed.
+
+Tests: `tests/claim-waking-first.test.ts`.
 
 ## Scope and open questions
 
 - **Decided (2026-12-12): P1 applies to `claim_tasks` only.**
   `receive_message` stays FIFO: it takes the head of the inbox with a blocking
   `BLPOP` in `MailboxStore.receive()` (`src/core/mailbox-store.ts`),
-  at-most-once, and is to be documented as such in
-  [OPERATING_RULES.md](../OPERATING_RULES.md), which today only marks it
-  deprecated (§2).
+  at-most-once, and is documented as such in
+  [OPERATING_RULES.md](../OPERATING_RULES.md) §2.
 
 Open:
 
-1. **Cost of the scan.** Selecting the first waking entry is O(n) in inbox
-   length; with the 1024-entry `oversize` ceiling this is bounded, but should be
-   measured before implementation.
+1. **Cost of the scan.** Bounded to 1025 entries and usually far fewer (the
+   scan stops at `max_batch` waking entries); not yet measured under load.
 2. **Advisory levels.** Deferred until the identity model can say who may send
    elevated mail.
