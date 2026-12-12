@@ -39,9 +39,20 @@ All notable changes to this project are documented here. The format follows
   supplies its Claude session (or process) automatically, so it records
   continuity like the direct-mode stdio server. Clients that omit it are
   unchanged (accepted, logged `reply_registration_unverified`). A host-declared
-  identity always wins over a supplied one, and it is never sender proof. The
-  `register_agent` schema change means a thin client refuses a daemon from an
-  older build (catalog mismatch), as for any schema change.
+  identity always wins over a supplied one, and it is never sender proof.
+- Review follow-ups: a supplied identity is namespaced (key and value) so it
+  can never satisfy ID-5 for a host-declared runtime whose public identifiers
+  it copies; a reply accepted through one is logged
+  `reply_continuity_supplied`. The daemon-mode thin client now sends its Claude
+  identity out of band in request `_meta` (host-declared, so it still matches
+  direct-mode Claude) and drops a local value the daemon would refuse. An
+  identity is adopted only once the registration succeeds, so a refused
+  `AGENT_NAME_HELD` attempt changes nothing. `working_directory` also refuses
+  C1 controls, U+2028/U+2029 and bidirectional controls.
+- **Upgrade the daemon and its thin clients together.** The `register_agent`
+  schema change makes the catalog check refuse a mismatch in both directions:
+  a new thin client with an old daemon, and an old thin client with a new
+  daemon.
 
 ## [0.2.0] - 2026-12-06
 

@@ -236,16 +236,30 @@ again after the restart:
 - `runtime_id`: 1-256 printable ASCII characters, no whitespace. Use a value
   that survives your client's restart (a persisted run or session id), and a
   new one when it is genuinely a different runtime.
-- `working_directory`: optional, no control characters, at most 4096
-  characters. It is part of the comparison, so pass the same one again.
+- `working_directory`: optional, at most 4096 characters, no control
+  characters (C0/C1), line or paragraph separators, or bidirectional controls.
+  It is part of the comparison, so pass the same one again.
 
 Unknown fields are refused. A registration with a different identity (or
 none, after one with an identity) cannot answer the earlier tasks. Clients
 that omit `runtime_identity` keep the previous behaviour: their replies are
-accepted and the server logs `reply_registration_unverified`. The identity is
-not a secret or a credential: it guards against accidental cross-runtime
-replies under a reused name, never against a local process that knows it, and
-it is never used to prove who sent a message.
+accepted and the server logs `reply_registration_unverified`. A reply accepted
+because a supplied identity matched is logged as `reply_continuity_supplied`.
+
+The identity persists for the connection's MCP session: later
+`register_agent` calls on the same connection without `runtime_identity` keep
+it, and one with a different value replaces it. A supplied identity is
+namespaced, so it can never match a runtime that a host declared itself
+(OpenCode, the Claude Code server, the agy sentinel), even when it copies that
+runtime's identifiers; where a host declared one, a supplied identity is
+ignored (`runtime_identity_ignored`).
+
+The identity is **not a secret and may be public** (session ids and working
+directories can be visible to other agents). Anyone who can call the HTTP
+endpoint (on a token-protected server: any token holder) can supply any
+value. It guards against accidental cross-runtime replies under a reused
+name, not against a client that deliberately reuses another client's
+supplied identity, and it is never used to prove who sent a message.
 
 ### Daemon mode (thin clients, one Redis client)
 
@@ -265,9 +279,13 @@ catalog differs from its own. The URL must be loopback (`http:`/`https:` only,
 redirects refused); an unreachable daemon is a clear startup failure and never
 falls back to a direct Redis connection. Liveness is the client's standing
 stream: a lost stream expires the session after a grace period, while a quiet
-client keeps it. Under Claude Code the thin client passes the Claude session
-(or process) as `register_agent`'s `runtime_identity`, so a restarted
-daemon-mode Claude can still answer tasks it received before the restart. See
+client keeps it. Under Claude Code the thin client sends the Claude session
+(or process) with every `register_agent` call, out of band in the request's
+`_meta` (not a tool argument), so a restarted daemon-mode Claude can still
+answer tasks it received before the restart. **Upgrade the daemon and its thin
+clients together:** the `register_agent` schema gained `runtime_identity`, and
+the catalog check refuses a mismatch in either direction (a new thin client
+with an old daemon, or an old thin client with a new daemon). See
 [Setup, ownership and lifecycle](docs/OWNERSHIP-AND-LIFECYCLE.md) and the
 [daemon design record](docs/DAEMON-SLICE-1.md).
 
@@ -483,6 +501,17 @@ If you must use a stateless or bridge-based transport, capture the
 `session_id` returned by `register_agent` and pass it to session-scoped
 tools such as `send_message`, `receive_message`, `close_session`, and
 `unregister_agent`.
+
+### Borrowed sessions can re-point runtime continuity
+
+A client that has a runtime identity (declared by its host or supplied on
+`register_agent`) and then resumes ANOTHER agent's session by passing that
+session's `session_id` re-records that agent's runtime continuity under its
+own identity. Until the owner re-registers or its periodic refresh (every 10
+minutes) re-records its own, tasks sent to that agent in that window record
+the borrower's runtime, so the owner's restart cannot answer them
+(`RECIPIENT_REGISTRATION_CHANGED`). Borrowing a session you do not own is
+already acting as that agent; avoid it from clients with a runtime identity.
 
 ### Child-process accumulation
 

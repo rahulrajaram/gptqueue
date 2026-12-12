@@ -135,15 +135,20 @@ sequence explicitly with correlation ids in payloads.
   OpenCode (native session id), the Claude Code stdio server (Claude session
   id, else the Claude process) and the agy sentinel (conversation id), through
   an expiring record written at every registration
-  (`src/core/runtime-continuity.ts`); a session resumed by `session_id`
-  inherits the owner's record. Any other client can do the same by passing an
-  optional `runtime_identity` (`client`, `runtime_id`, optional
-  `working_directory`) to `register_agent` and passing the same value again
-  when it re-registers after a restart; Claude Code in daemon mode does this
-  automatically (the thin client supplies the identity direct mode would
-  declare). A host-declared identity always wins over a supplied one
-  (`runtime_identity_ignored` is logged), and a supplied identity is never
-  sender proof. These identifiers are not secrets (session and
+  (`src/core/runtime-continuity.ts`). A session resumed by `session_id`
+  inherits the owner's record only when the resuming client has no runtime
+  identity of its own; one that has an identity re-records it for that agent
+  (a known limitation, README "Known Limitations"). Any other client can
+  record continuity by passing an optional `runtime_identity` (`client`,
+  `runtime_id`, optional `working_directory`) to `register_agent` and passing
+  the same value again when it re-registers after a restart; this includes
+  the agy MCP's `register_agent` (the agy sentinel itself is host-declared).
+  A supplied identity is namespaced so it never matches a host-declared one,
+  a host-declared identity always wins over it (`runtime_identity_ignored`),
+  a reply it lets through is logged `reply_continuity_supplied`, and it is
+  never sender proof. Claude Code in daemon mode is host-declared: the thin
+  client sends the identity direct mode declares in the register_agent
+  request's `_meta`. These identifiers are not secrets (session and
   conversation ids, the working directory), so ID-5 prevents accidental
   cross-runtime replies under a reused name, not deliberate impersonation by a
   local process that knows them (single-user trust model). A stale
