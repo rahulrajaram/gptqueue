@@ -51,6 +51,20 @@ async function retiredName(label: string): Promise<{ name: string; sid: string; 
   return { name, sid, plan: readyPlan };
 }
 
+/** A process that registered `name` and then stalled (timers stopped, liveness lapsed) while the name was retired. */
+async function stalledThenRetired(holder: RedisClient, name: string): Promise<{ sid: string; plan: ExactRetirementPlan }> {
+  const { session_id: sid } = await holder.register("both", name);
+  holder.stopBackgroundRefresh();
+  await settle(); // let the in-flight first lease renewal and beat land before they lapse
+  await redis.del(SESSION_KEYS.lease(sid), SESSION_KEYS.heartbeat(name));
+  const plan = (await planExactRetirement(redis, name))!;
+  const ready = await preflightExactRetirement(redis, plan);
+  expect(ready).toMatch(/^ready:/u);
+  const readyPlan = { ...plan, state: ready.slice(6) };
+  expect(await applyExactRetirement(redis, readyPlan)).toBe("applied");
+  return { sid, plan: readyPlan };
+}
+
 /** Every key a resume could write, as raw bytes, to prove a refusal wrote nothing. */
 const liveness = async (name: string, sid: string) => ({
   session: await redis.dumpBuffer(SESSION_KEYS.session(sid)),
@@ -89,21 +103,13 @@ describe("a retired name cannot be resumed", () => {
   it("a process that stalled through the retirement cannot revive it by heartbeat or lease refresh", async () => {
     const name = `retired-stalled-${Date.now()}`;
     const holder = client();
-    const { session_id: sid } = await holder.register("both", name);
-    // Stall: timers stop and the liveness keys lapse, so the retirement applies.
-    holder.stopBackgroundRefresh();
-    await settle(); // let the in-flight first lease renewal and beat land before they lapse
-    await redis.del(SESSION_KEYS.lease(sid), SESSION_KEYS.heartbeat(name));
-    const plan = (await planExactRetirement(redis, name))!;
-    const ready = await preflightExactRetirement(redis, plan);
-    expect(ready).toMatch(/^ready:/u);
-    const readyPlan = { ...plan, state: ready.slice(6) };
-    expect(await applyExactRetirement(redis, readyPlan)).toBe("applied");
+    const { sid, plan: readyPlan } = await stalledThenRetired(holder, name);
     const before = await liveness(name, sid);
 
     // The stalled process wakes: its heartbeat beat and lease renewal both run.
     (holder as unknown as { startHeartbeat(): void }).startHeartbeat();
     expect(await holder.sessions.refreshLease(sid)).toBe(false);
+    expect(await holder.sessions.pruneExpiredSessions(name)).toBe(0);
     holder.sessions.startLeaseRefresh(sid);
     await settle();
     expect(await liveness(name, sid)).toEqual(before);
@@ -112,6 +118,49 @@ describe("a retired name cannot be resumed", () => {
     holder.stopBackgroundRefresh();
     // Nothing moved, so the exact undo still holds.
     expect(await undoExactRetirement(redis, readyPlan)).toBe("restored");
+  });
+
+  it("refuses a cached ensureSession on a client that already holds the session", async () => {
+    const name = `retired-cached-${Date.now()}`;
+    const holder = client();
+    const { sid, plan } = await stalledThenRetired(holder, name);
+    expect(holder.sessionId).toBe(sid);
+    const before = await liveness(name, sid);
+    await expect(holder.ensureSession(sid)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED", details: { name } });
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+    // Restored: the same cached binding is accepted again.
+    await expect(holder.ensureSession(sid)).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ["closeCurrentSession (close_session, HTTP onclose)", (c: RedisClient) => c.closeCurrentSession()],
+    ["releaseOwnedRegistration (teardown, agy shutdown)", (c: RedisClient) => c.releaseOwnedRegistration()],
+  ] as const)("a stalled holder's %s keeps the retirement exactly undoable", async (_label, close) => {
+    const name = `retired-close-${Date.now()}`;
+    const holder = client();
+    const { sid, plan } = await stalledThenRetired(holder, name);
+    const before = await liveness(name, sid);
+    await close(holder);
+    expect(holder.registered).toBe(false);
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+    expect(await redis.hget(SESSION_KEYS.session(sid), "agent_name")).toBe(name);
+  });
+
+  it("refuses a stalled holder's rename away from the retired name, moving nothing", async () => {
+    const name = `retired-rename-${Date.now()}`;
+    const holder = client();
+    const { sid, plan } = await stalledThenRetired(holder, name);
+    const before = await liveness(name, sid);
+    const meta = await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name));
+    await expect(holder.register("both", `${name}-new`)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+    expect(await redis.hexists(SESSION_KEYS.registry, `${name}-new`)).toBe(0);
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name))).toEqual(meta);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
   });
 
   it("refuses a registered-shell runtime binding, and a lapsed one is not re-acquired", async () => {

@@ -71,8 +71,32 @@ redis.call('SADD', 'gptq:agent-sessions:' .. agent, ARGV[1])
 return 1
 `;
 
-/** Remove an agent's sessions whose lease has expired, atomically with respect to refresh. */
+/**
+ * Close one session: drop its record, lease and membership. When its name is
+ * explicitly retired (KEYS[3]) only the lease goes (none can exist then): the
+ * record and membership are in the retirement's undo snapshot and must stay.
+ * KEYS: 1 session, 2 lease, 3 retired marker of ARGV[2].
+ * ARGV: 1 sid, 2 the agent name the retired key was derived from.
+ * Returns 1 closed, -1 kept for a retirement, 0 gone, -2 renamed meanwhile.
+ */
+const CLOSE_SESSION_SCRIPT = `
+local agent = redis.call('HGET', KEYS[1], 'agent_name')
+if not agent then return 0 end
+if agent ~= ARGV[2] then return -2 end
+redis.call('DEL', KEYS[2])
+if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', 'gptq:agent-sessions:' .. agent, ARGV[1])
+return 1
+`;
+
+/**
+ * Remove an agent's sessions whose lease has expired, atomically with respect
+ * to refresh. A retired name (KEYS[2]) is left as is: its expired sessions are
+ * part of the retirement's undo snapshot.
+ */
 const PRUNE_EXPIRED_SCRIPT = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 local pruned = 0
 for _, sid in ipairs(redis.call('SMEMBERS', KEYS[1])) do
   if redis.call('EXISTS', 'gptq:lease:' .. sid) == 0 then
@@ -581,8 +605,9 @@ export class SessionStore {
   async pruneExpiredSessions(agentName: string): Promise<number> {
     return (await this.redis.eval(
       PRUNE_EXPIRED_SCRIPT,
-      1,
-      SESSION_KEYS.agentSessions(agentName)
+      2,
+      SESSION_KEYS.agentSessions(agentName),
+      SESSION_KEYS.retired(agentName)
     )) as number;
   }
 
@@ -611,27 +636,29 @@ export class SessionStore {
    * it is refreshing THIS session (RF2): closing another one, such as a
    * failed rename's temporary replacement, must not let the active
    * session's lease lapse.
+   *
+   * Closing a session whose name is explicitly retired ends only its lease:
+   * the record and membership stay so undo-retirement can restore them exactly.
    */
   async closeSession(sessionId: string): Promise<string | null> {
     if (this.refreshSessionId === sessionId) this.stopLeaseRefresh();
 
-    // Look up which agent this session belongs to
-    const agentName = await this.redis.hget(
-      SESSION_KEYS.session(sessionId),
-      "agent_name"
-    );
-    if (!agentName) return null;
-
-    // Delete the record first so a racing lease refresh cannot re-add the session
-    await this.redis.del(
-      SESSION_KEYS.session(sessionId),
-      SESSION_KEYS.lease(sessionId)
-    );
-
-    // Remove session from agent's set
-    await this.redis.srem(SESSION_KEYS.agentSessions(agentName), sessionId);
-
-    return agentName;
+    // The retired key is a hash of the name, derived here; one atomic script
+    // then deletes record, lease and membership together, so a racing lease
+    // refresh cannot re-add the session. A rename between the read and the
+    // script (-2) is re-read; it cannot repeat without another rename.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const agentName = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+      if (!agentName) return null;
+      const closed = await this.redis.eval(
+        CLOSE_SESSION_SCRIPT, 3,
+        SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId), SESSION_KEYS.retired(agentName),
+        sessionId, agentName,
+      );
+      if (closed === 0) return null;
+      if (closed !== -2) return agentName;
+    }
+    throw new Error(`Session ${sessionId} kept changing its agent name while closing`);
   }
 
   /** Get a session record by ID. */

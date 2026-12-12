@@ -83,6 +83,7 @@ describe("refusal taxonomy (core/adoption-refusal.ts)", () => {
     expect([...RUNTIME_ADOPTION_REFUSALS]).toEqual([
       [-1, "mapping_changed"], [-2, "registration_missing"], [-3, "source_session_invalid"],
       [-4, "source_ownership_conflict"], [-5, "target_occupied"], [-6, "source_busy"],
+      [-7, "name_retired"],
     ]);
     expect(parseGuardReply(-3, RUNTIME_ADOPTION_REFUSALS)).toEqual({ code: -3, reason: "source_session_invalid", signal: null, recheckAfterMs: null });
     expect(parseGuardReply([-5, "claims_index", 1_800_000_000_000], RUNTIME_ADOPTION_REFUSALS))
@@ -92,7 +93,7 @@ describe("refusal taxonomy (core/adoption-refusal.ts)", () => {
   });
 
   it("treats an unexpected reply as an infrastructure error, never a refusal", () => {
-    for (const reply of [0, -7, "OK", null, [-5, "not_a_signal"], ["-5", "heartbeat"]]) {
+    for (const reply of [0, -8, "OK", null, [-5, "not_a_signal"], ["-5", "heartbeat"]]) {
       const error = (() => { try { parseGuardReply(reply, RUNTIME_ADOPTION_REFUSALS); } catch (e) { return e; } return undefined; })();
       expect(error, JSON.stringify(reply)).toBeInstanceOf(Error);
       expect(error).not.toBeInstanceOf(AdoptionRefusedError);
@@ -102,7 +103,7 @@ describe("refusal taxonomy (core/adoption-refusal.ts)", () => {
   it("requires an operator only for refusals that cannot clear on their own", () => {
     const expected: Record<AdoptionRefusalReason, boolean> = {
       mapping_changed: true, registration_missing: true, source_session_invalid: true, source_ownership_conflict: true,
-      registration_changed: true, target_occupied: false, source_busy: false,
+      registration_changed: true, name_retired: true, target_occupied: false, source_busy: false,
     };
     for (const [reason, required] of Object.entries(expected)) expect(operatorActionRequired(reason as AdoptionRefusalReason), reason).toBe(required);
   });
@@ -186,6 +187,18 @@ describe("adoptIdentity refusals, end to end", () => {
     const s = await setup();
     await s.redis.set(SESSION_KEYS.wrapperClaim(s.source), "claimed");
     expect(await refusal(s)).toEqual({ code: -6, reason: "source_busy", signal: "wrapper_claim", recheckAfterMs: null });
+  });
+
+  it("-7 name_retired: a retired target is refused first, classified, and needs an operator", async () => {
+    const s = await setup();
+    await s.redis.set(SESSION_KEYS.retired(s.target), "{}");
+    await s.redis.set(SESSION_KEYS.heartbeat(s.target), "alive", "EX", 30); // would be -5 otherwise
+    expect(await refusal(s)).toEqual({ code: -7, reason: "name_retired", signal: null, recheckAfterMs: null });
+    expect(await s.redis.hget(SESSION_KEYS.session(s.client.sessionId!), "agent_name")).toBe(s.source);
+    const error = await rejection(restoreRuntimeMailbox(s.client, s.binding));
+    expect(error).toBeInstanceOf(RuntimeMailboxAdoptionRefused);
+    expect(error).toMatchObject({ reason: "name_retired", target: s.target, code: -7 });
+    expect(operatorActionRequired("name_retired")).toBe(true);
   });
 
   it("restoreRuntimeMailbox surfaces a refusal as RuntimeMailboxAdoptionRefused {reason, signal, target, code}", async () => {

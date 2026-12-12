@@ -361,10 +361,14 @@ A name retired with `gptqueue-doctor retire-mailbox` stays retired until
 `gptqueue-doctor undo-retirement` restores it. Until then nothing may make it
 live again, and every refusal writes nothing, so the undo still sees the
 exact state it saved: `register_agent`, a reconnect by `session_id` (also the
-borrowed reconnect a daemon or HTTP client makes), a continuity adoption onto
-the name, and a registered-shell runtime binding all fail with
-`AGENT_NAME_RETIRED`; a session's lease refresh and the name's heartbeat
-refresh are skipped. After the undo, a reconnect works again.
+borrowed reconnect a daemon or HTTP client makes, including one whose client
+already holds that session), a rename away from the retired name and a
+registered-shell runtime binding all fail with `AGENT_NAME_RETIRED`; a
+continuity adoption onto the name is refused with reason `name_retired`; a
+session's lease refresh and the name's heartbeat refresh are skipped. A process
+that stalled through the retirement may still close its session (close_session,
+disconnect, teardown): the agent goes offline, but the session record and its
+membership stay for the undo. After the undo, a reconnect works again.
 
 ### Inspecting parked mail
 

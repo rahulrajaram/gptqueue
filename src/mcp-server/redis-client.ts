@@ -140,7 +140,10 @@ redis.call('SET', KEYS[1], 'alive', 'EX', ARGV[1])
 return 1
 `;
 
-/** adoptIdentity reply when the target name is explicitly retired; refused before any write. */
+/**
+ * adoptIdentity reply when the target name is explicitly retired; refused
+ * before any write. Classified as "name_retired" (RUNTIME_ADOPTION_REFUSALS).
+ */
 const ADOPTION_TARGET_RETIRED = -7;
 
 export class RedisClient {
@@ -490,9 +493,6 @@ export class RedisClient {
       SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(this._sessionId)), SESSION_KEYS.retired(target), source, target, this._sessionId, expectedMapping, runtimeId ?? "",
       defaultRuntime, String(process.pid), process.cwd(), auditClaudeSession(defaultRuntime, process.env), sessionTag(this._sessionId),
       String(REGISTRATION_AUDIT_MAXLEN));
-    if (result === ADOPTION_TARGET_RETIRED) {
-      throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${target}' is explicitly retired.`, { name: target });
-    }
     // Throws a plain Error for an unexpected reply: infrastructure, never a refusal.
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
@@ -553,11 +553,19 @@ export class RedisClient {
   /** Refresh a cached address after this durable session was adopted by another transport. */
   async ensureSession(sessionId: string): Promise<void> {
     if (this._sessionId === sessionId && this._agentName) {
-      const name = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+      const held = this._agentName;
+      const [name, retired] = await Promise.all([
+        this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name"), this.sessionStore.isRetired(held)]);
       if (this._sessionId !== sessionId) {
         throw new GptQueueError("SESSION_UNAVAILABLE", "Connection changed session during the request.");
       }
-      if (name === this._agentName) return;
+      // A cached binding gets the same answer as a fresh reconnect.
+      if (name === held && retired) {
+        throw new GptQueueError("AGENT_NAME_RETIRED",
+          `Agent name '${held}' is explicitly retired. Restore it with gptqueue-doctor undo-retirement before resuming its session.`,
+          { name: held });
+      }
+      if (name === held) return;
     }
     await this.reconnectSession(sessionId);
   }
@@ -657,6 +665,13 @@ export class RedisClient {
       // unknown_recipient, claims on a permanently empty inbox). Refuse the
       // rename while any other live session holds it — nothing has changed
       // yet, so the old identity keeps serving untouched.
+      // A retired old name: the migration and old-name cleanup below would
+      // change records its undo snapshot covers. Refuse before anything moves;
+      // close_session (which keeps them) and then register the new name.
+      if (await this.sessionStore.isRetired(oldName!)) {
+        throw new GptQueueError("AGENT_NAME_RETIRED",
+          `Agent name '${oldName}' is explicitly retired; close this session, then register '${name}'.`, { name: oldName! });
+      }
       const coHolders = await this.sessionStore.liveSessionsExcept(oldName!, oldSessionId);
       if (coHolders.length > 0) {
         throw new GptQueueError("AGENT_NAME_SHARED",
@@ -937,14 +952,18 @@ export class RedisClient {
    * co-holder or a successor.
    */
   private async releaseHeartbeatIfLastHolder(name: string, sessionId: string): Promise<boolean> {
+    // A retired name's membership is in its undo snapshot, and it has no
+    // heartbeat to release: leave both alone.
     const deleted = await this.redis.eval(
-      "redis.call('SREM', KEYS[1], ARGV[1])\n" +
+      "if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end\n" +
+        "redis.call('SREM', KEYS[1], ARGV[1])\n" +
         "if redis.call('SCARD', KEYS[1]) > 0 then return 0 end\n" +
         "redis.call('DEL', KEYS[2])\n" +
         "return 1",
-      2,
+      3,
       SESSION_KEYS.agentSessions(name),
       SESSION_KEYS.heartbeat(name),
+      SESSION_KEYS.retired(name),
       sessionId
     );
     return Number(deleted) === 1;

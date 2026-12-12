@@ -9,6 +9,8 @@ import type { OccupancySignalName } from "./occupancy-guard.js";
 export type AdoptionRefusalReason =
   | "mapping_changed" | "registration_missing" | "source_session_invalid"
   | "source_ownership_conflict" | "target_occupied" | "source_busy"
+  /** Runtime path only: the target name is explicitly retired (core/exact-retirement.ts). */
+  | "name_retired"
   /** Operator path only: a registry entry no longer matches the plan's fingerprint. */
   | "registration_changed";
 
@@ -38,6 +40,7 @@ export type AdoptionRefusal = Readonly<{
 export const RUNTIME_ADOPTION_REFUSALS: ReadonlyMap<number, AdoptionRefusalReason> = new Map([
   [-1, "mapping_changed"], [-2, "registration_missing"], [-3, "source_session_invalid"],
   [-4, "source_ownership_conflict"], [-5, "target_occupied"], [-6, "source_busy"],
+  [-7, "name_retired"],
 ]);
 
 /** Operator path (applyContinuity) Lua return codes; unchanged numbering. */
@@ -94,6 +97,7 @@ export const operatorActionRequired = (reason: AdoptionRefusalReason): boolean =
     case "source_session_invalid":
     case "source_ownership_conflict":
     case "registration_changed":
+    case "name_retired":
       return true;
     default: {
       const unreachable: never = reason;
