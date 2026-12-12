@@ -117,6 +117,13 @@ Opt-in (`GPTQUEUE_DAEMON_URL`), the daemon owns Redis and agents run thin client
 that hold none. Proxied tools are the same tools, so **delivery semantics in
 §1-§9 are unchanged**. Operator-visible defaults worth knowing:
 
+- Scope: daemon mode covers the stdio MCP entry points only — `gptqueue-server`
+  and the Claude wrapper (`gptqueue-claude-mcp`). The agy clients and sentinel,
+  `gptqueue-turn-state` and the watchdog still connect to Redis directly.
+- The Claude wrapper's `get_agent_details` tool reads Redis locally, so it is
+  deliberately omitted in daemon mode (startup logs `adapter_tools_omitted`);
+  every proxied catalog tool is still available.
+
 - `GPTQUEUE_HTTP_DISCONNECT_GRACE_MS` (default **5000 ms**): when a connected
   client's accepted stream closes, the session stays alive this long so it can
   reconnect. After that the session closes — the agent goes **offline and its
