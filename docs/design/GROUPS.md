@@ -190,7 +190,7 @@ resolves is refused per member.
   and whether a name's rights transfer with an audited takeover. Depends on
   [IDENTITY.md](IDENTITY.md).
 - **Sender proof per message type** and **owned-reply continuity**: approved
-  2026-12-12 as ID-2 and ID-5, not yet implemented; see [IDENTITY.md](IDENTITY.md).
+  2026-12-12 as ID-2 and ID-5, now implemented; see [IDENTITY.md](IDENTITY.md).
 - Delegating writes to a designated owner session after G1, and self-leave.
 - Draft bounds (64 members, 32 sender entries).
 - Follow-ons: shared team inbox (F3), quorum or first-claim group tasks,

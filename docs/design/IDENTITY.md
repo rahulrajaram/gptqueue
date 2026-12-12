@@ -2,8 +2,9 @@
 
 **Status:** design reference. Decisions S1, G1, G2, R1, R2, D2 and D3 are
 **Decided (2026-12-05)**. Credential, authorization-model and held-name choices
-are *Proposed*. The LAN credential scheme is *Deferred* by S1. Nothing here is
-implemented, and no credential material exists.
+are *Proposed*. The LAN credential scheme is *Deferred* by S1. The loopback
+hardening items ID-2 and ID-5 (approved 2026-12-12) are **implemented**; nothing
+else here is implemented, and no credential material exists.
 
 ## Baseline in 0.1.1
 
@@ -133,30 +134,37 @@ A machine running three agents presents one certificate and holds three tokens.
 Liveness stays a same-host fact; across hosts, token expiry is the only proxy,
 which is why short TTLs are not optional.
 
-## Loopback hardening (approved 2026-12-12, not yet implemented)
+## Loopback hardening (approved 2026-12-12, implemented)
 
 These apply to loopback under S1, independent of LAN credentials.
 
-- **ID-2: sender proof must cover every waking class.** In 0.1.1 the push
-  scripts (`src/mcp-server/lua/bounded-push.lua`,
-  `bounded-push-idempotent.lua`) perform no per-push session proof; the sender
-  binding is enforced in the tool layer. The per-push proof under development
-  (session `agent_name`, lease, session-set membership and registry presence,
-  re-read atomically in the push script) is gated on `type == task` only.
-  Approved: extend it to `result` and `error`, so a reply cannot be forged
-  under another name; proof for quiet classes (`status`, `ping`) is optional
-  hardening. Allowlists on non-`task` types inherit the weaker assurance until
-  this lands.
-- **ID-5: owned replies must check the replier's registration continuity.**
-  The task ledger (`src/core/task-ledger.ts`, keys `gptq:task-ledger:<id>`)
-  ships today; the in-development `to_registration_value` field records the
-  replier's registration when the task was sent, but the push path does not
-  compare it with the registry's current value. If the replier's name is taken
-  over, the new holder's `result` is still treated as owned: it wakes the
-  requester and settles the request. Approved 2026-12-12: the push path
-  refuses a reply whose ledgered `to_registration_value` does not match the
-  current registration of the task's recipient (the replier); nothing is
-  written and the request is not settled. Only the exact refusal code is open.
+- **ID-2: sender proof covers every message type. Status: implemented.**
+  The push scripts (`src/mcp-server/lua/bounded-push.lua`,
+  `bounded-push-idempotent.lua`) recheck a presented session's binding to the
+  sender name (session `agent_name`, lease, session-set membership, registry
+  presence, and any presented runtime mapping) atomically with the queue
+  write, for every type (`task`, `result`, `error`, `status`, `ping`), not
+  only `task`; the quiet classes were included because the check is free.
+  Every tool send presents its session (`send_message` via
+  `RedisClient.sendMessageWithOutcome` / `sendMessageIdempotent`). A failure
+  writes nothing and answers `SESSION_UNAVAILABLE`. Intentional exemptions, which present no session:
+  the watchdog (`sendIdempotent`/`sendWatchdogTask` as `gptqueue-system`), the
+  dead-letter notice (composed from the idempotent script, as
+  `gptqueue-system`, which no session can register), direct `MailboxStore`
+  callers, and `RedisClient.sendMessage` (an in-process injection API with no
+  tool caller, used by test fixtures). In-process code already holds Redis, so
+  these are not a trust boundary. The late-reply script already proved the
+  session.
+- **ID-5: owned replies check the replier's registration continuity.
+  Status: implemented.** When a `result`/`error` names an `in_reply_to` whose
+  ledger has `to == sender` and a `to_registration_value`, the push scripts
+  compare it with the registry's current value for the sender. On mismatch
+  they refuse with `RECIPIENT_REGISTRATION_CHANGED`: nothing is written (no
+  queue entry, inbox event, dedupe record or answered marker), so the request
+  is not settled. The one continuation accepted is the late-reply rule
+  (`late-correlated-reply.lua`): the replier presents the same verified native
+  runtime mapping the ledger recorded (`to_runtime_mapping_key/value`) and
+  holds its current runtime proof. Ledgers without the field are not checked.
 
 ## Other open questions
 
