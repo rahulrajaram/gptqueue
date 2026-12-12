@@ -16,6 +16,7 @@ Browse the [documentation site](https://rahulrajaram.github.io/gptqueue/) or the
 
 - [Quickstart](docs/QUICKSTART.md) for installation and your first acknowledged task.
 - [Operating rules](docs/OPERATING_RULES.md) for delivery guarantees, acknowledgements, and recovery.
+- [Setup, ownership and lifecycle](docs/OWNERSHIP-AND-LIFECYCLE.md) for deployment shapes, who owns a registration, and how sessions expire.
 
 ## Architecture
 
@@ -205,6 +206,28 @@ Tool responses retain their legacy text JSON and also expose normalized
 
 Health check: `GET /health` returns `{"status":"ok","sessions":N}`.
 
+### Daemon mode (thin clients, one Redis client)
+
+Opt-in, selected with one environment variable — no new CLI flag:
+
+```bash
+# a daemon owns Redis (loopback by default)
+node /path/to/gptqueue/dist/transports/http.js --port 3001
+
+# each agent then runs a thin client that holds NO Redis connection
+GPTQUEUE_DAEMON_URL=http://127.0.0.1:3001/mcp GPTQ_AGENT_NAME=alice \
+  node /path/to/gptqueue/dist/mcp-server/index.js
+```
+
+The thin client proxies the daemon's MCP tools and refuses a daemon whose tool
+catalog differs from its own. The URL must be loopback (`http:`/`https:` only,
+redirects refused); an unreachable daemon is a clear startup failure and never
+falls back to a direct Redis connection. Liveness is the client's standing
+stream: a lost stream expires the session after a grace period, while a quiet
+client keeps it. See
+[Setup, ownership and lifecycle](docs/OWNERSHIP-AND-LIFECYCLE.md) and the
+[daemon design record](docs/DAEMON-SLICE-1.md).
+
 ### Wake launch allowlist (PROVISIONAL)
 
 When a durable `wake_if_offline` actor is woken, the server spawns the
@@ -350,6 +373,8 @@ Optionally add the hook script to `~/.claude/settings.json` for automatic startu
 | `GPTQUEUE_HTTP_SOCKET` | _(none)_ | Listen on this Unix socket path instead of TCP (opt-in) |
 | `GPTQUEUE_HTTP_IDLE_TIMEOUT_MS` | `3600000` (1 hour) | Close an HTTP MCP session after this long with no open request (an open SSE stream counts as open); the client gets `404` and re-initializes. `0` disables |
 | `GPTQUEUE_HTTP_MAX_SESSIONS` | `256` | Maximum concurrent HTTP MCP sessions; further `initialize` requests get `503` |
+| `GPTQUEUE_HTTP_DISCONNECT_GRACE_MS` | `5000` | Daemon mode: how long a session whose accepted standing stream closed may take to reconnect before it is closed (agent offline, name freed, mailbox kept). `0` disables the disconnect sweep, leaving only the idle timeout |
+| `GPTQUEUE_DAEMON_URL` | _(none)_ | Opt-in daemon mode: the daemon's loopback MCP endpoint (e.g. `http://127.0.0.1:3001/mcp`). The thin client then holds no Redis connection. Unset means the direct-Redis behaviour |
 | `GPTQ_AGENT_NAME` | _(none)_ | Pre-register with this agent name on startup (stdio only) |
 | `GPTQ_QUEUE_BOUND` | `10` | Inbox `max_size`: the ordinary-send quota for each class of mail (see [docs/QUEUE-CAPACITY.md](docs/QUEUE-CAPACITY.md)) |
 | `AGENT_ATTRIBUTION_CALLER` | `gptqueue-pty` | Attribution for PTY-wrapped child CLI processes |

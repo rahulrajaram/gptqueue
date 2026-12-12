@@ -111,6 +111,36 @@ explicit inventory.
 | wake lease | 60 | offline-activation window |
 | claim TTL default | 300 | per-claim lease, max 3600 |
 
+## 9a. Daemon mode changes WHERE Redis lives, not what delivery means
+
+Opt-in (`GPTQUEUE_DAEMON_URL`), the daemon owns Redis and agents run thin clients
+that hold none. Proxied tools are the same tools, so **delivery semantics in
+§1-§9 are unchanged**. Operator-visible defaults worth knowing:
+
+- `GPTQUEUE_HTTP_DISCONNECT_GRACE_MS` (default **5000 ms**): when a connected
+  client's accepted stream closes, the session stays alive this long so it can
+  reconnect. After that the session closes — the agent goes **offline and its
+  NAME becomes free**, so a sleeping laptop or a dropped SSH session can lose the
+  name to another session within about five seconds (expect this, not an
+  `AGENT_NAME_HELD` mystery). `0` disables that sweep; a session whose accepted
+  stream has closed is then closed only by `GPTQUEUE_HTTP_IDLE_TIMEOUT_MS`
+  (default 1 h), the same idle rule that already applies to a client that never
+  opened a stream.
+- `receive_message` with `timeout: 0` means "wait until a message arrives" and
+  holds a request on the daemon indefinitely; size the daemon for the polls you
+  expect. Cancelling the call releases it; cancelling **while it is still waiting**
+  touches no message, but a cancel that races an arriving message can lose that
+  message (the pop is destructive and at-most-once — use `claim_tasks` for the
+  at-least-once path).
+- A daemon restart under a live thin client surfaces `DAEMON_SESSION_EXPIRED`:
+  restart `gptqueue-server`. The call is deliberately not replayed (its outcome
+  is unknown).
+- Before pointing agents at a daemon, confirm it is the one you started (its
+  startup banner or `/health`); the client's catalog check catches build skew,
+  not an impostor.
+
+Full detail: [OWNERSHIP-AND-LIFECYCLE.md](OWNERSHIP-AND-LIFECYCLE.md).
+
 ## 10. Testing etiquette
 
 The live server uses the production Redis (TCP `127.0.0.1:6379`, db0). Tests
@@ -159,20 +189,36 @@ that socket and database, and deletes only `gptq:*` keys (never FLUSHDB).
 Each run has its own Redis instance and socket, and the integration HTTP
 server binds an OS-assigned loopback port (`--port 0`; the bound port is read
 from its startup line), so worktrees can run their tests at the same time.
-Two limits remain. Concurrent runs in ONE checkout share its `dist/` build
-output, so let one build finish before starting the next. Some opt-in
-acceptance helpers reserve a free port before spawning a server, which can race
-with another process taking that port.
+Two limits remain. Builders in ONE checkout serialize around its shared
+`dist/`, but suites can still read that directory while another run rebuilds
+it; avoid overlapping test runs in one checkout. Some opt-in acceptance
+helpers reserve a free port before spawning a server, which can race with
+another process taking that port.
+
+Some test paths need `python3` on `PATH`. It is not Python tooling for its own
+sake; two existing mechanisms use it as a stand-in process:
+
+- **Build lock:** a test run that needs a build goes through
+  `scripts/lib/ensure-test-build.mjs`, which serializes builders with
+  `python3 -c "import fcntl; fcntl.flock(3, fcntl.LOCK_EX)"`. Without `python3`
+  the build step fails with an explicit "Could not start the Python fcntl lock
+  helper" error instead of silently rebuilding per worker.
+- **Stale-instance reaping:** `tests/private-test-redis.test.ts` spawns a
+  `python3` stand-in with `argv0: "redis-server"` to impersonate a fake Redis
+  process (it handles SIGTERM via `os.execvp`). That test cannot run without it.
+
+A cold checkout therefore needs `python3` available before running the suite.
 
 ### Running tests
 
 ```sh
-export TMPDIR=/path/to/short/disk-backed/tmp   # optional; keep it short
+export TMPDIR=/path/to/short/disk-backed/tmp   # optional; writable, outside Git worktrees
 node node_modules/vitest/vitest.mjs run tests/<file>.test.ts
 ```
 
-There is no Redis URL to pass. The socket path must fit in 107 bytes, so keep
-`TMPDIR` short; startup fails clearly otherwise.
+There is no Redis URL to pass. The longest nested Redis socket path must fit in
+107 bytes, so use a short writable `TMPDIR` that resolves outside Git
+worktrees; Vitest checks both conditions before starting Redis.
 
 Overrides:
 
@@ -222,3 +268,12 @@ Sharing is opt-in: pass `shared: true` on every registrant (a shared holder
 never admits a non-shared claimant, or the reverse), or set
 `GPTQ_AGENT_SHARED=1` as the default for processes that cannot pass the
 flag. Reconnecting by `session_id` is unaffected.
+
+### Bounded offline reaper sweep
+
+Use `reap-offline --dry-run --limit N --json`, then `--apply` once the report is
+acceptable. A dry run writes nothing; a refused batch exits 4 with
+`report.refused` and nothing written, so resolve the refusal and run it again.
+The report's `remaining` count covers names still awaiting state checks. There is
+no cursor or pagination option: each run scans from the beginning, so repeated
+runs reconsider earlier names and newly eligible registrations.

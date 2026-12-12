@@ -19,6 +19,7 @@ import {
   type SeatTenure,
 } from "../../src/agent-tracking/index.js";
 import { SHELL_TOOL_NAMES } from "../../src/registered-shell/tool-names.js";
+import { TOOL_CATALOG } from "../../src/transports/setup-tools.js";
 import { holder, seat } from "./fixtures.js";
 import golden from "./session-start-golden.json";
 
@@ -37,7 +38,12 @@ const TOOL_SITES_BASELINE: Record<string, number> = {
   "src/registered-shell/pi-extension.ts": 2,
   "src/registered-shell/runtime-tools.ts": 9,
   "src/registered-shell/worker-shell.ts": 1,
-  "src/transports/setup-tools.ts": 19,
+  // setup-tools.ts registers the 19 tools from TOOL_CATALOG through ONE helper.
+  // The count below is that helper's two permitted call sites (`server.tool(`
+  // and `server.registerTool(`), NOT the catalog size: a direct registration
+  // added anywhere in this file still trips the guard. The catalog's own size
+  // and name uniqueness are asserted separately.
+  "src/transports/setup-tools.ts": 2,
 };
 // Since f4a22d0 the additions are claim-protocol tools (acknowledge_messages,
 // list_my_claims, claim_details, release_claim), the sidecar's caller-bound
@@ -54,6 +60,13 @@ describe("AT12 overhead non-regression", () => {
         .filter(([, count]) => count > 0)
     );
     expect(sites).toEqual(TOOL_SITES_BASELINE);
+  });
+
+  it("keeps the shared tool catalog at its 19 model-visible tools", () => {
+    // The setup-tools.ts half of the non-regression guard: a 20th tool added to
+    // TOOL_CATALOG (and therefore exposed on every transport) trips this.
+    expect(TOOL_CATALOG).toHaveLength(19);
+    expect(new Set(TOOL_CATALOG.map((t) => t.name)).size, "tool names are unique").toBe(19);
   });
 
   it("keeps the registered-shell tool catalog unchanged", () => {

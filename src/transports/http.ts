@@ -8,7 +8,13 @@
  * This replaces the need for supergateway or other stdio bridges.
  *
  * Usage:
- *   node dist/transports/http.js [--port 3001]
+ *   gptqueue-http [--port <port>]
+ *   gptqueue-http --help | -h | --version
+ *
+ * `--help` / `-h` and `--version` are answered and the process exits 0 before
+ * any listener binds or any Redis connection is made, so they are safe to run
+ * without Redis or a free port. Argument handling is otherwise unchanged:
+ * every other argument is ignored exactly as before. See ./http-args.ts.
  */
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -19,21 +25,33 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { RedisClient } from "../mcp-server/redis-client.js";
 import { GPTQUEUE_INSTRUCTIONS, registerTools } from "./setup-tools.js";
 import { VERSION } from "../version.js";
+import { HTTP_USAGE, parseHttpArgs } from "./http-args.js";
 import { sessionTag as sessionLogTag } from "../core/session-tag.js";
+import { createServerIdentityChannel } from "../mcp-server/identity-channel.js";
+import { observeResponseCommit, SessionActivityTracker } from "./session-activity.js";
 
 /** A session id is a bearer credential: logs carry only a short, non-reversible tag. */
 export { sessionLogTag };
 
-const DEFAULT_PORT = 3001;
-
-function parsePort(): number {
-  const idx = process.argv.indexOf("--port");
-  const portArg = idx !== -1 ? process.argv[idx + 1] : undefined;
-  if (portArg) {
-    const p = parseInt(portArg, 10);
-    if (!isNaN(p)) return p;
+/**
+ * Resolve the command line: print help/version (exit 0) or return the run
+ * config. Runs before any environment variable is consulted or a listener
+ * binds, so help and version need no Redis and no free port.
+ */
+function resolveArgs(
+  argv: readonly string[],
+  envPort: string | undefined
+): { kind: "run"; port: number } | never {
+  const parsed = parseHttpArgs(argv, envPort);
+  if (parsed.kind === "help") {
+    process.stdout.write(HTTP_USAGE);
+    process.exit(0);
   }
-  return parseInt(process.env.GPTQ_HTTP_PORT || String(DEFAULT_PORT), 10);
+  if (parsed.kind === "version") {
+    process.stdout.write(`${VERSION}\n`);
+    process.exit(0);
+  }
+  return parsed;
 }
 
 // ---------------------------------------------------------------------------
@@ -44,7 +62,7 @@ function parsePort(): number {
 // configured; otherwise the server REFUSES to start, because exposing an
 // unauthenticated MCP surface to every reachable host is unsafe.
 // ---------------------------------------------------------------------------
-const port = parsePort();
+const { port } = resolveArgs(process.argv.slice(2), process.env.GPTQ_HTTP_PORT);
 
 /** Host to bind. Defaults to loopback unless GPTQUEUE_HOST is provided. */
 function resolveHost(): string {
@@ -142,33 +160,60 @@ const envInt = (name: string, fallback: number): number => {
 };
 const idleTimeoutMs = envInt("GPTQUEUE_HTTP_IDLE_TIMEOUT_MS", 60 * 60 * 1000);
 const maxSessions = envInt("GPTQUEUE_HTTP_MAX_SESSIONS", 256);
-const activity = new Map<string, { lastSeen: number; open: number }>();
 
-/** Mark a request on a session open until its response closes. */
-function trackRequest(sessionId: string, res: { on(event: "close", cb: () => void): unknown }): void {
-  const entry = activity.get(sessionId) ?? { lastSeen: Date.now(), open: 0 };
-  entry.open += 1;
-  entry.lastSeen = Date.now();
-  activity.set(sessionId, entry);
-  res.on("close", () => {
-    entry.open -= 1;
-    entry.lastSeen = Date.now();
-  });
+// ---------------------------------------------------------------------------
+// Connection-aware session liveness (daemon mode, D2)
+//
+// A thin client keeps a standing SSE stream open on GET /mcp for the whole
+// life of its session (the MCP SDK client opens it on connect and reconnects
+// it if it drops). That stream is the client's liveness signal: it costs the
+// client no timer, and its absence is observable here. A session is
+// "connected" while its stream is open. When the stream closes and no request
+// is in flight, the session has GPTQUEUE_HTTP_DISCONNECT_GRACE_MS to reconnect
+// before it is closed -- which shuts down its RedisClient and so stops the
+// heartbeat and lease refresh: the agent goes OFFLINE and its name is freed.
+//
+// A quiet but live client keeps its stream open and is never touched. A client
+// that dies abruptly (SIGKILL, OOM) loses its stream and expires within the
+// grace period. Sessions that never open a stream (plain HTTP clients that
+// only POST) are unaffected here and keep the idle-timeout behaviour below.
+// ---------------------------------------------------------------------------
+const disconnectGraceMs = envInt("GPTQUEUE_HTTP_DISCONNECT_GRACE_MS", 5_000);
+
+/**
+ * Per-session liveness state lives in ./session-activity.ts, where the rules are
+ * unit-tested without sockets or timers.
+ *
+ * Liveness has already settled (D2): the daemon tracks each connected client
+ * session and expires disconnected ones. A thin client keeps one standing SSE
+ * stream open; that accepted stream is its liveness. A session whose accepted
+ * stream closes has GPTQUEUE_HTTP_DISCONNECT_GRACE_MS (default 5000; 0 DISABLES
+ * the disconnect sweep) to reconnect before it is closed, which shuts down its
+ * RedisClient and so stops the heartbeat and lease refresh: the agent goes
+ * offline and its name is freed. A quiet but live client keeps its stream open
+ * and is never touched. A client that never opens a stream (a plain POST-only
+ * HTTP client) is not treated as disconnected; it keeps the idle timeout.
+ */
+const activity = new SessionActivityTracker();
+
+/** Close a session and release everything it holds (its RedisClient included). */
+function expireSession(sid: string, reason: string): void {
+  const transport = transports.get(sid);
+  activity.forget(sid);
+  if (!transport) return;
+  console.log(`[gptqueue-http] closing ${reason} session ${sessionLogTag(sid)}`);
+  transport.close().catch(() => {});
+}
+
+if (disconnectGraceMs > 0) {
+  setInterval(() => {
+    for (const sid of activity.disconnectedPast(Date.now(), disconnectGraceMs)) expireSession(sid, "disconnected");
+  }, Math.min(Math.max(Math.floor(disconnectGraceMs / 2), 250), 2_000)).unref();
 }
 
 if (idleTimeoutMs > 0) {
   setInterval(() => {
-    const cutoff = Date.now() - idleTimeoutMs;
-    for (const [sid, entry] of activity) {
-      const transport = transports.get(sid);
-      if (!transport) {
-        activity.delete(sid);
-      } else if (entry.open === 0 && entry.lastSeen < cutoff) {
-        activity.delete(sid);
-        console.log(`[gptqueue-http] closing idle session ${sessionLogTag(sid)}`);
-        transport.close().catch(() => {});
-      }
-    }
+    for (const sid of activity.idlePast(Date.now(), idleTimeoutMs)) expireSession(sid, "idle");
   }, Math.min(Math.max(Math.floor(idleTimeoutMs / 2), 250), 60_000)).unref();
 }
 
@@ -180,6 +225,17 @@ function createSessionServer(): { server: McpServer; redisClient: RedisClient } 
     version: VERSION,
   }, { instructions: GPTQUEUE_INSTRUCTIONS });
   registerTools(server, redisClient);
+  // Relay THIS session's real identity transitions to the client that owns it.
+  // The signal is RedisClient.onIdentityChange, so it covers register, a rebind
+  // (reconnectSession/ensureSession), adoption, close and unregister -- not
+  // guessed tool-result fields. Opt-in: the client subscribes, and only its own
+  // name/session id is ever sent. No tool and no tool-result shape is involved,
+  // so nothing internal can leak into a public result.
+  const channel = createServerIdentityChannel(server.server as never, () => ({
+    name: redisClient.agentName,
+    session_id: redisClient.sessionId,
+  }));
+  redisClient.onIdentityChange((name, sessionId) => channel.sendIdentity({ name, session_id: sessionId }));
   return { server, redisClient };
 }
 
@@ -190,7 +246,7 @@ app.post("/mcp", async (req, res) => {
   const existing = sessionId ? transports.get(sessionId) : undefined;
   if (sessionId && existing) {
     // Existing session
-    trackRequest(sessionId, res);
+    activity.trackRequest(sessionId, res, Date.now());
     await existing.handleRequest(req, res, req.body);
     return;
   }
@@ -212,15 +268,26 @@ app.post("/mcp", async (req, res) => {
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {
         transports.set(sid, transport);
-        activity.set(sid, { lastSeen: Date.now(), open: 0 });
+        activity.ensureSession(sid, Date.now());
       },
     });
 
     transport.onclose = () => {
       const sid = transport.sessionId;
       if (sid) transports.delete(sid);
-      if (sid) activity.delete(sid);
-      redisClient.shutdown().catch(() => {});
+      if (sid) activity.forget(sid);
+      // Release this session's agent identity BEFORE hanging up. shutdown()
+      // alone only stops the heartbeat/lease refreshers and leaves the keys to
+      // expire on their own TTL (HEARTBEAT_TTL, 30 s), during which the agent
+      // still reads as online and its name stays held (AGENT_NAME_HELD).
+      //
+      // Scoped to OWNERSHIP: reconnectSession can load a caller-supplied session
+      // id, so `registered` being true does not mean this connection created the
+      // registration. releaseOwnedRegistration closes only what this connection
+      // registered or adopted (freeing the name, keeping the mailbox) and leaves
+      // a borrowed or rotated-successor registration for its real owner.
+      const release = redisClient.releaseOwnedRegistration().catch(() => null);
+      release.finally(() => redisClient.shutdown().catch(() => {}));
     };
 
     await server.connect(transport);
@@ -243,7 +310,8 @@ app.post("/mcp", async (req, res) => {
   });
 });
 
-// GET /mcp -- SSE stream for server-initiated messages
+// GET /mcp -- SSE stream for server-initiated messages. For a thin client this
+// is its standing liveness stream (see "Connection-aware session liveness").
 app.get("/mcp", async (req, res) => {
   const sessionId = req.headers["mcp-session-id"] as string | undefined;
   const transport = sessionId ? transports.get(sessionId) : undefined;
@@ -251,8 +319,13 @@ app.get("/mcp", async (req, res) => {
     res.status(404).json({ error: "Session not found" });
     return;
   }
-  trackRequest(sessionId, res);
-  await transport.handleRequest(req, res);
+  const attempt = activity.attemptStream(sessionId, res, Date.now());
+  // Acceptance is observed at header commit, not polled: a streaming response
+  // must write its headers, so no sample can be missed however long it takes.
+  observeResponseCommit(res as unknown as Record<string, unknown>, () =>
+    attempt.acceptIfStreaming(String(res.getHeader("content-type") ?? ""), res.writableEnded === true));
+  const handled = transport.handleRequest(req, res);
+  await handled;
 });
 
 // DELETE /mcp -- close session

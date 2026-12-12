@@ -30,6 +30,38 @@ import { GptQueueError } from "./errors.js";
  *       11 inbox events, 12 inbox trace
  * ARGV: 1 agent name, 2 session id ('' when there is none)
  */
+/**
+ * Bounded retry for the FINAL teardown release (record lookup and close). The
+ * transport's onclose calls `releaseOwnedRegistration()` once and then shuts
+ * down, so a single transient
+ * failure there would strand the session record and its membership with nobody
+ * left to release them — retention alone cannot help that caller. Each entry gets at
+ * most three record-lookup attempts and three close attempts, each with two 50 ms
+ * delays. Redis operation time is additional.
+ */
+const TEARDOWN_RELEASE_ATTEMPTS = 3;
+const TEARDOWN_RELEASE_RETRY_MS = 50;
+
+/**
+ * Run `action` up to `attempts` times (at least once), pausing between tries.
+ * Resolves to the value on success, or `{ ok: false }` once every attempt failed;
+ * never rejects, so callers decide what a total failure means.
+ */
+async function withBoundedRetry<T>(
+  attempts: number,
+  action: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const limit = Math.max(1, attempts);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return { ok: true, value: await action() };
+    } catch {
+      if (attempt >= limit) return { ok: false };
+      await new Promise((resolve) => setTimeout(resolve, TEARDOWN_RELEASE_RETRY_MS));
+    }
+  }
+}
+
 const UNREGISTER_SCRIPT = `
 ${purgeActorClaimsLua}
 if ARGV[2] ~= '' then
@@ -95,6 +127,33 @@ export class RedisClient {
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private _agentName: string | null;
   private _sessionId: string | null = null;
+  /**
+   * How this connection came to hold its CURRENT registration: "owned" when it
+   * created it (or was granted it by a fenced adoption), "borrowed" when it
+   * resumed an existing session by id, null when it holds none. `registered`
+   * cannot answer this, because resuming also sets a name and id.
+   */
+  private _ownership: "owned" | "borrowed" | null = null;
+  /** The registration this connection OWNS, scoped independently of the current identity. */
+  private _ownedRegistration: Readonly<{ name: string; sessionId: string }> | null = null;
+  /**
+   * Owned registrations this connection still has to release but no longer holds.
+   *
+   * Two ways in, and the point is the same in both: an owned registration that is
+   * no longer current must never be dropped from tracking, because nothing else
+   * owns it — its session record and membership would persist and teardown could
+   * never free the name.
+   *
+   * 1. A same-name re-registration keeps the earlier session by established
+   *    contract, so it stays alive until this connection releases it.
+   * 2. Releasing a superseded registration failed transiently, so the entry is
+   *    retained and retried at teardown instead of being forgotten.
+   *
+   * Always released NON-destructively (close: session and lease end, registry entry
+   * and mailbox kept). An unregister closes them first and then deletes the name's
+   * records ONCE — never per entry, since retained ids share that one mailbox.
+   */
+  private _retainedOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
   private readonly custodyStore: CustodyStore;
@@ -155,6 +214,11 @@ export class RedisClient {
 
   get registered(): boolean {
     return this._agentName !== null;
+  }
+
+  /** True only when this connection owns the registration it currently holds. */
+  get ownsRegistration(): boolean {
+    return this._ownership === "owned" && this._ownedRegistration !== null;
   }
 
   constructor(agentName: string | null, redisUrl?: string) {
@@ -301,6 +365,17 @@ export class RedisClient {
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
     this._agentName = target;
+    // A fenced continuity adoption transfers the SOURCE registration — this same
+    // session — to `target`, so teardown may release it (docs say so). Any OTHER
+    // registration this connection owned beforehand is NOT the one transferred:
+    // release it non-destructively (or retain it for teardown if that fails) so it
+    // is never dropped from tracking with no owner left to free its name.
+    const previousOwned = this._ownedRegistration;
+    if (this._sessionId) {
+      this._ownership = "owned";
+      this._ownedRegistration = Object.freeze({ name: target, sessionId: this._sessionId });
+      if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
+    }
     this.startHeartbeat();
     this.notifyIdentity();
   }
@@ -356,6 +431,9 @@ export class RedisClient {
 
     this._sessionId = sessionId;
     this._agentName = session.agent_name;
+    // Resumed, not created: teardown must never close it. Any registration this
+    // connection already owns stays tracked separately.
+    this._ownership = "borrowed";
 
     // Refresh the lease to prove we're alive
     this.sessionStore.startLeaseRefresh(sessionId);
@@ -494,8 +572,31 @@ export class RedisClient {
         .catch(() => {});
     }
 
+    // A registration this connection owned BEFORE this call must not be dropped
+    // from tracking. Only the registration being renamed is carried forward by
+    // the rename above; anything else (owned A, then borrow B, then register C)
+    // is released non-destructively so teardown cannot leak it.
+    const previousOwned = this._ownedRegistration;
+    const renamedOwned = renaming && previousOwned !== null
+      && previousOwned.name === oldName && previousOwned.sessionId === oldSessionId;
+
     this._agentName = name;
     this._sessionId = session.session_id;
+    // This connection created the registration: it owns it.
+    this._ownership = "owned";
+    this._ownedRegistration = Object.freeze({ name, sessionId: session.session_id });
+
+    if (previousOwned !== null && !renamedOwned) {
+      if (previousOwned.name === name) {
+        // Same name: the earlier session stays alive (established contract) AND is
+        // tracked, so teardown, an explicit close or an unregister releases it.
+        this.retainForRelease(previousOwned);
+      } else {
+        // A different superseded name is released at once, non-destructively (and
+        // retained for teardown if that release fails).
+        await this.releaseIfSuperseded(previousOwned);
+      }
+    }
 
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
@@ -560,36 +661,116 @@ export class RedisClient {
     this.heartbeatTimer = setInterval(beat, HEARTBEAT_INTERVAL * 1000);
   }
 
-  /** Close the current session but preserve the mailbox and registry entry. */
-  async closeCurrentSession(): Promise<string> {
-    const name = this.requireRegistered();
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = null;
-    this.sessionStore.stopLeaseRefresh();
-
-    if (this._sessionId) {
-      await this.sessionStore.closeSession(this._sessionId);
+  /**
+   * End one registration's session and drop its heartbeat, KEEPING its registry
+   * entry and mailbox: the non-destructive close applied to a specific identity.
+   */
+  private async closeRegistration(name: string, sessionId: string | null): Promise<void> {
+    if (sessionId === null) {
+      // Without a session id nothing proves this connection still holds the
+      // name, so its heartbeat is left to its owner (and expires on its own TTL)
+      // rather than deleted out from under another registration.
+      return;
     }
-
-    // Remove heartbeat but keep registry and mailbox
-    await this.redis.del(SESSION_KEYS.heartbeat(name));
-
-    this._agentName = null;
-    this._sessionId = null;
-    this.notifyIdentity();
-    return name;
+    // Delete the heartbeat FIRST, while membership still proves ownership, and in
+    // ONE atomic step so a rotation cannot slip between check and delete. After a
+    // rotation (another owner resumed or re-registered this name) the heartbeat
+    // belongs to that owner; deleting it would take a live agent offline.
+    await this.releaseHeartbeatIfLastHolder(name, sessionId);
+    await this.sessionStore.closeSession(sessionId);
   }
 
-  /** Full unregister: close session AND delete the mailbox (destructive). */
-  async unregister(): Promise<void> {
-    const name = this.requireRegistered();
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = null;
-    this.sessionStore.stopLeaseRefresh();
+  /**
+   * Release the owned registrations this connection no longer holds.
+   *
+   * Fenced: a session is released only while its record still names the agent we
+   * tracked it under, so a recycled or handed-over session id is left alone. Only
+   * this connection's own retained ids are touched, so a borrowed session or a
+   * successor is never disturbed.
+   *
+   * Non-destructive ONLY: each entry's session and lease end and its membership
+   * is removed, while the name's registry entry and mailbox stay. Retained ids
+   * share ONE name-keyed registry/mailbox, so a destructive caller (unregister)
+   * runs this first and then deletes those name records exactly once — deleting
+   * per entry could race a mailbox recreated between the deletes.
+   *
+   * An entry is dropped only when its record is GONE or no longer ours. A
+   * transient failure — of the record lookup or of the close — is retried up to
+   * `attempts` times and then re-retains it: dropping it there would leave an
+   * owned registration with no owner to release it — the leak this mechanism
+   * exists to prevent.
+   */
+  private async releaseRetained(attempts = 1): Promise<void> {
+    const retained = this._retainedOwned.splice(0);
+    for (const entry of retained) {
+      const lookup = await withBoundedRetry(attempts, () => this.sessionStore.getSession(entry.sessionId));
+      if (!lookup.ok) {
+        // Every lookup attempt failed: keep it for a later call rather than drop it.
+        this.retainForRelease(entry);
+        continue;
+      }
+      if (!lookup.value || lookup.value.agent_name !== entry.name) continue;
+      await this.closeOwned(entry, attempts);
+    }
+  }
 
-    // Delete everything, including claims, DLQ and streams a later
-    // registration of the same name would otherwise inherit, atomically.
-    const sessionId = this._sessionId ?? "";
+  /**
+   * Close ONE owned registration, retrying a TRANSIENT failure up to `attempts`
+   * times, and retaining it for a later call if every attempt fails (so neither
+   * path ever forgets an owned registration).
+   */
+  private async closeOwned(entry: Readonly<{ name: string; sessionId: string }>, attempts: number): Promise<void> {
+    const closed = await withBoundedRetry(attempts, () => this.closeRegistration(entry.name, entry.sessionId));
+    if (!closed.ok) this.retainForRelease(entry);
+  }
+
+  /** Track an owned registration for release; matched on session so a retry never duplicates it. */
+  private retainForRelease(entry: Readonly<{ name: string; sessionId: string }>): void {
+    if (!this._retainedOwned.some((other) => other.sessionId === entry.sessionId)) {
+      this._retainedOwned.push(entry);
+    }
+  }
+
+  /**
+   * Release one owned registration that is no longer current, retaining it if the
+   * release fails. The session this connection is currently on is the registration
+   * itself (a rename or adoption in place), so it is never released here.
+   */
+  private async releaseIfSuperseded(entry: Readonly<{ name: string; sessionId: string }>): Promise<void> {
+    if (entry.sessionId === this._sessionId) return;
+    try {
+      await this.closeRegistration(entry.name, entry.sessionId);
+    } catch {
+      this.retainForRelease(entry);
+    }
+  }
+
+  /**
+   * Release this session's hold on a name, deleting the name's heartbeat only when
+   * this session was the LAST holder.
+   *
+   * A heartbeat is keyed by NAME, not by session, so it is shared liveness for
+   * whoever currently holds the name. After a rotation another session also holds
+   * it; deleting the key then would take that live owner offline. The step is
+   * atomic and also detaches only OUR OWN membership, so it cannot disturb a
+   * co-holder or a successor.
+   */
+  private async releaseHeartbeatIfLastHolder(name: string, sessionId: string): Promise<boolean> {
+    const deleted = await this.redis.eval(
+      "redis.call('SREM', KEYS[1], ARGV[1])\n" +
+        "if redis.call('SCARD', KEYS[1]) > 0 then return 0 end\n" +
+        "redis.call('DEL', KEYS[2])\n" +
+        "return 1",
+      2,
+      SESSION_KEYS.agentSessions(name),
+      SESSION_KEYS.heartbeat(name),
+      sessionId
+    );
+    return Number(deleted) === 1;
+  }
+
+  /** Full delete of one registration (destructive), preserving the old key set. */
+  private async deleteRegistration(name: string, sessionId: string): Promise<void> {
     await this.redis.eval(
       UNREGISTER_SCRIPT,
       12,
@@ -608,10 +789,116 @@ export class RedisClient {
       name,
       sessionId
     );
+  }
 
+  /** Close the current session but preserve the mailbox and registry entry. */
+  async closeCurrentSession(): Promise<string> {
+    const name = this.requireRegistered();
+    const sessionId = this._sessionId;
+    const owned = this._ownedRegistration;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.sessionStore.stopLeaseRefresh();
+
+    // Retained same-name sessions belong to this connection too: release them
+    // first so the name's heartbeat can actually be freed, then close the current.
+    await this.releaseRetained();
+    // Acts on the CURRENT identity only -- borrowed or owned.
+    await this.closeRegistration(name, sessionId);
+
+    // A borrow replaces the current identity, so a registration this connection
+    // created earlier is no longer current: it is retained (matched on name AND
+    // session, so a rotation is never confused for it) for teardown to release.
+    this.endCurrentIdentity(owned, name, sessionId);
+    this.notifyIdentity();
+    return name;
+  }
+
+  /**
+   * Full unregister: destructive BY NAME. Retained sessions of this connection are
+   * closed first (their own session records and leases end), then the targeted
+   * name's registry entry, queue, mailbox metadata and heartbeat are deleted in
+   * exactly ONE step — the retained ids share that one name-keyed mailbox, and a
+   * per-entry delete could race a mailbox recreated between deletes.
+   */
+  async unregister(): Promise<void> {
+    const name = this.requireRegistered();
+    const sessionId = this._sessionId ?? "";
+    const owned = this._ownedRegistration;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.sessionStore.stopLeaseRefresh();
+
+    // Retained sessions are this connection's own: end them first, then the ONE
+    // destructive delete removes the targeted name's records (never per entry, so
+    // an unregister cannot destroy a mailbox recreated between deletes).
+    await this.releaseRetained();
+    // Destructive for the TARGETED identity only; a different registration this
+    // connection owns is retained and released non-destructively at teardown.
+    await this.deleteRegistration(name, sessionId);
+
+    this.endCurrentIdentity(owned, name, sessionId);
+    this.notifyIdentity();
+  }
+
+  /**
+   * End the current identity, keeping only what this connection still owns.
+   *
+   * Derived, never assumed: a retained owned registration keeps the connection
+   * "owned" so teardown releases it, and with none left the state is "none". In
+   * particular a borrowed identity does not outlive the identity it was bound to:
+   * it is cleared, not left behind as a stale "borrowed". Callers own the
+   * notification; this only rewrites state.
+   */
+  private endCurrentIdentity(
+    owned: Readonly<{ name: string; sessionId: string }> | null,
+    name: string,
+    sessionId: string | null,
+  ): void {
     this._agentName = null;
     this._sessionId = null;
+    if (owned !== null && owned.name === name && owned.sessionId === sessionId) {
+      // The owned registration WAS the current identity: this close consumed it.
+      this._ownedRegistration = null;
+    }
+    this._ownership = this._ownedRegistration !== null ? "owned" : null;
+  }
+
+  /**
+   * Automatic-teardown release: close only a registration THIS connection owns.
+   * A borrowed registration is left as its owner had it (only our refresh stops).
+   */
+  async releaseOwnedRegistration(): Promise<string | null> {
+    const owned = this._ownedRegistration;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    this.sessionStore.stopLeaseRefresh();
+
+    this._ownership = null;
+    this._ownedRegistration = null;
+
+    // Release retained same-name sessions BEFORE the owned one, so the heartbeat
+    // step sees no stale member and the name is freed immediately, not on a TTL.
+    // Bounded retry: this is the final teardown, so a transient failure here has no
+    // later caller to fall back on.
+    await this.releaseRetained(TEARDOWN_RELEASE_ATTEMPTS);
+
+    if (!owned) {
+      this._agentName = null;
+      this._sessionId = null;
+      this.notifyIdentity();
+      return null;
+    }
+    if (owned.name === this._agentName && owned.sessionId === this._sessionId) {
+      this._agentName = null;
+      this._sessionId = null;
+    }
+    // Same bounded retry as above: teardown runs once (the transport then shuts
+    // down), so a swallowed transient failure here would leave the owned session
+    // and its membership alive with no owner left to release them.
+    await this.closeOwned(owned, TEARDOWN_RELEASE_ATTEMPTS);
     this.notifyIdentity();
+    return owned.name;
   }
 
   async sendMessage(message: QueueMessage): Promise<boolean> {

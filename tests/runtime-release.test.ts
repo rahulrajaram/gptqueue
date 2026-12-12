@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import {
   appendFileSync, chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   rmSync,
-  readdirSync, readlinkSync, statSync, writeFileSync,
+  readdirSync, readlinkSync, statSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -56,7 +56,14 @@ beforeAll(async () => {
   refDeps = join(prefix, "releases", result.id, "node_modules");
 }, 240_000);
 
-afterAll(() => rr.removeTree(scratch));
+// Teardown removes every install prefix, and each holds a full copied
+// node_modules (~12 prefixes x ~6.3k files, ~120k paths). removeTree walks the
+// tree twice (setReadOnly, then rmSync), so this is stat/chmod-bound: measured
+// 0.36 s for 24k files locally, i.e. ~1.8 s for the real tree, and the CI
+// runner is several times slower for that work, which is what exceeded the
+// 10 s default hookTimeout. Bounded well above the measured cold cleanup (and
+// below the 240 s install hook above), so it cannot hide a hang.
+afterAll(() => rr.removeTree(scratch), 120_000);
 
 describe("RT-1 release staging", () => {
   it("PROV-1 rejects dist built for a different source commit", () => {
@@ -472,5 +479,28 @@ describe("RT-1 hot-swap plan", () => {
     expect(by(".claude/settings.json").notes[0]).toContain("timeout 10 s, unchanged");
     expect(text).toContain(`- ExecStart=${node} /work/gq/dist/transports/http.js --port 8101`);
     expect(text).toContain(`+ ExecStart=${node} /srv/x/gptqueue/current/dist/transports/http.js --port 8101`);
+  });
+});
+
+describe("setPointer crash recovery", () => {
+  it("recovers when a crash left a stale current.new staging symlink", () => {
+    // `setPointer` clears a leftover staging entry before symlinking. A crash
+    // between the symlink and the rename leaves `current.new` pointing at a
+    // release DIRECTORY, and non-recursive `rmSync` throws ERR_FS_EISDIR on a
+    // symlink to a directory on current Node -- which would turn a recoverable
+    // state into a permanently failing activation.
+    const prefix = mkdtempSync(join(tmpdir(), "gptq-pointer-recovery-"));
+    try {
+      mkdirSync(join(prefix, "releases", "r1"), { recursive: true });
+      symlinkSync(join("releases", "r1"), join(prefix, "current.new"));
+      expect(existsSync(join(prefix, "current.new"))).toBe(true);
+
+      rr.setPointer(prefix, "current", "r1");
+
+      expect(rr.pointerTarget(prefix, "current")).toBe("r1");
+      expect(existsSync(join(prefix, "current.new")), "the stale staging link is gone").toBe(false);
+    } finally {
+      rmSync(prefix, { recursive: true, force: true });
+    }
   });
 });

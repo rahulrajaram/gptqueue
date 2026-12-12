@@ -6,6 +6,8 @@ agents, and complete an acknowledged task.
 ## Operations
 
 - [Operating rules](./OPERATING_RULES.md) — delivery semantics, acknowledgement, recovery and ownership.
+- [Setup, ownership and lifecycle](./OWNERSHIP-AND-LIFECYCLE.md) — deployment shapes, registration ownership, session liveness and failure behaviour, with diagrams.
+- [Daemon slice design record](./DAEMON-SLICE-1.md) — why the daemon exists, its settled rulings, and what is out of scope.
 - [Queue capacity](./QUEUE-CAPACITY.md) — waking and quiet mail quotas and admission rules.
 - [Watchdog](./WATCHDOG.md) — supervise actor presence and diagnose runtime status.
 - [Migration](./MIGRATION.md) — session-aware Redis keys and transport migration.

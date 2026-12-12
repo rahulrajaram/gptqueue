@@ -30,7 +30,7 @@ session-scoped tools:
 
 `close_session` drops the live session but **preserves** the mailbox. Queued messages remain available for a future session.
 
-`unregister_agent` remains available and is **destructive** -- it deletes the mailbox and all queue data.
+`unregister_agent` remains available and is **destructive** -- it deletes the mailbox and all queue data **of the identity it targets**. If the connection has also resumed (borrowed) another session, only the bound identity is deleted; a different registration the same connection owns is not touched, and is released non-destructively at teardown.
 
 ### Online status from session leases
 

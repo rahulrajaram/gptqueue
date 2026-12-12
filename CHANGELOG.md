@@ -4,7 +4,59 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-06
+
+### Added
+- Opt-in **daemon mode**: set `GPTQUEUE_DAEMON_URL` to a loopback MCP endpoint and
+  the stdio server becomes a thin client that holds **no Redis connection**,
+  proxying the daemon's tools instead. The daemon is the only Redis client, per
+  connected session. Direct-Redis mode remains the default and is unchanged.
+  The client refuses a non-loopback URL, refuses HTTP redirects, refuses a daemon
+  whose tool catalog differs by name or wire-visible input schema, and fails
+  clearly when the daemon is unreachable — it never falls back to Redis.
+- The thin client advertises the same server instructions as direct mode
+  (`initialize.result.instructions`), so an agent is told how to use gptqueue
+  identically on every entry point.
+- Session identity is **relayed, not guessed**: the daemon pushes its own
+  connection's identity transitions (register, rebind, adoption, close,
+  unregister) over a private opt-in notification channel, with a monotonic
+  generation so out-of-order delivery cannot revive a stale identity.
+- `receive_message` with `timeout: 0` ("wait until a message arrives") is now
+  genuinely unbounded in daemon mode: it ends on a message, caller
+  cancellation, shutdown, or daemon loss — no proxy deadline is imposed.
+- `GPTQUEUE_HTTP_DISCONNECT_GRACE_MS` (default 5000) expires a session whose
+  accepted standing stream closed and did not reconnect, freeing the agent and
+  its name while keeping the mailbox; `0` disables that sweep.
+- Docs: [docs/OWNERSHIP-AND-LIFECYCLE.md](docs/OWNERSHIP-AND-LIFECYCLE.md) covers
+  deployment shapes, the ownership lifecycle, liveness, and failure behaviour
+  with sequence diagrams.
+
+### Changed
+- Session ownership is tracked explicitly (owned vs borrowed). `close_session`
+  and `unregister_agent` act on the **current** identity only; a different
+  registration the connection owns is retained for teardown, which releases it
+  non-destructively (offline, name freed, mailbox and queued mail kept).
+
+### Fixed
+- `gptqueue-http --help`, `-h` and `--version` now print usage or the version and
+  exit 0 without connecting to Redis or binding a listener. Previously every
+  argument except `--port` was ignored, so `--help` started the server and kept
+  running.
+
+  Argument handling is otherwise unchanged: `--port` is still read with
+  `parseInt(_, 10)` with an empty or non-numeric value falling back to
+  `GPTQ_HTTP_PORT`, then the default, and unrecognized arguments are still
+  ignored. Reported version now matches `package.json` (0.2.0).
+- A connection that owned a registration and then resumed another session no
+  longer leaks the owned one on `close_session`/`unregister_agent`, and no longer
+  destroys the other registration's mailbox.
+- A reconnect that arrives just before a session's grace deadline is no longer
+  expired: the deadline is paused from the moment the request arrives, restored
+  exactly if the request is refused, and bounded so a hung request cannot hold a
+  session forever.
+- `fs.rmSync` is no longer used to remove pointer/staging links: non-recursive
+  removal throws `ERR_FS_EISDIR` for a symlink to a directory on current Node,
+  which made a crash-left staging link break activation permanently.
 
 ## [0.1.1] - 2026-11-24
 

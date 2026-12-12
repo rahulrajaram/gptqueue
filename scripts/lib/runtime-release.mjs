@@ -25,7 +25,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
@@ -154,11 +154,26 @@ export function pointerTarget(prefix, name) {
   try { return readlinkSync(link).split("/").pop(); } catch { return undefined; }
 }
 
+/**
+ * Remove a filesystem LINK without dereferencing it.
+ *
+ * `rmSync` (non-recursive) throws `ERR_FS_EISDIR` for a directory AND for a
+ * symlink whose TARGET is a directory, which every pointer and staging link here
+ * is. `unlinkSync` is the correct primitive; `force: true` semantics are kept by
+ * ignoring ENOENT.
+ */
+const dropLink = (path) => {
+  try { unlinkSync(path); }
+  catch (error) { if (error?.code !== "ENOENT") throw error; }
+};
+
 /** Atomically point <prefix>/<name> at releases/<id> (symlink + rename). */
 export function setPointer(prefix, name, id) {
   const link = join(prefix, name);
   const staging = `${link}.new`;
-  rmSync(staging, { force: true });
+  // A crash between the symlink and the rename leaves a stale staging LINK;
+  // removing it must work exactly in that recovery case.
+  dropLink(staging);
   symlinkSync(join("releases", id), staging);
   renameSync(staging, link);
 }

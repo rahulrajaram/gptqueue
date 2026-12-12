@@ -36,7 +36,7 @@ export function stableToolError(error: unknown) {
       error: {
         code,
         message,
-        retryable: code === "REDIS_UNAVAILABLE" || code === "REGISTRATION_PENDING",
+        retryable: code === "REDIS_UNAVAILABLE" || code === "REGISTRATION_PENDING" || code === "DAEMON_UNAVAILABLE",
         ...(error instanceof GptQueueError && error.details ? { details: error.details } : {}),
       },
     },
