@@ -52,10 +52,19 @@ export const AGENT_NAME_RULE =
  * Renew a lease only while its session record exists, re-adding the session
  * to its agent's set. A closed or pruned session is never resurrected as an
  * orphan record, and a session that merely stalled past its TTL comes back.
+ * A session whose name is explicitly retired (KEYS[3]) is refused with -1 and
+ * nothing is written: retirement keeps the session record for an exact undo,
+ * and a renewal would both revive the name and break that undo's snapshot.
+ * KEYS: 1 session, 2 lease, 3 retired marker of ARGV[4].
+ * ARGV: 1 sid, 2 ttl, 3 now, 4 the agent name the retired key was derived from.
  */
 const REFRESH_LEASE_SCRIPT = `
 local agent = redis.call('HGET', KEYS[1], 'agent_name')
 if not agent or agent == '' then return 0 end
+-- The retired key is a hash of the name, derived by the caller; a rename in
+-- between makes it stale, so renew nothing this tick.
+if agent ~= ARGV[4] then return 0 end
+if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
 redis.call('SET', KEYS[2], 'alive', 'EX', ARGV[2])
 redis.call('HSET', KEYS[1], 'last_seen', ARGV[3])
 redis.call('SADD', 'gptq:agent-sessions:' .. agent, ARGV[1])
@@ -542,18 +551,30 @@ export class SessionStore {
     return others.filter((_, i) => leases[i] === 1);
   }
 
-  /** Refresh a session's lease TTL. Returns false when the session no longer exists. */
+  /**
+   * Refresh a session's lease TTL. Returns false when the session no longer
+   * exists, or when its name is explicitly retired (nothing is written then).
+   */
   async refreshLease(sessionId: string): Promise<boolean> {
+    const agent = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+    if (!agent) return false;
     const renewed = await this.redis.eval(
       REFRESH_LEASE_SCRIPT,
-      2,
+      3,
       SESSION_KEYS.session(sessionId),
       SESSION_KEYS.lease(sessionId),
+      SESSION_KEYS.retired(agent),
       sessionId,
       SESSION_DEFAULTS.LEASE_TTL_SECONDS,
-      new Date().toISOString()
+      new Date().toISOString(),
+      agent
     );
     return renewed === 1;
+  }
+
+  /** Whether `name` is explicitly retired (core/exact-retirement.ts). */
+  async isRetired(name: string): Promise<boolean> {
+    return (await this.redis.exists(SESSION_KEYS.retired(name))) === 1;
   }
 
   /** Drop an agent's expired sessions. Returns how many were removed. */

@@ -130,6 +130,19 @@ const parseRegistrations = (registry: ReadonlyArray<readonly [string, string]>):
       ? [Object.freeze({ name, reg: parsed as Record<string, unknown> })] : [];
   });
 
+/**
+ * Refresh a name's legacy heartbeat unless the name is explicitly retired.
+ * KEYS: 1 heartbeat, 2 retired marker. ARGV: 1 ttl. Returns 1, or 0 (refused, nothing written).
+ */
+const HEARTBEAT_SCRIPT = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('SET', KEYS[1], 'alive', 'EX', ARGV[1])
+return 1
+`;
+
+/** adoptIdentity reply when the target name is explicitly retired; refused before any write. */
+const ADOPTION_TARGET_RETIRED = -7;
+
 export class RedisClient {
   private redis: Redis;
   private subscriber: Redis;
@@ -389,6 +402,7 @@ export class RedisClient {
       ${occupancyGuardLua("occupied_target")}
       ${recheckHintLua("recheck")}
       ${auditOrGapLua}
+      if redis.call('EXISTS', KEYS[22]) == 1 then return ${ADOPTION_TARGET_RETIRED} end
       if redis.call('GET', KEYS[1]) ~= ARGV[4] then return -1 end
       local sourceRaw = redis.call('HGET', KEYS[2], ARGV[1])
       local targetRaw = redis.call('HGET', KEYS[2], ARGV[2])
@@ -468,14 +482,17 @@ export class RedisClient {
       audit_or_gap(KEYS[19], KEYS[20], ARGV[11], {'event', 'registered', 'name', ARGV[2], 'session_tag', ARGV[10],
         'runtime', runtime, 'pid', ARGV[7], 'cwd', cwd, 'claude_session', ARGV[9], 'via', 'adoption'})
       return 1
-    `, 21, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(this._sessionId), SESSION_KEYS.lease(this._sessionId),
+    `, 22, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(this._sessionId), SESSION_KEYS.lease(this._sessionId),
       SESSION_KEYS.agentSessions(source), SESSION_KEYS.agentSessions(target), wrapper(target),
       SESSION_KEYS.queue(source), CLAIM_KEYS.index(source), SESSION_KEYS.outboundActivity(source), wrapper(source),
       SESSION_KEYS.heartbeat(source), SESSION_KEYS.continuityAudit, SESSION_KEYS.registryPending, SESSION_KEYS.registryRestore,
       SESSION_KEYS.queue(target), SESSION_KEYS.inboxEvents(target), CLAIM_KEYS.index(target), SESSION_KEYS.registrationAudit,
-      SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(this._sessionId)), source, target, this._sessionId, expectedMapping, runtimeId ?? "",
+      SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(this._sessionId)), SESSION_KEYS.retired(target), source, target, this._sessionId, expectedMapping, runtimeId ?? "",
       defaultRuntime, String(process.pid), process.cwd(), auditClaudeSession(defaultRuntime, process.env), sessionTag(this._sessionId),
       String(REGISTRATION_AUDIT_MAXLEN));
+    if (result === ADOPTION_TARGET_RETIRED) {
+      throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${target}' is explicitly retired.`, { name: target });
+    }
     // Throws a plain Error for an unexpected reply: infrastructure, never a refusal.
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
@@ -555,6 +572,15 @@ export class RedisClient {
     const session = await this.sessionStore.getSession(sessionId);
     if (!session) {
       throw new GptQueueError("SESSION_UNAVAILABLE", "Session not found in Redis.");
+    }
+    // Exact retirement keeps the session record (for an exact undo), so it is
+    // still found here. Refuse before touching any local or Redis state: a
+    // resume would revive the retired name's lease and heartbeat. The lease
+    // and heartbeat writes recheck this atomically, closing the race.
+    if (await this.sessionStore.isRetired(session.agent_name)) {
+      throw new GptQueueError("AGENT_NAME_RETIRED",
+        `Agent name '${session.agent_name}' is explicitly retired. Restore it with gptqueue-doctor undo-retirement before resuming its session.`,
+        { name: session.agent_name });
     }
 
     this._sessionId = sessionId;
@@ -800,12 +826,11 @@ export class RedisClient {
     const name = this.requireRegistered();
     const beat = async () => {
       try {
-        await this.redis.set(
-          SESSION_KEYS.heartbeat(name),
-          "alive",
-          "EX",
-          HEARTBEAT_TTL
-        );
+        // Never revive a retired name: the refusal writes nothing, so the
+        // retirement stays exactly undoable and a later undo lets this resume.
+        const refreshed = await this.redis.eval(
+          HEARTBEAT_SCRIPT, 2, SESSION_KEYS.heartbeat(name), SESSION_KEYS.retired(name), HEARTBEAT_TTL);
+        if (refreshed !== 1) return;
         if (this.runtimeContinuity && Date.now() - this.continuityRecordedAt >= CONTINUITY_REFRESH_MS) {
           await this.refreshRuntimeContinuity();
         }

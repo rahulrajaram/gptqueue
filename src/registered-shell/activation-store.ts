@@ -41,7 +41,16 @@ export class ActivationStore {
 
   async attach(binding: RuntimeIdentity): Promise<void> {
     const owner = JSON.stringify({ ...binding, token: this.token });
-    if (await this.redis.set(SESSION_KEYS.runtimeBinding(this.agent), owner, "EX", 30, "NX") !== "OK") {
+    // A runtime binding is liveness for the name: never take one on a retired name.
+    const attached = await this.redis.eval(
+      "if redis.call('EXISTS',KEYS[2]) == 1 then return -1 end " +
+      "if redis.call('SET',KEYS[1],ARGV[1],'EX',30,'NX') then return 1 end return 0",
+      2, SESSION_KEYS.runtimeBinding(this.agent), SESSION_KEYS.retired(this.agent), owner,
+    );
+    if (attached === -1) {
+      throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${this.agent}' is explicitly retired.`, { name: this.agent });
+    }
+    if (attached !== 1) {
       // Typed (I-2): callers classify the conflict by code, not by this wording.
       throw new GptQueueError("RUNTIME_BINDING_HELD", "Runtime inbox already has a live dispatcher",
         { agent: this.agent });
@@ -56,15 +65,16 @@ export class ActivationStore {
   /**
    * Renews the lease. A lease that lapsed (for example during one long native
    * call) is re-acquired when no other owner took it; only a live foreign
-   * owner fences this dispatcher.
+   * owner fences this dispatcher. A lapsed lease is never re-acquired on a
+   * name that was explicitly retired meanwhile: that is "lost", writing nothing.
    */
   async renew(): Promise<LeaseRenewal> {
     if (!this.owner) return "lost";
     const result = await this.redis.eval(
       "local v = redis.call('GET',KEYS[1]) " +
       "if v == ARGV[1] then redis.call('EXPIRE',KEYS[1],30) return 1 end " +
-      "if not v then redis.call('SET',KEYS[1],ARGV[1],'EX',30) return 2 end return 0",
-      1, SESSION_KEYS.runtimeBinding(this.agent), this.owner,
+      "if not v and redis.call('EXISTS',KEYS[2]) == 0 then redis.call('SET',KEYS[1],ARGV[1],'EX',30) return 2 end return 0",
+      2, SESSION_KEYS.runtimeBinding(this.agent), SESSION_KEYS.retired(this.agent), this.owner,
     );
     return result === 1 ? "held" : result === 2 ? "reacquired" : "lost";
   }

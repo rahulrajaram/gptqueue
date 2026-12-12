@@ -1,0 +1,143 @@
+/**
+ * An explicitly retired name (core/exact-retirement.ts) must not be made live
+ * again by any resume path: a reconnect by session_id, the borrowed reconnect
+ * (ensureSession) a daemon or HTTP client makes, the heartbeat or lease
+ * refresh of a process that stalled through the retirement, or a runtime
+ * binding. Each refusal writes nothing, so the retirement stays exactly
+ * undoable, and after the undo a reconnect works again.
+ * Private test Redis only (tests/helpers/test-redis.ts).
+ */
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { Redis } from "ioredis";
+import { testRedisUrl } from "./helpers/test-redis.js";
+import { flushTestKeys } from "./helpers/redis-test-utils.js";
+import { SESSION_KEYS } from "../src/core/keys.js";
+import { applyExactRetirement, planExactRetirement, preflightExactRetirement, undoExactRetirement } from "../src/core/exact-retirement.js";
+import type { ExactRetirementPlan } from "../src/core/exact-retirement.js";
+import { RedisClient } from "../src/mcp-server/redis-client.js";
+import { ActivationStore } from "../src/registered-shell/activation-store.js";
+
+const url = testRedisUrl();
+let redis: Redis;
+const clients: RedisClient[] = [];
+const client = (): RedisClient => {
+  const c = new RedisClient(null, url);
+  clients.push(c);
+  return c;
+};
+
+beforeEach(async () => { redis = new Redis(url); await flushTestKeys(redis, url); });
+afterEach(async () => {
+  for (const c of clients.splice(0)) await c.shutdown().catch(() => undefined);
+  await flushTestKeys(redis, url);
+  await redis.quit();
+});
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 150));
+
+/** A registered, offline name with one session record, then retired exactly. */
+async function retiredName(label: string): Promise<{ name: string; sid: string; plan: ExactRetirementPlan }> {
+  const name = `retired-${label}-${Date.now()}`;
+  const sid = `sid-${label}-${Date.now()}`;
+  await redis.hset(SESSION_KEYS.registry, name, JSON.stringify({ name, role: "both", registered_at: "2026-01-01T00:00:00.000Z" }));
+  await redis.sadd(SESSION_KEYS.agentSessions(name), sid);
+  await redis.hset(SESSION_KEYS.session(sid), "session_id", sid, "agent_name", name, "role", "both",
+    "created_at", "2026-01-01T00:00:00.000Z", "last_seen", "2026-01-01T00:00:00.000Z");
+  const plan = (await planExactRetirement(redis, name))!;
+  const ready = await preflightExactRetirement(redis, plan);
+  expect(ready).toMatch(/^ready:/u);
+  const readyPlan = { ...plan, state: ready.slice(6) };
+  expect(await applyExactRetirement(redis, readyPlan)).toBe("applied");
+  return { name, sid, plan: readyPlan };
+}
+
+/** Every key a resume could write, as raw bytes, to prove a refusal wrote nothing. */
+const liveness = async (name: string, sid: string) => ({
+  session: await redis.dumpBuffer(SESSION_KEYS.session(sid)),
+  members: (await redis.smembers(SESSION_KEYS.agentSessions(name))).sort(),
+  lease: await redis.exists(SESSION_KEYS.lease(sid)),
+  heartbeat: await redis.exists(SESSION_KEYS.heartbeat(name)),
+  binding: await redis.exists(SESSION_KEYS.runtimeBinding(name)),
+});
+
+describe("a retired name cannot be resumed", () => {
+  it("refuses a borrowed reconnect (ensureSession) and writes nothing", async () => {
+    const { name, sid, plan } = await retiredName("borrowed");
+    const before = await liveness(name, sid);
+    const borrower = client();
+    await expect(borrower.ensureSession(sid)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED", details: { name } });
+    expect(borrower.registered).toBe(false);
+    expect(borrower.sessionId).toBeNull();
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(before.lease).toBe(0);
+    expect(before.heartbeat).toBe(0);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+  });
+
+  it("refuses a reconnect by session_id and writes nothing", async () => {
+    const { name, sid, plan } = await retiredName("by-id");
+    const before = await liveness(name, sid);
+    const resumer = client();
+    await expect(resumer.reconnectSession(sid)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+    expect(resumer.registered).toBe(false);
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+  });
+
+  it("a process that stalled through the retirement cannot revive it by heartbeat or lease refresh", async () => {
+    const name = `retired-stalled-${Date.now()}`;
+    const holder = client();
+    const { session_id: sid } = await holder.register("both", name);
+    // Stall: timers stop and the liveness keys lapse, so the retirement applies.
+    holder.stopBackgroundRefresh();
+    await settle(); // let the in-flight first lease renewal and beat land before they lapse
+    await redis.del(SESSION_KEYS.lease(sid), SESSION_KEYS.heartbeat(name));
+    const plan = (await planExactRetirement(redis, name))!;
+    const ready = await preflightExactRetirement(redis, plan);
+    expect(ready).toMatch(/^ready:/u);
+    const readyPlan = { ...plan, state: ready.slice(6) };
+    expect(await applyExactRetirement(redis, readyPlan)).toBe("applied");
+    const before = await liveness(name, sid);
+
+    // The stalled process wakes: its heartbeat beat and lease renewal both run.
+    (holder as unknown as { startHeartbeat(): void }).startHeartbeat();
+    expect(await holder.sessions.refreshLease(sid)).toBe(false);
+    holder.sessions.startLeaseRefresh(sid);
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(before.heartbeat).toBe(0);
+    expect(before.lease).toBe(0);
+    holder.stopBackgroundRefresh();
+    // Nothing moved, so the exact undo still holds.
+    expect(await undoExactRetirement(redis, readyPlan)).toBe("restored");
+  });
+
+  it("refuses a registered-shell runtime binding, and a lapsed one is not re-acquired", async () => {
+    const { name, sid, plan } = await retiredName("binding");
+    const before = await liveness(name, sid);
+    const store = new ActivationStore(redis, name);
+    const binding = { client: "codex", runtime_id: "rt-1", working_directory: "/tmp" } as never;
+    await expect(store.attach(binding)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+    expect(await store.renew()).toBe("lost");
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+  });
+
+  it("is reversible: after undo-retirement a reconnect by session_id succeeds and goes live", async () => {
+    const { name, sid, plan } = await retiredName("undo");
+    const first = client();
+    await expect(first.reconnectSession(sid)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+
+    const resumer = client();
+    expect(await resumer.reconnectSession(sid)).toBe(name);
+    expect(resumer.agentName).toBe(name);
+    expect(resumer.ownsRegistration).toBe(false);
+    await settle();
+    expect(await redis.exists(SESSION_KEYS.heartbeat(name))).toBe(1);
+    expect(await redis.exists(SESSION_KEYS.lease(sid))).toBe(1);
+    expect(await redis.sismember(SESSION_KEYS.agentSessions(name), sid)).toBe(1);
+  });
+});

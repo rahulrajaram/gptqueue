@@ -357,6 +357,15 @@ never admits a non-shared claimant, or the reverse), or set
 `GPTQ_AGENT_SHARED=1` as the default for processes that cannot pass the
 flag. Reconnecting by `session_id` is unaffected.
 
+A name retired with `gptqueue-doctor retire-mailbox` stays retired until
+`gptqueue-doctor undo-retirement` restores it. Until then nothing may make it
+live again, and every refusal writes nothing, so the undo still sees the
+exact state it saved: `register_agent`, a reconnect by `session_id` (also the
+borrowed reconnect a daemon or HTTP client makes), a continuity adoption onto
+the name, and a registered-shell runtime binding all fail with
+`AGENT_NAME_RETIRED`; a session's lease refresh and the name's heartbeat
+refresh are skipped. After the undo, a reconnect works again.
+
 ### Inspecting parked mail
 
 A service owner with an existing administrative Redis connection can read one exact mailbox using the built doctor CLI.
