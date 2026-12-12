@@ -29,6 +29,7 @@ import { HTTP_USAGE, parseHttpArgs } from "./http-args.js";
 import { sessionTag as sessionLogTag } from "../core/session-tag.js";
 import { createServerIdentityChannel } from "../mcp-server/identity-channel.js";
 import { observeResponseCommit, SessionActivityTracker } from "./session-activity.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 
 /** A session id is a bearer credential: logs carry only a short, non-reversible tag. */
 export { sessionLogTag };
@@ -86,6 +87,14 @@ if (!isLoopbackHost(host) && !tokenActive) {
       `reachable host call every tool. Set GPTQUEUE_HTTP_TOKEN to a shared secret ` +
       `to bind non-loopback, or leave GPTQUEUE_HOST unset to bind 127.0.0.1.`
   );
+  process.exit(1);
+}
+
+// Validate REDIS_URL once at startup: sessions build their RedisClient lazily,
+// and ioredis would silently connect a malformed URL to localhost:6379.
+const startupRedisUrl = checkResolvedRedisUrl(undefined, process.env, "redis://127.0.0.1:6379");
+if (!startupRedisUrl.ok) {
+  console.error(`[gptqueue-http] REFUSING TO START: ${startupRedisUrl.reason}`);
   process.exit(1);
 }
 

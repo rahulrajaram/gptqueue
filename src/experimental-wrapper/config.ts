@@ -2,6 +2,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { WRAPPER_VISIBLE_TOOLS } from "./bridge.js";
 import { parseRedisSocketUrl } from "../core/redis-socket-url.js";
+import { requireRedisUrl } from "../core/redis-url.js";
 
 export type WrappedClient = "codex" | "pi";
 export type CleanupMode = "close" | "unregister";
@@ -144,7 +145,8 @@ const requireIsolatedRedis = (redisUrl: string): string => {
       "The experimental wrapper refuses Redis db0; pass an isolated Redis URL such as redis://127.0.0.1:6379/14."
     );
   }
-  return redisUrl;
+  // Catches a hostless spelling such as redis:///14, which ioredis would send to localhost:6379.
+  return requireRedisUrl(redisUrl, "--redis-url");
 };
 
 export function parseWrapperArgs(argv: readonly string[]): WrapperOptions {

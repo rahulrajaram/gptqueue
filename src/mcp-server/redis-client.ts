@@ -20,6 +20,7 @@ import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core
 
 /** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
 const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
+import { resolveRedisUrl } from "../core/redis-url.js";
 
 /**
  * Retire a name in ONE atomic step (RF5): close this client's session, then
@@ -297,7 +298,9 @@ export class RedisClient {
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
       10
     );
-    const url = redisUrl || process.env.REDIS_URL || "redis://127.0.0.1:6379";
+    // Validated before ioredis sees it: ioredis silently falls back to
+    // localhost:6379 for a URL it cannot parse (core/redis-url.ts).
+    const url = resolveRedisUrl(redisUrl, process.env, "redis://127.0.0.1:6379", "the configured Redis URL");
     this.redis = new Redis(url, { maxRetriesPerRequest: 3 });
     this.subscriber = new Redis(url, { maxRetriesPerRequest: 3 });
     this.mailbox = new MailboxStore(this.redis, this.subscriber, this.queueBound);

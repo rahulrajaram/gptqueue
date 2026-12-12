@@ -32,6 +32,16 @@ All notable changes to this project are documented here. The format follows
   stdio server and the agy sentinel through a new expiring runtime-continuity
   record.
 
+### Fixed
+- A malformed Redis URL (`REDIS_URL`, `GPTQUEUE_REDIS_URL`, `--redis-url`,
+  OpenCode `options.redisUrl`) now fails fast with an error naming the source
+  and the value, password redacted, instead of ioredis silently connecting to
+  localhost:6379 (e.g. `redis://`, `redis://:pw@`, `redis://host:notaport`,
+  `redis:/x`, `unix:`, or a `?host=`/`?port=`/`?path=` query). Servers exit 1;
+  CLIs report it as a usage error. One shared check (`src/core/redis-url.ts`)
+  accepts `redis://`, `rediss://`, `/abs/path.sock[?db=N]` and
+  `unix:///abs/path.sock[?db=N]`.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added
