@@ -123,6 +123,9 @@ export const createOpenCodeBackend = async (
   let localCleanup: Promise<void> | undefined;
   let sessionClosed = false;
 
+  // ID-5: a restarted backend for the same native session proves it is the
+  // same runtime, so it can still answer tasks received before the restart.
+  redis.setRuntimeContinuity({ client: "opencode", runtimeId: identity.sessionID, workingDirectory: identity.directory });
   try {
     await redis.register(
       "both",

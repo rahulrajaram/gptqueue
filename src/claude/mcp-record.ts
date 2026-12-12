@@ -8,6 +8,7 @@ import { SESSION_DEFAULTS } from "../core/keys.js";
 import { GptQueueError } from "../mcp-server/errors.js";
 import { stableToolError } from "../mcp-server/tool-result.js";
 import { processKey, publishSessionRecord, readProcess, type ProcessInfo } from "./session-record.js";
+import type { RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
 
 export type IdentitySource = { onIdentityChange(observer: (name: string | null, sessionId: string | null) => void): void; agentName: string | null; sessionId: string | null };
 
@@ -16,6 +17,21 @@ export const claudeProcess = (env: NodeJS.ProcessEnv = process.env): ProcessInfo
 
 /** Returns a cleanup that removes the record, or null when disabled/unavailable. */
 export type ClaudeRecordHandle = Readonly<{ remove: () => void; setOrigin: (origin: NameOrigin) => void }>;
+
+/**
+ * ID-5: the stable runtime a Claude Code gptqueue server speaks for: the
+ * Claude session id when Claude provides one (it survives a resume), else the
+ * enclosing Claude process (pid + start time, which survives an MCP server
+ * restart). Null outside Claude (GPTQ_CLAUDE_SESSION_RECORD unset) or when no
+ * Claude process is found.
+ */
+export const claudeRuntimeContinuity = (env: NodeJS.ProcessEnv = process.env, cwd: string = process.cwd()): RuntimeContinuityIdentity | null => {
+  if (env.GPTQ_CLAUDE_SESSION_RECORD !== "1") return null;
+  const sessionId = env.CLAUDE_SESSION_ID || env.CLAUDE_CODE_SESSION_ID || "";
+  if (sessionId !== "") return Object.freeze({ client: "claude", runtimeId: `session:${sessionId}`, workingDirectory: cwd });
+  const claude = claudeProcess(env);
+  return claude ? Object.freeze({ client: "claude", runtimeId: `process:${claude.pid}:${claude.start}`, workingDirectory: cwd }) : null;
+};
 
 export const startClaudeSessionRecord = (client: IdentitySource, env: NodeJS.ProcessEnv = process.env): ClaudeRecordHandle | null => {
   if (env.GPTQ_CLAUDE_SESSION_RECORD !== "1") return null;

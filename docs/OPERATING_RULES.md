@@ -122,8 +122,16 @@ sequence explicitly with correlation ids in payloads.
   marker, so the request stays open. The one continuation accepted is the one
   the late-reply path also accepts: the replier presents the same verified
   native runtime mapping the ledger recorded and holds its current runtime
-  proof (a bound runtime that restarted). Tasks ledgered before this field
-  existed are not checked.
+  proof (a restarted runtime). Tasks ledgered before this field existed are
+  not checked. Runtimes prove continuity as follows: codex and pi sidecars
+  through their runtime-mailbox binding; OpenCode (native session id), the
+  Claude Code stdio server (Claude session id, else the Claude process) and the
+  agy sentinel (conversation id) through an expiring runtime-continuity record
+  written at every registration (`src/core/runtime-continuity.ts`); a session
+  resumed by `session_id` (agy MCP, HTTP reconnect) keeps the registration, or
+  inherits the owner's record. Not yet covered: Claude Code in daemon mode and
+  a generic HTTP client that registers afresh after its session ended; their
+  replies to pre-restart tasks are refused.
 
 ## 7. Wake (offline activation)
 

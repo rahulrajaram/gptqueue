@@ -24,9 +24,11 @@ All notable changes to this project are documented here. The format follows
 - **Replies check the replier's registration continuity (ID-5).** A correlated
   `result`/`error` whose sender has been re-registered since the task was sent
   is refused with the new code `RECIPIENT_REGISTRATION_CHANGED`; nothing is
-  written and the request is not settled. A bound runtime that proves the same
-  native runtime mapping the task recorded is still accepted, matching the
-  late-reply path.
+  written and the request is not settled. A restarted runtime that proves the
+  same runtime the task recorded is still accepted, matching the late-reply
+  path: codex/pi through their runtime-mailbox binding, and OpenCode, the
+  Claude Code stdio server and the agy sentinel through a new expiring
+  runtime-continuity record.
 
 ## [0.2.0] - 2026-12-06
 

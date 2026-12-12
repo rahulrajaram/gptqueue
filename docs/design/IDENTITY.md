@@ -165,6 +165,14 @@ These apply to loopback under S1, independent of LAN credentials.
   (`late-correlated-reply.lua`): the replier presents the same verified native
   runtime mapping the ledger recorded (`to_runtime_mapping_key/value`) and
   holds its current runtime proof. Ledgers without the field are not checked.
+  Runtimes without a bound runtime mailbox (OpenCode, the Claude Code stdio
+  server, the agy sentinel) declare a stable host identity and record an
+  expiring continuity key plus runtime proof at every registration
+  (`src/core/runtime-continuity.ts`, kept outside `gptq:runtime-mailbox:*` so
+  it never pins a name against the reaper); sessions resumed by `session_id`
+  inherit it. Open (decision 2026-12-12, option B): Claude Code in daemon mode
+  and generic HTTP clients that register afresh cannot yet prove continuity,
+  since `register_agent` carries no runtime identity.
 
 ## Other open questions
 

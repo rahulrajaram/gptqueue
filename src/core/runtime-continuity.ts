@@ -1,0 +1,78 @@
+/**
+ * Runtime continuity for clients without a bound runtime mailbox (ID-5).
+ *
+ * Codex and Pi sidecars prove "same runtime" through their runtime-mailbox
+ * mapping (registered-shell/runtime-mailbox.ts). Clients whose name is not
+ * adopted through such a mapping (OpenCode, the Claude Code stdio server, the
+ * agy sentinel) still restart and keep answering tasks they received before
+ * the restart. They declare a stable host runtime identity, and this module
+ * records the same two facts the push scripts already check:
+ *
+ *   - a continuity key `{agent, working_directory}` for (client, runtime_id), and
+ *   - `gptq:runtime-proof:<agent>` naming that key, its value and the
+ *     agent's current registry value.
+ *
+ * A task's ledger copies the proof (bounded-push*.lua); a restarted replier
+ * that re-records the same key and value passes the same_runtime check
+ * instead of RECIPIENT_REGISTRATION_CHANGED. Unlike runtime-mailbox mappings,
+ * both keys expire (refreshed while the client lives), so they never pin a
+ * name against the registry reaper or exact retirement.
+ */
+import { createHash } from "node:crypto";
+import type { Redis } from "ioredis";
+import { SESSION_KEYS } from "./keys.js";
+
+/** Same lifetime as a task ledger: continuity older than any open ledger proves nothing. */
+export const RUNTIME_CONTINUITY_TTL_SECONDS = 604800;
+
+/** A stable identity supplied by the owning host (never inferred from the agent name). */
+export type RuntimeContinuityIdentity = Readonly<{
+  client: string;
+  runtimeId: string;
+  workingDirectory: string;
+}>;
+
+export const runtimeContinuityKey = (identity: RuntimeContinuityIdentity): string =>
+  `gptq:runtime-continuity:${createHash("sha256").update(JSON.stringify([identity.client, identity.runtimeId])).digest("hex")}`;
+
+/** The mapping value the push scripts compare byte for byte; deterministic for one agent and directory. */
+export const runtimeContinuityValue = (agent: string, identity: RuntimeContinuityIdentity): string =>
+  JSON.stringify({ agent, working_directory: identity.workingDirectory });
+
+/**
+ * KEYS: 1 continuity key, 2 session hash, 3 session lease, 4 agent sessions,
+ * 5 registry, 6 runtime proof. ARGV: 1 value, 2 agent, 3 session id, 4 ttl.
+ * Returns 1 recorded, 0 the session does not hold the agent (nothing written),
+ * 2 a bound runtime-mailbox proof owns this agent (left untouched).
+ */
+const RECORD_SCRIPT = `
+if redis.call('HGET', KEYS[2], 'agent_name') ~= ARGV[2]
+    or redis.call('EXISTS', KEYS[3]) ~= 1
+    or redis.call('SISMEMBER', KEYS[4], ARGV[3]) ~= 1 then return 0 end
+local registration = redis.call('HGET', KEYS[5], ARGV[2])
+if not registration then return 0 end
+local existing = redis.call('GET', KEYS[6])
+if existing then
+  local ok, proof = pcall(cjson.decode, existing)
+  if ok and type(proof) == 'table' and type(proof.key) == 'string'
+      and string.sub(proof.key, 1, 21) == 'gptq:runtime-mailbox:' then return 2 end
+end
+local ttl = tonumber(ARGV[4])
+redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
+redis.call('SET', KEYS[6], cjson.encode({key = KEYS[1], value = ARGV[1], registration = registration}), 'EX', ttl)
+return 1
+`;
+
+export type ContinuityRecord = Readonly<{ key: string; value: string }>;
+
+/** Record continuity for `agent` held by `sessionId`; null when nothing was recorded. */
+export const recordRuntimeContinuity = async (
+  redis: Redis, identity: RuntimeContinuityIdentity, agent: string, sessionId: string,
+): Promise<ContinuityRecord | null> => {
+  const key = runtimeContinuityKey(identity);
+  const value = runtimeContinuityValue(agent, identity);
+  const result = await redis.eval(RECORD_SCRIPT, 6, key, SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId),
+    SESSION_KEYS.agentSessions(agent), SESSION_KEYS.registry, SESSION_KEYS.runtimeProof(agent),
+    value, agent, sessionId, RUNTIME_CONTINUITY_TTL_SECONDS);
+  return result === 1 ? Object.freeze({ key, value }) : null;
+};
