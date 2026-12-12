@@ -31,14 +31,36 @@ import { GptQueueError } from "./errors.js";
  * ARGV: 1 agent name, 2 session id ('' when there is none)
  */
 /**
- * Bounded retry for the FINAL teardown close. The transport's onclose calls
- * `releaseOwnedRegistration()` once and then shuts down, so a single transient
+ * Bounded retry for the FINAL teardown release (record lookup and close). The
+ * transport's onclose calls `releaseOwnedRegistration()` once and then shuts
+ * down, so a single transient
  * failure there would strand the session record and its membership with nobody
- * left to release them — retention alone cannot help that caller. Each entry gets at most three close attempts
- * with two 50 ms delays. Redis operation time is additional.
+ * left to release them — retention alone cannot help that caller. Each entry gets at
+ * most three record-lookup attempts and three close attempts, each with two 50 ms
+ * delays. Redis operation time is additional.
  */
-const TEARDOWN_CLOSE_ATTEMPTS = 3;
-const TEARDOWN_CLOSE_RETRY_MS = 50;
+const TEARDOWN_RELEASE_ATTEMPTS = 3;
+const TEARDOWN_RELEASE_RETRY_MS = 50;
+
+/**
+ * Run `action` up to `attempts` times (at least once), pausing between tries.
+ * Resolves to the value on success, or `{ ok: false }` once every attempt failed;
+ * never rejects, so callers decide what a total failure means.
+ */
+async function withBoundedRetry<T>(
+  attempts: number,
+  action: () => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const limit = Math.max(1, attempts);
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return { ok: true, value: await action() };
+    } catch {
+      if (attempt >= limit) return { ok: false };
+      await new Promise((resolve) => setTimeout(resolve, TEARDOWN_RELEASE_RETRY_MS));
+    }
+  }
+}
 
 const UNREGISTER_SCRIPT = `
 ${purgeActorClaimsLua}
@@ -673,22 +695,21 @@ export class RedisClient {
    * per entry could race a mailbox recreated between the deletes.
    *
    * An entry is dropped only when its record is GONE or no longer ours. A
-   * transient failure re-retains it: dropping it there would leave an owned
-   * registration with no owner to release it — the leak this mechanism exists to
-   * prevent.
+   * transient failure — of the record lookup or of the close — is retried up to
+   * `attempts` times and then re-retains it: dropping it there would leave an
+   * owned registration with no owner to release it — the leak this mechanism
+   * exists to prevent.
    */
   private async releaseRetained(attempts = 1): Promise<void> {
     const retained = this._retainedOwned.splice(0);
     for (const entry of retained) {
-      let record: Awaited<ReturnType<SessionStore["getSession"]>>;
-      try {
-        record = await this.sessionStore.getSession(entry.sessionId);
-      } catch {
-        // The lookup itself failed: keep it for a later call rather than drop it.
+      const lookup = await withBoundedRetry(attempts, () => this.sessionStore.getSession(entry.sessionId));
+      if (!lookup.ok) {
+        // Every lookup attempt failed: keep it for a later call rather than drop it.
         this.retainForRelease(entry);
         continue;
       }
-      if (!record || record.agent_name !== entry.name) continue;
+      if (!lookup.value || lookup.value.agent_name !== entry.name) continue;
       await this.closeOwned(entry, attempts);
     }
   }
@@ -699,18 +720,8 @@ export class RedisClient {
    * path ever forgets an owned registration).
    */
   private async closeOwned(entry: Readonly<{ name: string; sessionId: string }>, attempts: number): Promise<void> {
-    for (let attempt = 1; attempt <= Math.max(1, attempts); attempt += 1) {
-      try {
-        await this.closeRegistration(entry.name, entry.sessionId);
-        return;
-      } catch {
-        if (attempt >= attempts) {
-          this.retainForRelease(entry);
-          return;
-        }
-        await new Promise((resolve) => setTimeout(resolve, TEARDOWN_CLOSE_RETRY_MS));
-      }
-    }
+    const closed = await withBoundedRetry(attempts, () => this.closeRegistration(entry.name, entry.sessionId));
+    if (!closed.ok) this.retainForRelease(entry);
   }
 
   /** Track an owned registration for release; matched on session so a retry never duplicates it. */
@@ -870,7 +881,7 @@ export class RedisClient {
     // step sees no stale member and the name is freed immediately, not on a TTL.
     // Bounded retry: this is the final teardown, so a transient failure here has no
     // later caller to fall back on.
-    await this.releaseRetained(TEARDOWN_CLOSE_ATTEMPTS);
+    await this.releaseRetained(TEARDOWN_RELEASE_ATTEMPTS);
 
     if (!owned) {
       this._agentName = null;
@@ -885,7 +896,7 @@ export class RedisClient {
     // Same bounded retry as above: teardown runs once (the transport then shuts
     // down), so a swallowed transient failure here would leave the owned session
     // and its membership alive with no owner left to release them.
-    await this.closeOwned(owned, TEARDOWN_CLOSE_ATTEMPTS);
+    await this.closeOwned(owned, TEARDOWN_RELEASE_ATTEMPTS);
     this.notifyIdentity();
     return owned.name;
   }

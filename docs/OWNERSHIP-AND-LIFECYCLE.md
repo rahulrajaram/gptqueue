@@ -164,11 +164,13 @@ Rules, as shipped:
 2. **A different owned registration is retained, not forgotten.** Cleanup would
    otherwise leak it: an agent left online with its name held and no owner to
    reap it. Records are matched on **name and session**, so a rotation is never
-   mistaken for the retained one. A release attempt that fails transiently is
-   retried a bounded number of times inside the same final teardown call, because
-   the transport tears down once and then shuts down. If every attempt fails the
-   entry stays tracked in case a later close happens; at the final teardown none
-   does, so its record is left to the next prune rather than being dropped here.
+   mistaken for the retained one. A release that fails transiently — either the
+   record lookup or the close itself — is retried a bounded number of times inside
+   the same final teardown call, because the transport tears down once and then
+   shuts down. (An interactive `close_session` or `unregister` makes one attempt
+   and keeps the entry for teardown.) If every attempt fails the entry stays
+   tracked in case a later close happens; at the final teardown none does, so its
+   record is left to the next prune rather than being dropped here.
    Only a record that is gone or no longer ours is dropped.
 3. **Teardown releases an owned registration non-destructively**: its session
    and heartbeat end (the agent goes offline, the name becomes free) while its

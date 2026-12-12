@@ -7,7 +7,7 @@
 import { privateRedisEnv } from "./helpers/test-redis.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { describe, it, expect, beforeAll, beforeEach, afterEach } from "vitest";
-import { spawnSync, execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdtemp, stat, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,8 @@ import {
   probeActivationReady,
   bindingAgrees,
 } from "../src/core/doctor-probe.js";
+// @ts-expect-error untyped local ESM tooling module
+import { ensureTestBuild } from "../scripts/lib/ensure-test-build.mjs";
 
 const ROOT = process.cwd();
 const SCRIPT = join(ROOT, "scripts/gptqueue-doctor.mjs");
@@ -42,8 +44,8 @@ describe("gptqueue-doctor CLI", () => {
   let workdir: string;
 
   // The script imports from dist/, so build once before the suite.
-  beforeAll(() => {
-    execSync("npm run build", { cwd: ROOT, stdio: "inherit" });
+  beforeAll(async () => {
+    await ensureTestBuild(ROOT);
   }, 180_000); // tsc under full-suite load exceeds the 10 s default hookTimeout
 
   beforeEach(async () => {

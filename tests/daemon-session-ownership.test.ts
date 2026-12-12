@@ -495,20 +495,49 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       expect(await queued("same-unregister")).toBe(0);
     });
 
-    it("a transient failure while releasing a retained session keeps it tracked for a later retry", async () => {
+    it("a transient lookup failure at final teardown is retried and the retained session released", async () => {
       const { c, first } = await reRegistered("same-retry");
+      // Teardown runs once and the transport then shuts down, so the lookup must
+      // be retried inside this call, exactly like the close.
       const spy = vi.spyOn(SessionStore.prototype, "getSession").mockRejectedValueOnce(new Error("transient redis failure"));
       try {
-        await c.releaseOwnedRegistration();
-        expect(spy, "the release attempted the retained session").toHaveBeenCalledTimes(1);
-        expect(await sessionExists(first.session_id), "the failed attempt does not drop it from tracking").toBe(true);
+        expect(await c.releaseOwnedRegistration()).toBe("same-retry");
+        expect(spy, "the lookup was attempted again, not re-retained").toHaveBeenCalledTimes(2);
+        expect(await sessionExists(first.session_id), "released by the retry, in this same teardown").toBe(false);
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("same-retry"), first.session_id)).toBe(0);
+        expect(await heartbeatAlive("same-retry"), "the name is freed now").toBe(false);
       } finally {
         spy.mockRestore();
       }
-      // Teardown retries what it still tracks instead of leaking it.
+    });
+
+    it("a lookup that fails on every teardown attempt stays bounded and tracked for a later close", async () => {
+      const { c, first } = await reRegistered("same-lookup-down");
+      const spy = vi.spyOn(SessionStore.prototype, "getSession").mockRejectedValue(new Error("redis down"));
+      try {
+        await c.releaseOwnedRegistration();
+        expect(spy.mock.calls.length, "bounded: exactly the configured attempts").toBe(3);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await sessionExists(first.session_id), "a total failure does not drop it from tracking").toBe(true);
       await c.releaseOwnedRegistration();
       expect(await sessionExists(first.session_id), "a later teardown releases it").toBe(false);
-      expect(await redis.sismember(SESSION_KEYS.agentSessions("same-retry"), first.session_id)).toBe(0);
+    });
+
+    it("an interactive close makes one lookup attempt and keeps the retained session for teardown", async () => {
+      const { c, first } = await reRegistered("same-close-once");
+      const spy = vi.spyOn(SessionStore.prototype, "getSession").mockRejectedValueOnce(new Error("transient redis failure"));
+      try {
+        await c.closeCurrentSession();
+        expect(spy, "interactive paths do not retry").toHaveBeenCalledTimes(1);
+        expect(await sessionExists(first.session_id), "kept, not dropped").toBe(true);
+      } finally {
+        spy.mockRestore();
+      }
+      await c.releaseOwnedRegistration();
+      expect(await sessionExists(first.session_id), "teardown releases what the close kept").toBe(false);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions("same-close-once"), first.session_id)).toBe(0);
     });
 
     it("unregister deletes the name's records exactly once, after closing retained sessions", async () => {
