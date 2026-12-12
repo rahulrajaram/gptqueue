@@ -37,17 +37,20 @@ accepted from the caller, under the single-user trust model in
 
 ## Standards that bind a future credentialed path
 
-Verified against primary sources on 2026-12-05.
+Primary sources: the MCP
+[authorization specification, revision 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization),
+its [client registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
+page, and the [current revision index](https://modelcontextprotocol.io/specification/latest).
 
-- **MCP authorization, latest revision 2026-07-28.** Authorization is optional;
+- **MCP authorization (revision 2026-07-28).** Authorization is optional;
   a protected server is an OAuth 2.1 resource server and must validate token
   audience. Clients must send RFC 8707 resource indicators; servers must not
   pass tokens through. Tokens go in the header on every request, never the query
   string; short-lived tokens are recommended.
 - **Registration.** Pre-registration (hand-issued client information) is the
   first-priority mechanism. Client ID Metadata Documents are SHOULD-support but
-  require each client to host an HTTPS document. Dynamic Client Registration
-  (RFC 7591) is **deprecated** as of 2026-07-28.
+  require each client to host an HTTPS document. The client registration page
+  marks Dynamic Client Registration (RFC 7591) as deprecated.
 - **OAuth 2.1** is still an IETF draft. Its other dependencies (RFC 6750, 8414,
   8707, 9728, 9207) are Standards Track RFCs. A built-in issuer should follow
   RFC 9068 (JWT access tokens) and RFC 9700 §2.2–2.3 (audience restriction,
@@ -87,7 +90,7 @@ issuer-key scope remain open.
 ### I-2 Authorization model
 
 Explicit tuples in Redis, evaluated in Lua, default-deny where a policy record
-exists:
+exists (`group:<g>` is the internal notation for the address `@<g>`):
 
 ```
 mailbox:<n>#owner@<agent>
@@ -106,8 +109,10 @@ first slices: a second service and per-call latency for a tiny tuple set.
 
 ### I-3 Held-name semantics under network auth
 
-Settled earlier and not reopened: a held explicit name fails `AGENT_NAME_HELD`
-(never a silent suffix), no automatic sharing on transfer, permanent retire and
+Settled earlier and not reopened: the server never silently suffixes a held
+explicit name; registration fails `AGENT_NAME_HELD`. (The Claude Code client's
+visible fallback name, recorded as `name_origin` in its session record, is a
+separate client-side behaviour.) Also settled: no automatic sharing on transfer, permanent retire and
 forward records.
 
 | Option | Shape | Effect |
@@ -128,7 +133,7 @@ A machine running three agents presents one certificate and holds three tokens.
 Liveness stays a same-host fact; across hosts, token expiry is the only proxy,
 which is why short TTLs are not optional.
 
-## Open loopback-hardening proposals
+## Loopback hardening (approved 2026-12-12, not yet implemented)
 
 These apply to loopback under S1, independent of LAN credentials.
 
@@ -138,27 +143,27 @@ These apply to loopback under S1, independent of LAN credentials.
   binding is enforced in the tool layer. The per-push proof under development
   (session `agent_name`, lease, session-set membership and registry presence,
   re-read atomically in the push script) is gated on `type == task` only.
-  Proposal: extend it to `result` and `error`, so a reply cannot be forged
+  Approved: extend it to `result` and `error`, so a reply cannot be forged
   under another name; proof for quiet classes (`status`, `ping`) is optional
   hardening. Allowlists on non-`task` types inherit the weaker assurance until
   this lands.
 - **ID-5: owned replies must check the replier's registration continuity.**
-  The in-development task ledger records `to_registration_value` (the
-  replier's registration when the task was sent), but the push path does not
+  The task ledger (`src/core/task-ledger.ts`, keys `gptq:task-ledger:<id>`)
+  ships today; the in-development `to_registration_value` field records the
+  replier's registration when the task was sent, but the push path does not
   compare it with the registry's current value. If the replier's name is taken
   over, the new holder's `result` is still treated as owned: it wakes the
-  requester and settles the request. Proposal: honour a reply as owned only if
-  the current registration equals the ledgered `to_registration_value`;
-  otherwise deliver it as unowned (quiet) and do not settle. Whether a mismatch
-  is refused or late-delivered is to be pinned at implementation. No schema
-  change is needed.
+  requester and settles the request. Approved 2026-12-12: the push path
+  refuses a reply whose ledgered `to_registration_value` does not match the
+  current registration of the task's recipient (the replier); nothing is
+  written and the request is not settled. Only the exact refusal code is open.
 
 ## Other open questions
 
 - What principal an allowlist entry names (mailbox name, seat, or credential
   subject), and whether rights transfer with an audited name takeover.
-- Who may write each tuple class after G1 (owner = creating session is the
-  proposed next step).
+- Who may write each tuple class after G1 (delegating writes to a designated
+  owner session is the proposed next step).
 - Cross-host liveness, if I-3 option 2 is ever chosen.
 - Server-side MCP discovery for the credentialed path: RFC 9728
   `/.well-known/oauth-protected-resource` and a `WWW-Authenticate` challenge,

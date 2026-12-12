@@ -46,10 +46,14 @@ recipient. It has two scopes, checked at two points:
 ## Membership model
 
 **Address (G2).** A group is addressed through the same `to` field as a
-mailbox. The sigil lets registration refuse the whole class through the existing
-reserved-name check in `src/core/session-store.ts` (`AGENT_NAME_RESERVED`), and
-lets `resolveRecipient` in `src/mcp-server/tools/send-message.ts` branch
-lexically before any Redis lookup, so no agent can shadow a group. The rejected
+mailbox. Today the reserved-name check in `src/core/session-store.ts` is a
+single equality test against `gptqueue-system` (`AGENT_NAME_RESERVED`), and
+agent names may contain `@` (see the name charset in
+[CLAUDE_CODE_INTEGRATION.md](../CLAUDE_CODE_INTEGRATION.md)). G2 therefore
+requires extending that check to refuse any name starting with `@`, and
+existing names that start with `@` need a migration. The sigil then lets
+`resolveRecipient` in `src/mcp-server/tools/send-message.ts` branch lexically
+before any Redis lookup, so no agent can shadow a group. The rejected
 alternative, a shared namespace with a definition-time collision check, would
 need an atomic check across two scripts and is open to a race.
 
@@ -99,7 +103,8 @@ mailbox:<name>#allowed_sender@<mailbox>
 mailbox:<name>#allowed_sender@group:<other>
 ```
 
-A group listing itself means "members may send". Depth is 1. A group is never
+`group:<gid>` is the internal tuple notation for the address `@<gid>`. A group
+listing itself means "members may send". Depth is 1. A group is never
 the `from` of a message.
 
 **By message type.**
@@ -184,9 +189,9 @@ resolves is refused per member.
 - **What an allowlist entry names** (mailbox name, seat, or credential subject),
   and whether a name's rights transfer with an audited takeover. Depends on
   [IDENTITY.md](IDENTITY.md).
-- **Sender proof per message type** and **owned-reply continuity**: see ID-2 and
-  ID-5 in [IDENTITY.md](IDENTITY.md).
-- Delegated writes after G1 (owner = creating session), and self-leave.
+- **Sender proof per message type** and **owned-reply continuity**: approved
+  2026-12-12 as ID-2 and ID-5, not yet implemented; see [IDENTITY.md](IDENTITY.md).
+- Delegating writes to a designated owner session after G1, and self-leave.
 - Draft bounds (64 members, 32 sender entries).
 - Follow-ons: shared team inbox (F3), quorum or first-claim group tasks,
   `groups.json` import through the doctor CLI, seat-referenced entries.
