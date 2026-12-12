@@ -7,6 +7,7 @@ import { createHookLog, type HookBindingLog } from "./lifecycle-log.js";
 import type { CodexRpcClient } from "./codex-runtime.js";
 import { runCodexStop } from "./codex-stop-gate.js";
 import { probeClient } from "../claude/inbox-probe.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { SESSION_KEYS } from "../core/keys.js";
 import { TurnStateStore } from "../core/turn-state.js";
 
@@ -29,7 +30,7 @@ type CodexHookEvent = z.infer<typeof eventSchema>;
  * fallback applies (R1).
  */
 export const recordRunning = async (event: CodexHookEvent, at: string, client?: Redis, redisUrl?: string): Promise<void> => {
-  const redis = client ?? probeClient(redisUrl);
+  const redis = client ?? probeClient(redisUrl, { source: redisUrl ? "--redis-url" : "REDIS_URL" });
   try {
     const raw = await redis.get(SESSION_KEYS.runtimeMailbox("codex", event.session_id));
     const agent = raw === null ? null : (JSON.parse(raw) as { agent?: unknown }).agent;
@@ -142,7 +143,14 @@ export const runCodexHook = async (options: Readonly<{ redisUrl?: string }> = {}
     // Synchronous, per turn, on every daemon thread: no binding work and no per-turn log file.
     // A hung Redis must not hold the turn: every command gives up after 3 s and the gate fails open.
     // Probe the configured sidecar URL (R1); without one the REDIS_URL/db 0 fallback applies.
-    const redis = probeClient(options.redisUrl, { commandTimeoutMs: 3000 });
+    // A malformed URL fails the gate open (logged), never reaching ioredis's localhost fallback.
+    const redisUrl = checkResolvedRedisUrl(options.redisUrl, process.env, "redis://127.0.0.1:6379/0");
+    if (!redisUrl.ok) {
+      console.error(`[gptqueue] ${JSON.stringify({ event: "redis_url_invalid", message: redisUrl.reason })}`);
+      process.stdout.write("{}");
+      return;
+    }
+    const redis = probeClient(redisUrl.url, { commandTimeoutMs: 3000 });
     try {
       process.stdout.write(await runCodexStop(parsed, redis));
     } finally {

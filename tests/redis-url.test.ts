@@ -8,11 +8,14 @@
  */
 import { describe, expect, it, beforeAll } from "vitest";
 import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Redis } from "ioredis";
 import {
-  checkRedisUrl, checkResolvedRedisUrl, InvalidRedisUrlError, redactRedisUrl, requireRedisUrl, resolveRedisUrl,
+  checkRedisUrl, checkResolvedRedisUrl, InvalidRedisUrlError, ioredisTarget, parseRedisTarget, redactRedisUrl, requireRedisUrl, resolveRedisUrl,
 } from "../src/core/redis-url.js";
+import { runClaudeHook } from "../src/claude/hook.js";
 import { parseTurnStateArgs } from "../src/core/turn-state-cli.js";
 import { parseWatchdogArgs } from "../src/core/watchdog-report.js";
 import { parseRegistrationsArgs } from "../src/core/registration-audit.js";
@@ -69,12 +72,35 @@ const INVALID = [
   "redis://host\n",
   "/run/redis.sock?db=16",
   "//run/redis.sock",
+  // Accepted by a plain URL parser but read differently by ioredis.
+  "redis://%68ost",
+  "redis://evil.com%40good",
+  "redis://host?db=x",
+  // Newly refused spellings that ioredis used to accept.
+  "host:6379",
+  "unix:/run/redis.sock",
+  "/run/redis.sock?family=6",
+  "redis://u:pass word@host",
+  "/run/my redis.sock",
 ];
 
 describe("checkRedisUrl", () => {
   it.each(VALID)("accepts %s", (value) => {
     expect(checkRedisUrl(value)).toEqual({ ok: true, url: value });
     expect(requireRedisUrl(value)).toBe(value);
+  });
+
+  it.each(VALID)("reads %s exactly as ioredis resolves it", (value) => {
+    const parsed = parseRedisTarget(value);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) expect(ioredisTarget(value)).toEqual(parsed.target);
+  });
+
+  it("refuses percent-encoded hosts that ioredis resolves elsewhere", () => {
+    // Observed without connecting: lazyConnect options only.
+    expect(ioredisTarget("redis://%68ost")).toMatchObject({ host: "localhost", port: 6379 });
+    expect(ioredisTarget("redis://evil.com%40good")).toMatchObject({ host: "evil.com" });
+    expect(checkRedisUrl("redis://%68ost")).toMatchObject({ ok: false, reason: expect.stringContaining("percent-encoding") });
   });
 
   it.each(INVALID)("refuses %j", (value) => {
@@ -121,6 +147,17 @@ describe("error messages", () => {
     expect(redactRedisUrl("/run/a@b/redis.sock")).toBe("/run/a@b/redis.sock");
   });
 
+  it("redact credential-bearing query values and fragments", () => {
+    expect(redactRedisUrl("redis://host:1/0?password=hunter2&db=3&family=6")).toBe("redis://host:1/0?password=***&db=3&family=6");
+    expect(redactRedisUrl("redis://host?username=u&sentinelPassword=x#frag")).toBe("redis://host?username=***&sentinelPassword=***#***");
+    expect(redactRedisUrl("/run/r.sock?password=hunter2")).toBe("/run/r.sock?password=***");
+    expect(redactRedisUrl("redis://:pw@host?password=a@b")).not.toContain("a@b");
+    let message = "";
+    try { requireRedisUrl("redis://host:notaport?password=hunter2", "REDIS_URL"); } catch (error) { message = (error as Error).message; }
+    expect(message).toContain("password=***");
+    expect(message).not.toContain("hunter2");
+  });
+
   it("report a bad port", () => {
     expect(checkRedisUrl("redis://host:notaport")).toMatchObject({ ok: false, reason: expect.stringContaining("port") });
   });
@@ -141,8 +178,13 @@ describe("resolveRedisUrl", () => {
 
 describe("library entry points refuse before constructing a client", () => {
   it("RedisClient and probeClient throw InvalidRedisUrlError", () => {
-    expect(() => new RedisClient(null, "redis://host:notaport")).toThrow(InvalidRedisUrlError);
-    expect(() => probeClient("redis://")).toThrow(InvalidRedisUrlError);
+    // Unroutable (RFC 5737) host and lazyConnect: a regression cannot reach any real Redis.
+    expect(() => new RedisClient(null, "redis://192.0.2.1:notaport")).toThrow(InvalidRedisUrlError);
+    expect(() => probeClient("redis://", { lazyConnect: true })).toThrow(InvalidRedisUrlError);
+  });
+
+  it("probeClient names the source a hook passes", () => {
+    expect(() => probeClient("redis:/x", { lazyConnect: true, source: "REDIS_URL" })).toThrow(/Invalid Redis URL from REDIS_URL/u);
   });
 
   it("CLI parsers report a malformed URL as a usage error", () => {
@@ -152,6 +194,27 @@ describe("library entry points refuse before constructing a client", () => {
     expect(parseWatchdogArgs(["--status", "--redis-url", "redis://host:notaport"], {})).toMatchObject({ ok: false });
     expect(parseRegistrationsArgs(["--json", "--since", "2026-01-01T00:00:00Z", "--until", "2026-01-02T00:00:00Z", "--redis-url", "unix:"], {}))
       .toEqual(expect.stringContaining("Invalid Redis URL"));
+  });
+});
+
+describe("Claude hook", () => {
+  it("degrades to a logged no-op on a malformed REDIS_URL instead of failing the turn", async () => {
+    const writes: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    try {
+      const env = { REDIS_URL: "redis://:hunter2@", HOME: "/nonexistent" };
+      expect(await runClaudeHook(["stop"], "{}", "/nonexistent", env)).toEqual({ stdout: null, exitCode: 0 });
+      expect(await runClaudeHook(["user-prompt-submit"], "{}", "/nonexistent", env)).toEqual({ stdout: null, exitCode: 0 });
+      const start = await runClaudeHook(["session-start"], "{}", "/nonexistent", env);
+      expect(start.exitCode).toBe(0);
+      expect(JSON.parse(start.stdout ?? "{}").systemMessage).toContain("Invalid Redis URL from REDIS_URL");
+    } finally {
+      process.stderr.write = original;
+    }
+    const events = writes.map((line) => JSON.parse(line) as { event: string; message: string });
+    expect(events.map((e) => e.event)).toEqual(["redis_url_invalid", "redis_url_invalid", "redis_url_invalid"]);
+    expect(writes.join("")).not.toContain("hunter2");
   });
 });
 
@@ -171,5 +234,47 @@ describe("gptqueue-server startup", () => {
     expect(line.event).toBe("redis_url_invalid");
     expect(line.message).toContain("Invalid Redis URL from REDIS_URL");
     expect(result.stderr).not.toContain("hunter2");
+  });
+});
+
+describe("other entry points refuse a malformed URL at startup", () => {
+  const ROOT = process.cwd();
+  beforeAll(async () => { await ensureTestBuild(ROOT); }, 180_000);
+
+  const run = (bin: string, args: readonly string[], extraEnv: NodeJS.ProcessEnv) => {
+    const scratch = mkdtempSync(join(tmpdir(), "gptq-redis-url-"));
+    try {
+      const env: NodeJS.ProcessEnv = { ...process.env, GPTQ_AGY_RUNTIME_DIR: scratch, XDG_RUNTIME_DIR: scratch, ...extraEnv };
+      delete env.GPTQUEUE_DAEMON_URL;
+      delete env.GPTQ_AGENT_NAME;
+      const result = spawnSync(process.execPath, [join(ROOT, "bin", bin), ...args], { cwd: ROOT, env, encoding: "utf8", input: "", timeout: 20_000 });
+      return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+
+  it("gptqueue-http exits 1 before listening", () => {
+    const result = run("gptqueue-http", ["--port", "0"], { REDIS_URL: "redis://:hunter2@" });
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("REFUSING TO START: Invalid Redis URL from REDIS_URL");
+    expect(result.stderr).not.toContain("hunter2");
+  });
+
+  it("gptqueue-agy-mcp exits 1 with redis_url_invalid", () => {
+    const result = run("gptqueue-agy-mcp", [], { REDIS_URL: "redis://host:notaport", GPTQUEUE_WORKER: "1" });
+    expect(result.status).toBe(1);
+    const events = result.stderr.trim().split("\n").map((line) => JSON.parse(line) as { event: string; message?: string });
+    expect(events.at(-1)).toMatchObject({ event: "redis_url_invalid", message: expect.stringContaining("REDIS_URL") });
+  });
+
+  it("gptqueue-doctor reports it as an option error (exit 2; remap exit 1)", () => {
+    const agent = run("gptqueue-doctor", ["agent", "--redis-url", "redis://u:hunter2@", "--agent", "x"], {});
+    expect(agent.status).toBe(2);
+    expect(agent.stderr).toContain("Invalid Redis URL from --redis-url");
+    expect(agent.stderr).not.toContain("hunter2");
+    const remap = run("gptqueue-doctor", ["remap-runtime-mailbox", "--redis-url", "redis:/x", "--client", "codex", "--runtime-id", "r", "--from", "a", "--to", "b"], {});
+    expect(remap.status).toBe(1);
+    expect(remap.stderr).toContain("Invalid Redis URL from --redis-url");
   });
 });
