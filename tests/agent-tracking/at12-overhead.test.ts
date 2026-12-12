@@ -32,6 +32,11 @@ const tsFiles = (dir: string): string[] =>
 
 /** Model-visible tool registration sites per file, as of f4a22d0 (before agent tracking). */
 const TOOL_SITES_BASELINE: Record<string, number> = {
+  // The agy CLI client and the Claude peer-details adapter register their own
+  // tools; recording their real counts keeps the guard exact (a NEW site still
+  // trips it).
+  "src/agy/mcp.ts": 20,
+  "src/claude/peer-details.ts": 1,
   "src/experimental-wrapper/bridge.ts": 4,
   "src/experimental-wrapper/pi-tools.ts": 2,
   "src/registered-shell/diagnostic-tools.ts": 6,
