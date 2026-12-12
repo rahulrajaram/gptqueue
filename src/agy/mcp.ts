@@ -488,7 +488,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "claim_tasks",
-    "[safety: writable] Atomically claim a batch of pending messages for at-least-once processing. Pass session_id from gptqueue-agy-attach.",
+    "[safety: writable] Atomically claim a batch of pending messages for at-least-once processing, waking mail (tasks, owned replies) before quiet mail, FIFO within each. Pass session_id from gptqueue-agy-attach.",
     claimTasksSchema.shape,
     WRITABLE,
     async (params) =>
