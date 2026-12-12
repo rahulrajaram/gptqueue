@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { RedisClient } from "./redis-client.js";
 import { GPTQUEUE_INSTRUCTIONS, registerTools } from "../transports/setup-tools.js";
 import { VERSION } from "../version.js";
-import { holdToolCallsUntil, registerClaudeAware, registerUntilFinal, startClaudeSessionRecord } from "../claude/mcp-record.js";
+import { claudeRuntimeContinuity, holdToolCallsUntil, registerClaudeAware, registerUntilFinal, startClaudeSessionRecord } from "../claude/mcp-record.js";
 import { isWorkerSession } from "../claude/worker-mode.js";
 
 /**
@@ -35,6 +35,9 @@ export async function startStdioServer(registerAdapterTools?: (server: McpServer
   // Under Claude Code, publish the identity this server holds so the session's
   // hooks and inbox watcher use it instead of re-deriving a name (ID-2).
   const claudeRecord = workerSession ? null : startClaudeSessionRecord(redisClient);
+  // ID-5: a restarted server for the same Claude session can still answer its pre-restart tasks.
+  const continuity = workerSession ? null : claudeRuntimeContinuity();
+  if (continuity) redisClient.setRuntimeContinuity(continuity);
 
   // Auto-register if name provided via CLI arg or env var (backward compat).
   // Under Claude, registration may wait up to a lease TTL for an old-format

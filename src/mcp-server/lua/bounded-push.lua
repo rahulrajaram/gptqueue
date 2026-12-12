@@ -7,14 +7,70 @@
 -- KEYS[5] (COR-F2): the recipient's forwarding tombstone. A retired or
 -- adopted provisional name answers {-1, target|'retired'} so the caller
 -- forwards or refuses, instead of pushing into a queue nothing will claim.
+-- Refusals before any write: {-2} sender binding (ID-2), {-4} replier
+-- registration changed since the task (ID-5), {-3} requester continued.
+-- ID-5 continuity exemption: the replier presents (and the sender proof has
+-- verified) the same native runtime mapping the task ledgered for its
+-- recipient, and holds that mapping's current runtime proof.
+local function same_runtime(task, replier, key, value)
+  if key == '' or task.to_runtime_mapping_key ~= key or task.to_runtime_mapping_value ~= value then return false end
+  local raw = redis.call('GET', 'gptq:runtime-proof:' .. replier)
+  if not raw then return false end
+  local ok, proof = pcall(cjson.decode, raw)
+  return ok and type(proof) == 'table' and proof.key == key and proof.value == value
+    and proof.registration == redis.call('HGET', 'gptq:registry', replier)
+end
 local envelope = cjson.decode(ARGV[1])
--- A requester may adopt after public recipient resolution. Do not let that
--- race write a correlated reply into a newly reused old-name mailbox.
+-- ID-2: optional authenticated sender context (ARGV[12] session, ARGV[13..14]
+-- runtime mapping). When a session is presented, its binding to the sender
+-- name ARGV[8] is rechecked here, atomically with the queue write, for EVERY
+-- message type. Senders with no session (gptqueue's own internal senders)
+-- are not subject to it; see docs/OPERATING_RULES.md section 6.
+local session = ARGV[12] or ''
+local mappingKey, mappingValue = ARGV[13] or '', ARGV[14] or ''
+if session ~= '' then
+  if redis.call('HGET', 'gptq:session:' .. session, 'agent_name') ~= ARGV[8]
+      or redis.call('EXISTS', 'gptq:lease:' .. session) ~= 1
+      or redis.call('SISMEMBER', 'gptq:agent-sessions:' .. ARGV[8], session) ~= 1
+      or redis.call('HEXISTS', 'gptq:registry', ARGV[8]) ~= 1 then return {-2, ''} end
+  if (mappingKey == '') ~= (mappingValue == '') then return {-2, ''} end
+  if mappingKey ~= '' then
+    local ok, mapping = pcall(cjson.decode, mappingValue)
+    if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[8]
+        or redis.call('GET', mappingKey) ~= mappingValue then
+      -- Sender proof rests on the session. A stale runtime-continuity record
+      -- (core/runtime-continuity.ts) only matters to ID-5: drop it, never refuse.
+      if string.sub(mappingKey, 1, 24) ~= 'gptq:runtime-continuity:' then return {-2, ''} end
+      mappingKey, mappingValue = '', ''
+    end
+  end
+elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
+-- Accepted-but-unverified ID-5 case, reported as the success reply's third element.
+local unverified = ''
 if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'table'
     and type(envelope.payload.in_reply_to) == 'string' then
   local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
   if taskRaw then
     local ok, task = pcall(cjson.decode, taskRaw)
+    -- ID-5, enforced only when provable: when the task ledgered a runtime
+    -- identity for its recipient, a re-registered replier must prove that same
+    -- runtime (the continuity rule late-correlated-reply.lua applies), or the
+    -- reply is refused, writing nothing. Without a ledgered runtime (generic
+    -- clients, pre-upgrade ledgers) the reply is accepted; the caller logs
+    -- the unverified registration change.
+    if ok and type(task) == 'table' and task.to == envelope.from
+        and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) == 'string'
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
+        and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+    if ok and type(task) == 'table' and task.to == envelope.from
+        and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) ~= 'string'
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
+      unverified = 'unverified_registration_change'
+    end
+    -- A requester may adopt after public recipient resolution. Do not let that
+    -- race write a correlated reply into a newly reused old-name mailbox.
     if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
         then
       local adopted = type(task.from_session_tag) == 'string' and
@@ -27,22 +83,6 @@ if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'ta
 end
 local forwarded = redis.call('GET', KEYS[5])
 if forwarded then return {-1, forwarded} end
--- Optional authenticated task admission context. The session and runtime
--- mapping are checked here, in the same atomic step as the queue write.
-local session = ARGV[12] or ''
-local mappingKey, mappingValue = ARGV[13] or '', ARGV[14] or ''
-if ARGV[4] == 'task' and session ~= '' then
-  if redis.call('HGET', 'gptq:session:' .. session, 'agent_name') ~= ARGV[8]
-      or redis.call('EXISTS', 'gptq:lease:' .. session) ~= 1
-      or redis.call('SISMEMBER', 'gptq:agent-sessions:' .. ARGV[8], session) ~= 1
-      or redis.call('HEXISTS', 'gptq:registry', ARGV[8]) ~= 1 then return {-2, ''} end
-  if (mappingKey == '') ~= (mappingValue == '') then return {-2, ''} end
-  if mappingKey ~= '' then
-    local ok, mapping = pcall(cjson.decode, mappingValue)
-    if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[8]
-        or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
-  end
-elseif ARGV[4] == 'task' and (mappingKey ~= '' or mappingValue ~= '') then return {-2, ''} end
 local current = redis.call('LLEN', KEYS[1])
 local refusal = adm_refusal(KEYS[1], current, tonumber(ARGV[2]), ARGV[4] == 'task' or (ARGV[5] == '1' and adm_owner(KEYS[4]) == ARGV[8]), ARGV[7], ARGV[11])
 if refusal then return {0, '', refusal} end
@@ -86,4 +126,4 @@ elseif (ARGV[4] == 'result' or ARGV[4] == 'error') and owned then
   redis.call('SET', KEYS[7], ARGV[10], 'EX', 604800)
 end
 if ARGV[6] == '1' then redis.call('SET', KEYS[4], ARGV[7], 'EX', 604800) end
-return {1, ''}
+return {1, '', unverified}

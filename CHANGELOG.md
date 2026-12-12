@@ -14,6 +14,24 @@ All notable changes to this project are documented here. The format follows
   FIFO. Mail already queued at upgrade needs no migration: it is classified
   when claimed.
 
+### Security
+- **Sender proof covers every message type (ID-2).** A send made through a
+  registered session is rechecked in the push script, atomically with the
+  queue write, for `result`, `error`, `status` and `ping` as well as `task`: a
+  session can no longer push any type under a name it does not hold
+  (`SESSION_UNAVAILABLE`, nothing written). Sessionless internal senders
+  (watchdog, dead-letter notice) are unchanged.
+- **Replies check the replier's registration continuity (ID-5), when provable.**
+  A correlated `result`/`error` from a re-registered recipient is refused with
+  the new code `RECIPIENT_REGISTRATION_CHANGED` (nothing written, request not
+  settled) when the task recorded the recipient's runtime identity and the
+  replier does not prove that same runtime. Without a recorded runtime
+  (generic clients, tasks sent before this release) the reply is accepted as
+  before and logged as `reply_registration_unverified`. Codex/pi prove their
+  runtime through their runtime-mailbox binding; OpenCode, the Claude Code
+  stdio server and the agy sentinel through a new expiring runtime-continuity
+  record.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

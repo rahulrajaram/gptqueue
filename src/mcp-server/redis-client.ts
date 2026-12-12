@@ -16,6 +16,10 @@ import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
+import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+
+/** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
+const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
 
 /**
  * Retire a name in ONE atomic step (RF5): close this client's session, then
@@ -157,6 +161,9 @@ export class RedisClient {
   private _retainedOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
   /** Set only after restoreRuntimeMailbox verified the service mapping. Rechecked by admission Lua. */
   private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
+  /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
+  private runtimeContinuity: RuntimeContinuityIdentity | null = null;
+  private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
   private readonly custodyStore: CustodyStore;
@@ -218,6 +225,47 @@ export class RedisClient {
   /** Internal runtime adapter hint; never treated as authority without Redis's atomic recheck. */
   noteVerifiedRuntimeMapping(agent: string, key: string, value: string): void {
     this.verifiedRuntimeMapping = { agent, key, value };
+  }
+
+  /**
+   * ID-5: declare the stable host runtime this client speaks for (OpenCode
+   * session, Claude process, agy conversation). Every registration then
+   * records its continuity, refreshed on the heartbeat, so this runtime can
+   * still answer tasks it received before a restart. Call before register().
+   */
+  setRuntimeContinuity(identity: RuntimeContinuityIdentity): void {
+    this.runtimeContinuity = Object.freeze({ ...identity });
+  }
+
+  /** Record (or refresh) this runtime's continuity for the held name; best effort. */
+  private async refreshRuntimeContinuity(): Promise<void> {
+    const identity = this.runtimeContinuity, agent = this._agentName, sid = this._sessionId;
+    if (!identity || !agent || !sid) return;
+    try {
+      const recorded = await recordRuntimeContinuity(this.redis, identity, agent, sid);
+      this.continuityRecordedAt = Date.now();
+      if (recorded) this.verifiedRuntimeMapping = { agent, ...recorded };
+      else if (this.verifiedRuntimeMapping?.key.startsWith("gptq:runtime-continuity:")) this.verifiedRuntimeMapping = null;
+    } catch (error) {
+      process.stderr.write(`${JSON.stringify({ event: "runtime_continuity_failed", agent, message: (error as Error).message })}\n`);
+    }
+  }
+
+  /**
+   * A resumed (borrowed) session presents the continuity its name's owner
+   * recorded, only while that proof names the current registration and its
+   * key still holds the value; the push scripts recheck all of it.
+   */
+  private async inheritRuntimeContinuity(agent: string): Promise<void> {
+    try {
+      const [proofRaw, registration] = await Promise.all([
+        this.redis.get(SESSION_KEYS.runtimeProof(agent)), this.redis.hget(SESSION_KEYS.registry, agent)]);
+      const proof = JSON.parse(proofRaw ?? "null") as { key?: unknown; value?: unknown; registration?: unknown } | null;
+      if (!proof || typeof proof.key !== "string" || typeof proof.value !== "string"
+        || !proof.key.startsWith("gptq:runtime-continuity:") || proof.registration !== registration) return;
+      if (await this.redis.get(proof.key) !== proof.value) return;
+      if (this._agentName === agent) this.verifiedRuntimeMapping = { agent, key: proof.key, value: proof.value };
+    } catch { /* no continuity to present; sends still work without it */ }
   }
 
   private taskAdmissionIdentity(): TaskAdmissionIdentity | undefined {
@@ -473,6 +521,8 @@ export class RedisClient {
     // connection already owns stays tracked separately.
     this._ownership = "borrowed";
     this.verifiedRuntimeMapping = null;
+    if (this.runtimeContinuity) await this.refreshRuntimeContinuity();
+    else await this.inheritRuntimeContinuity(session.agent_name);
 
     if (this.backgroundRefresh) {
       // Refresh the lease to prove we're alive
@@ -671,6 +721,8 @@ export class RedisClient {
     // fails this publish (an unusable audit key records an audit gap).
     await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata));
     await this.mailbox.ensureMailbox(name);
+    // ID-5: before any task can be ledgered against this registration.
+    await this.refreshRuntimeContinuity();
 
     // Start both session lease refresh and legacy heartbeat
     this.sessionStore.startLeaseRefresh(session.session_id);
@@ -704,6 +756,9 @@ export class RedisClient {
           "EX",
           HEARTBEAT_TTL
         );
+        if (this.runtimeContinuity && Date.now() - this.continuityRecordedAt >= CONTINUITY_REFRESH_MS) {
+          await this.refreshRuntimeContinuity();
+        }
       } catch {
         // Swallow errors from closed connections during shutdown
       }
@@ -958,6 +1013,10 @@ export class RedisClient {
 
   async sendMessage(message: QueueMessage): Promise<boolean> {
     this.requireRegistered();
+    // Unproven in-process injection API: no tool path uses it, and test
+    // fixtures rely on it to inject mail from arbitrary senders. Tool sends
+    // use sendMessageWithOutcome/sendMessageIdempotent, which present the
+    // session for the push script's sender proof (ID-2).
     return this.mailbox.send(message);
   }
 

@@ -88,13 +88,14 @@ describe("verified delayed correlated replies", () => {
     const mappingKey = SESSION_KEYS.runtimeMailbox(responderBinding.client, responderBinding.runtime_id);
     const mappingValue = (await redis.get(mappingKey))!;
     await redis.set(mappingKey, JSON.stringify({ agent: "unrelated", working_directory: responderBinding.working_directory }));
-    expect((await send(resumedResponder, reply)).error).toMatchObject({ code: "unknown_recipient" });
+    // ID-5: the re-registered responder no longer proves the ledgered runtime: the typed refusal, as on the push path.
+    await expect(send(resumedResponder, reply)).rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
     expect(await redis.llen(SESSION_KEYS.queue(requesterAddress))).toBe(0);
     await redis.set(mappingKey, mappingValue);
     const proofKey = SESSION_KEYS.runtimeProof(responderAddress);
     const proof = (await redis.get(proofKey))!;
     await redis.del(proofKey);
-    expect((await send(resumedResponder, reply)).error).toMatchObject({ code: "unknown_recipient" });
+    await expect(send(resumedResponder, reply)).rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
     expect(await redis.llen(SESSION_KEYS.queue(requesterAddress))).toBe(0);
     await redis.set(proofKey, proof);
     const first = await send(resumedResponder, reply);

@@ -237,6 +237,9 @@ export const startAgySentinel = async (
   const maxFailures = Math.max(1, config.maxConsecutiveFailures ?? 3);
 
   const client = new RedisClient(null, config.redisUrl);
+  // ID-5: a restarted sentinel for the same conversation proves the same
+  // runtime; the conversation's MCP clients borrow its session and inherit it.
+  client.setRuntimeContinuity({ client: "agy", runtimeId: config.conversationId, workingDirectory: config.cwd });
   const streamClient = new Redis(config.redisUrl, {
     maxRetriesPerRequest: 1,
     connectTimeout: 2_000,

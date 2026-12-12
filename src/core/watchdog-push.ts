@@ -24,7 +24,7 @@ export const WATCHDOG_RATE_WINDOW_MS = 60 * 60 * 1000;
 export const WATCHDOG_RATE_SET_TTL_SECONDS = 2 * 60 * 60;
 
 const FULL_CHECK = "if refusal then return {0, ARGV[3], refusal} end";
-const SENT_REPLY = "return {1, ARGV[3]}";
+const SENT_REPLY = "return {1, ARGV[3], unverified}";
 
 const RATE_CHECK = `
 -- X3: rate admission, after the waking-admission check and before any write, by Redis TIME.
