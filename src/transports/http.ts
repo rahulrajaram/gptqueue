@@ -142,6 +142,19 @@ if (tokenActive) {
 // lookup like `constructor` must not resolve to an inherited property.
 const transports = new Map<string, StreamableHTTPServerTransport>();
 
+/** In-flight session teardowns (owned-registration release, then Redis shutdown). */
+const pendingTeardowns = new Set<Promise<unknown>>();
+
+/**
+ * Upper bound on how long a signal-driven shutdown waits for those teardowns.
+ * Comfortably above one release's bounded retries on a healthy Redis, short
+ * enough that a dead Redis still lets the process exit promptly.
+ */
+const SHUTDOWN_TEARDOWN_DEADLINE_MS = 5_000;
+
+/** Set once a signal starts shutdown; new sessions are refused from then on. */
+let shuttingDown = false;
+
 // ---------------------------------------------------------------------------
 // Session limits
 //
@@ -252,6 +265,17 @@ app.post("/mcp", async (req, res) => {
   }
 
   if (isInitializeRequest(req.body)) {
+    // A session opened while shutdown drains the others would be cut off by
+    // process.exit without its release, so refuse it; the client can retry
+    // against the restarted server.
+    if (shuttingDown) {
+      res.status(503).json({
+        jsonrpc: "2.0",
+        error: { code: -32000, message: "server is shutting down; retry after it restarts" },
+        id: (req.body as { id?: unknown }).id ?? null,
+      });
+      return;
+    }
     if (transports.size >= maxSessions) {
       res.status(503).json({
         error: `session limit reached (${maxSessions}); close idle sessions or raise GPTQUEUE_HTTP_MAX_SESSIONS`,
@@ -287,7 +311,11 @@ app.post("/mcp", async (req, res) => {
       // registered or adopted (freeing the name, keeping the mailbox) and leaves
       // a borrowed or rotated-successor registration for its real owner.
       const release = redisClient.releaseOwnedRegistration().catch(() => null);
-      release.finally(() => redisClient.shutdown().catch(() => {}));
+      // Tracked so a signal-driven shutdown waits for it before process.exit;
+      // neither step rejects, so the teardown promise always settles.
+      const teardown = release.finally(() => redisClient.shutdown().catch(() => {}));
+      pendingTeardowns.add(teardown);
+      void teardown.finally(() => pendingTeardowns.delete(teardown));
     };
 
     await server.connect(transport);
@@ -374,13 +402,32 @@ if (udsSocketPath) {
   });
 }
 
-// Graceful shutdown
+// Graceful shutdown. Closing a transport fires its onclose, which STARTS the
+// session's owned-registration release (bounded retries in
+// releaseOwnedRegistration). Exiting before that settles would leave the agent
+// name held until the heartbeat TTL, so wait for every in-flight teardown --
+// bounded overall, so an unreachable Redis cannot hang exit forever.
 async function shutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   for (const [sid, transport] of transports) {
-    await transport.close();
+    await transport.close().catch(() => {});
     transports.delete(sid);
+  }
+  if (pendingTeardowns.size > 0) {
+    const settled = await Promise.race([
+      Promise.allSettled(pendingTeardowns).then(() => true),
+      new Promise<false>((resolve) => setTimeout(resolve, SHUTDOWN_TEARDOWN_DEADLINE_MS, false).unref()),
+    ]);
+    if (!settled) {
+      process.stderr.write(`${JSON.stringify({
+        event: "shutdown_teardown_timeout",
+        pending: pendingTeardowns.size,
+        deadline_ms: SHUTDOWN_TEARDOWN_DEADLINE_MS,
+      })}\n`);
+    }
   }
   process.exit(0);
 }
-process.on("SIGINT", shutdown);
-process.on("SIGTERM", shutdown);
+process.on("SIGINT", () => void shutdown());
+process.on("SIGTERM", () => void shutdown());

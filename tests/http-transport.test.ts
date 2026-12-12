@@ -14,6 +14,7 @@ import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { HTTP_USAGE, parseHttpArgs } from "../src/transports/http-args.js";
 import { VERSION } from "../src/version.js";
+import { SESSION_KEYS } from "../src/core/keys.js";
 
 // Mirrors src/transports/http.ts sessionLogTag: logs must carry a tag, never the bearer session id.
 const sessionLogTag = (sid: string): string =>
@@ -700,6 +701,41 @@ describe("HTTP idle-session sweep (GPTQUEUE_HTTP_IDLE_TIMEOUT_MS)", () => {
     await waitForStdout(s, `closing idle session ${sessionLogTag(sid)}`);
     expect(s.stdout).not.toContain(sid);
   });
+});
+
+describe("HTTP signal shutdown releases owned registrations", () => {
+  it("SIGTERM waits for the owned-registration release before exiting", async () => {
+    const s = await spawnHttpServer({});
+    const redis = new Redis(TEST_REDIS_URL, { maxRetriesPerRequest: 3 });
+    const name = `http-sigterm-${randomUUID().slice(0, 8)}`;
+    try {
+      await waitHealthy(s);
+      const client = new Client({ name: "sigterm-probe", version: "1.0.0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(`${s.url}/mcp`)));
+      const reg = await client.callTool({
+        name: "register_agent",
+        arguments: { name, role: "both", description: "SIGTERM teardown probe" },
+      });
+      const regParsed = JSON.parse((reg.content as any)[0].text);
+      expect(regParsed.status).toBe("registered");
+      const sessionId = regParsed.session_id as string;
+      expect(await redis.exists(SESSION_KEYS.heartbeat(name))).toBe(1);
+      expect(await redis.exists(SESSION_KEYS.session(sessionId))).toBe(1);
+
+      // The client never closes: only the server's signal path can release it.
+      const exited = new Promise<number | null>((res) => s.child.once("exit", (code) => res(code)));
+      s.child.kill("SIGTERM");
+      expect(await exited).toBe(0);
+
+      // Released at exit, not left for the heartbeat TTL to expire.
+      expect(await redis.exists(SESSION_KEYS.heartbeat(name))).toBe(0);
+      expect(await redis.exists(SESSION_KEYS.session(sessionId))).toBe(0);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions(name), sessionId)).toBe(0);
+    } finally {
+      await killChild(s);
+      await redis.quit().catch(() => {});
+    }
+  }, 60_000); // spawns the HTTP server process; slow under full-suite load
 });
 
 describe("HTTP transport argv parsing (pure parser)", () => {
