@@ -9,6 +9,7 @@ import {
   RUNTIME_WORKING_DIRECTORY_PATTERN,
   runtimeIdentityFromArgument,
 } from "../../core/runtime-continuity.js";
+import type { RegistrationRuntimeIdentity } from "../redis-client.js";
 
 /**
  * Optional, non-secret runtime identity (ID-5 continuity only; see
@@ -55,7 +56,7 @@ export const registerAgentSchema = z.object({
   runtime_identity: runtimeIdentitySchema
     .optional()
     .describe(
-      "Optional stable identity of the runtime behind this client. After a restart, a fresh registration under the same name with the same runtime_identity can still answer (result/error) tasks received before the restart; a different one is refused with RECIPIENT_REGISTRATION_CHANGED. Not a credential and never proof of sender; ignored when the host already declared one."
+      "Optional stable identity of the runtime behind this client. After a restart, a fresh registration under the same name with the same runtime_identity can still answer (result/error) tasks received before the restart; a different one is refused with RECIPIENT_REGISTRATION_CHANGED. Not a secret or credential and never proof of sender; it can never match a host-declared runtime, and is ignored when the host declared one. Persists for later calls on this connection."
     ),
 });
 
@@ -79,19 +80,53 @@ async function clearOutstandingWakeLease(
   }
 }
 
+/**
+ * Private host channel: the request `_meta` key under which the daemon-mode
+ * thin client sends the Claude runtime identity it would declare in direct
+ * mode. Not part of the tool's input schema, so not model-visible.
+ */
+export const RUNTIME_IDENTITY_META_KEY = "gptqueue/runtime_identity";
+
+/**
+ * The host-channel identity in a register_agent request's `_meta`, or
+ * undefined. Only a valid `claude` identity is accepted (the only host that
+ * uses the channel); anything else is ignored and logged, never an error.
+ */
+export function channelRuntimeIdentity(meta: Record<string, unknown> | undefined): RegistrationRuntimeIdentity | undefined {
+  const raw = meta?.[RUNTIME_IDENTITY_META_KEY];
+  if (raw === undefined) return undefined;
+  const parsed = runtimeIdentitySchema.safeParse(raw);
+  if (!parsed.success || parsed.data.client !== "claude") {
+    process.stderr.write(`${JSON.stringify({ event: "runtime_identity_channel_ignored", reason: parsed.success ? "client_not_claude" : "invalid" })}\n`);
+    return undefined;
+  }
+  return Object.freeze({ identity: runtimeIdentityFromArgument(parsed.data, false), source: "channel" as const });
+}
+
 export async function registerAgent(
   client: RedisClient,
-  params: z.infer<typeof registerAgentSchema>
+  params: z.infer<typeof registerAgentSchema>,
+  channel?: RegistrationRuntimeIdentity
 ) {
-  // ID-5: declared before register() so the registration records it. A
-  // host-declared identity (stdio Claude, OpenCode, agy) always wins.
-  if (params.runtime_identity) client.declareRegistrationRuntimeIdentity(runtimeIdentityFromArgument(params.runtime_identity));
+  // ID-5: adopted once the registration is published (RedisClient.register).
+  // Precedence: in-process host > host channel > the caller's argument, which
+  // is namespaced so it can never equal a host-declared runtime.
+  const supplied = params.runtime_identity
+    ? Object.freeze({ identity: runtimeIdentityFromArgument(params.runtime_identity, true), source: "registration" as const })
+    : undefined;
+  if (channel && supplied) {
+    process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: "channel_declared", client: supplied.identity.client })}\n`);
+  }
+  const runtimeIdentity = channel ?? supplied;
   const result = await client.register(
     params.role,
     params.name,
     params.description,
     undefined,
-    params.shared === undefined ? {} : { shared: params.shared }
+    {
+      ...(params.shared === undefined ? {} : { shared: params.shared }),
+      ...(runtimeIdentity ? { runtimeIdentity } : {}),
+    }
   );
   await clearOutstandingWakeLease(client, result.name);
   return toolResult({

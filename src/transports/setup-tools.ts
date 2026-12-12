@@ -9,7 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { getObjectShape, type AnyObjectSchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type { RedisClient } from "../mcp-server/redis-client.js";
-import { registerAgentSchema, registerAgent } from "../mcp-server/tools/register-agent.js";
+import { channelRuntimeIdentity, registerAgentSchema, registerAgent } from "../mcp-server/tools/register-agent.js";
 import { sendMessageSchema, sendMessage } from "../mcp-server/tools/send-message.js";
 import { receiveMessageSchema, receiveMessage } from "../mcp-server/tools/receive-message.js";
 import { LIST_AGENTS_DESCRIPTION, listAgents, listAgentsSchema } from "../mcp-server/tools/list-agents.js";
@@ -62,7 +62,7 @@ export const RECEIVE_MESSAGE_DESCRIPTION =
   "[safety: writable] DEPRECATED: at-most-once. Receives and consumes (destructively pops) the next message from this agent's GPTQueue inbox, strictly FIFO (the head, whatever its type); a message is lost if this session fails after the pop. Use claim_tasks and acknowledge_tasks for at-least-once delivery. Returns the message or timeout.";
 
 export const REGISTER_AGENT_DESCRIPTION =
-  "[safety: writable] Register this agent and create a new durable session. Names are exclusive by default: a name held by a live session is refused with AGENT_NAME_HELD (details: name, holder_session_tag, holder_liveness_verifiable, holder_lease_ttl_ms; the holder's session id is never disclosed); a dead holder is taken over with an audit event. Pass shared: true (on every registrant) to share a name. Re-registration is not idempotent: it creates a new session; renaming also migrates pending messages. Optional runtime_identity (client, runtime_id, working_directory) names the stable runtime behind this client so a fresh registration after a restart can still answer tasks received before it; it is not a credential.";
+  "[safety: writable] Register this agent and create a new durable session. Names are exclusive by default: a name held by a live session is refused with AGENT_NAME_HELD (details: name, holder_session_tag, holder_liveness_verifiable, holder_lease_ttl_ms; the holder's session id is never disclosed); a dead holder is taken over with an audit event. Pass shared: true (on every registrant) to share a name. Re-registration is not idempotent: it creates a new session; renaming also migrates pending messages. Optional runtime_identity (client, runtime_id, working_directory) names the stable runtime behind this client so a fresh registration after a restart can still answer tasks received before it; it is not a secret or credential and persists for later calls on this connection.";
 
 async function safeToolCall<T>(call: () => Promise<T>) {
   try {
@@ -128,7 +128,7 @@ export const toolByName = (name: string): ToolCatalogEntry | undefined => TOOL_C
 export function registerCatalogTool(
   server: McpServer,
   entry: ToolCatalogEntry,
-  handler: (params: Record<string, never>, extra: { signal: AbortSignal }) => Promise<CallToolResult>
+  handler: (params: Record<string, never>, extra: { signal: AbortSignal; _meta?: Record<string, unknown> }) => Promise<CallToolResult>
 ): void {
   if (entry.registration === "strict") {
     server.registerTool(entry.name, { description: entry.description, inputSchema: entry.schema, annotations: entry.annotations }, handler as never);
@@ -140,7 +140,8 @@ export function registerCatalogTool(
 export function registerTools(server: McpServer, redisClient: RedisClient): void {
   // Same trace stages as the registered-shell runtime tools (AC-3/LT-0 parity).
   const events = new InboxEvents(redisClient.adapterConnection);
-  registerCatalogTool(server, toolByName("register_agent")!, async (params) => safeToolCall(() => registerAgent(redisClient, registerAgentSchema.parse(params)))
+  registerCatalogTool(server, toolByName("register_agent")!, async (params, extra) =>
+    safeToolCall(() => registerAgent(redisClient, registerAgentSchema.parse(params), channelRuntimeIdentity(extra._meta)))
   );
 
   registerCatalogTool(server, toolByName("send_message")!, async (params) => safeToolCall(async () => {

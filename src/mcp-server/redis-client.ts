@@ -18,6 +18,11 @@ import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMeta
 import { GptQueueError } from "./errors.js";
 import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
 
+export type RuntimeIdentitySource = "host" | "channel" | "registration";
+const RUNTIME_SOURCE_RANK: Readonly<Record<RuntimeIdentitySource, number>> = Object.freeze({ host: 3, channel: 2, registration: 1 });
+/** A runtime identity carried by one register_agent call (see adoptRegistrationRuntimeIdentity). */
+export type RegistrationRuntimeIdentity = Readonly<{ identity: RuntimeContinuityIdentity; source: "channel" | "registration" }>;
+
 /** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
 const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
 
@@ -163,8 +168,8 @@ export class RedisClient {
   private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
   /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
   private runtimeContinuity: RuntimeContinuityIdentity | null = null;
-  /** "host": declared by the owning process; "registration": supplied on register_agent. */
-  private runtimeContinuitySource: "host" | "registration" | null = null;
+  /** Who declared runtimeContinuity; precedence host > channel > registration (RUNTIME_SOURCE_RANK). */
+  private runtimeContinuitySource: RuntimeIdentitySource | null = null;
   private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
@@ -241,21 +246,25 @@ export class RedisClient {
   }
 
   /**
-   * ID-5: a runtime identity the CALLER supplied on register_agent (HTTP
-   * clients, the daemon-mode thin client). It takes effect only when the host
-   * declared none, so a model-supplied value can never displace a host
-   * identity; it then persists for this client like a host identity (a later
-   * register_agent without one keeps it, a later one with another replaces it).
-   * Returns whether it was applied. Continuity only: never sender proof.
+   * ID-5: adopt the runtime identity a register_agent call carried, once that
+   * registration has been published (a refused registration, e.g.
+   * AGENT_NAME_HELD, changes nothing). "channel" is the daemon-mode thin
+   * client's out-of-band Claude identity (host-declared, from request _meta);
+   * "registration" is the caller's `runtime_identity` argument (namespaced,
+   * see core/runtime-continuity.ts). A lower-ranked identity never displaces a
+   * higher one (logged runtime_identity_ignored). The adopted identity
+   * persists for this client: a later register_agent without one keeps it.
+   * Continuity only: never sender proof.
    */
-  declareRegistrationRuntimeIdentity(identity: RuntimeContinuityIdentity): boolean {
-    if (this.runtimeContinuitySource === "host") {
-      process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: "host_declared", client: identity.client })}\n`);
-      return false;
+  private adoptRegistrationRuntimeIdentity(declared: RegistrationRuntimeIdentity | undefined): void {
+    if (!declared) return;
+    const current = this.runtimeContinuitySource;
+    if (current !== null && RUNTIME_SOURCE_RANK[current] > RUNTIME_SOURCE_RANK[declared.source]) {
+      process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: `${current}_declared`, client: declared.identity.client })}\n`);
+      return;
     }
-    this.runtimeContinuity = Object.freeze({ ...identity });
-    this.runtimeContinuitySource = "registration";
-    return true;
+    this.runtimeContinuity = Object.freeze({ ...declared.identity });
+    this.runtimeContinuitySource = declared.source;
   }
 
   /** Record (or refresh) this runtime's continuity for the held name; best effort. */
@@ -578,6 +587,8 @@ export class RedisClient {
        * session exists, so a crash at any point leaves it sweepable.
        */
       readonly provisional?: boolean;
+      /** ID-5: a runtime identity from register_agent, adopted once this registration is published. */
+      readonly runtimeIdentity?: RegistrationRuntimeIdentity;
     } = {}
   ): Promise<{ name: string; session_id: string }> {
     // Names are exclusive unless this registrant opts into sharing,
@@ -743,6 +754,7 @@ export class RedisClient {
     await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata));
     await this.mailbox.ensureMailbox(name);
     // ID-5: before any task can be ledgered against this registration.
+    this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity);
     await this.refreshRuntimeContinuity();
 
     // Start both session lease refresh and legacy heartbeat

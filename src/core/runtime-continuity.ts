@@ -29,11 +29,19 @@ import { SESSION_KEYS } from "./keys.js";
 /** Same lifetime as a task ledger: continuity older than any open ledger proves nothing. */
 export const RUNTIME_CONTINUITY_TTL_SECONDS = 604800;
 
-/** A stable identity supplied by the owning host (never inferred from the agent name). */
+/**
+ * A stable runtime identity, never inferred from the agent name. Declared by
+ * the owning host (OpenCode backend, Claude stdio server or daemon-mode thin
+ * client, agy sentinel), or supplied by a client on register_agent
+ * (`origin: "supplied"`). A supplied identity is namespaced in both the
+ * continuity key and value, so it can never equal, and so never satisfy ID-5
+ * for, a host-declared runtime whose (public) identifiers it copies.
+ */
 export type RuntimeContinuityIdentity = Readonly<{
   client: string;
   runtimeId: string;
   workingDirectory: string;
+  origin?: "supplied";
 }>;
 
 /**
@@ -41,7 +49,8 @@ export type RuntimeContinuityIdentity = Readonly<{
  * register_agent (`runtime_identity`). Client kind: a short lowercase token
  * (`claude`, `opencode`, `my-http-client`). Runtime id: 1-256 printable ASCII
  * characters without whitespace (session/conversation ids, `process:<pid>:<start>`).
- * Working directory: optional, at most 4096 characters, no control characters.
+ * Working directory: optional, at most 4096 characters, no C0/C1 control,
+ * line/paragraph separator or bidirectional-control characters.
  * These only keep the key and log lines well formed; the identity is never a
  * credential (see above).
  */
@@ -49,14 +58,21 @@ export const RUNTIME_CLIENT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/u;
 export const RUNTIME_ID_PATTERN = /^[\x21-\x7e]{1,256}$/u;
 export const RUNTIME_WORKING_DIRECTORY_MAX = 4096;
 // eslint-disable-next-line no-control-regex
-export const RUNTIME_WORKING_DIRECTORY_PATTERN = /^[^\u0000-\u001f\u007f]*$/u;
+export const RUNTIME_WORKING_DIRECTORY_PATTERN = /^[^\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]*$/u;
 
 /** register_agent's `runtime_identity` argument (snake_case wire shape). */
 export type RuntimeIdentityArgument = Readonly<{ client: string; runtime_id: string; working_directory?: string }>;
 
-/** Wire shape -> internal identity; an omitted working directory is the empty string. */
-export const runtimeIdentityFromArgument = (argument: RuntimeIdentityArgument): RuntimeContinuityIdentity =>
-  Object.freeze({ client: argument.client, runtimeId: argument.runtime_id, workingDirectory: argument.working_directory ?? "" });
+/**
+ * Wire shape -> internal identity; an omitted working directory is the empty
+ * string. `supplied` (register_agent's argument) namespaces it; the daemon-mode
+ * thin client's host channel passes false so it matches direct-mode Claude.
+ */
+export const runtimeIdentityFromArgument = (argument: RuntimeIdentityArgument, supplied: boolean): RuntimeContinuityIdentity =>
+  Object.freeze({
+    client: argument.client, runtimeId: argument.runtime_id, workingDirectory: argument.working_directory ?? "",
+    ...(supplied ? { origin: "supplied" as const } : {}),
+  });
 
 /** Internal identity -> wire shape (used by the daemon-mode thin client). */
 export const runtimeIdentityArgument = (identity: RuntimeContinuityIdentity): RuntimeIdentityArgument =>
@@ -68,11 +84,20 @@ export const runtimeIdentityArgument = (identity: RuntimeContinuityIdentity): Ru
  * record, so neither overwrites the other's.
  */
 export const runtimeContinuityKey = (identity: RuntimeContinuityIdentity, agent: string): string =>
-  `gptq:runtime-continuity:${createHash("sha256").update(JSON.stringify([identity.client, identity.runtimeId, agent])).digest("hex")}`;
+  `gptq:runtime-continuity:${createHash("sha256").update(JSON.stringify(identity.origin === "supplied"
+    ? [identity.client, identity.runtimeId, agent, "supplied"]
+    : [identity.client, identity.runtimeId, agent])).digest("hex")}`;
 
 /** The mapping value the push scripts compare byte for byte; deterministic for one agent and directory. */
 export const runtimeContinuityValue = (agent: string, identity: RuntimeContinuityIdentity): string =>
-  JSON.stringify({ agent, working_directory: identity.workingDirectory });
+  JSON.stringify(identity.origin === "supplied"
+    ? { agent, working_directory: identity.workingDirectory, origin: "supplied" }
+    : { agent, working_directory: identity.workingDirectory });
+
+/** True for a continuity value recorded from a client-supplied identity. */
+export const isSuppliedContinuityValue = (value: string): boolean => {
+  try { return (JSON.parse(value) as { origin?: unknown } | null)?.origin === "supplied"; } catch { return false; }
+};
 
 /**
  * KEYS: 1 continuity key, 2 session hash, 3 session lease, 4 agent sessions,

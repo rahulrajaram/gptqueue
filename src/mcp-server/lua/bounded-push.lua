@@ -45,7 +45,7 @@ if session ~= '' then
     end
   end
 elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
--- Accepted-but-unverified ID-5 case, reported as the success reply's third element.
+-- ID-5 outcome of an accepted re-registered reply (unverified or proved), the success reply's third element.
 local unverified = ''
 if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'table'
     and type(envelope.payload.in_reply_to) == 'string' then
@@ -61,8 +61,12 @@ if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'ta
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
         and type(task.to_runtime_mapping_key) == 'string'
-        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
-        and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
+      if not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+      -- Accepted because the replier proved the ledgered runtime; the caller
+      -- logs it when that proof is a client-supplied runtime identity.
+      unverified = 'proved_registration_change'
+    end
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
         and type(task.to_runtime_mapping_key) ~= 'string'

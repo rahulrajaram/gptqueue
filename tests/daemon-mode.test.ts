@@ -1143,6 +1143,28 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
       await after.client.close(); await requester.close();
     }, 30_000);
 
+    it("a model-initiated register_agent forwarded by the proxy carries the Claude identity (overriding a model-supplied one)", async () => {
+      const d = await startDaemon();
+      const name = `dm-model-${Math.random().toString(36).slice(2, 10)}`;
+      const sessionId = randomUUID();
+      // No startup registration: the model registers explicitly, both times,
+      // and each time passes a DIFFERENT runtime_identity the proxy must override.
+      const modelRegister = async (runtime_id: string) => {
+        const thin = await claudeThin(d, "", sessionId);
+        expect((await register(thin.client, name, { client: "model", runtime_id })).status).toBe("registered");
+        expect(events(thin.stderr()).find((e) => e.event === "runtime_identity_ignored")?.reason).toBe("host_declared");
+        return thin;
+      };
+      const before = await modelRegister("first");
+      const { requester, name: requesterName, taskId } = await requestFrom(d, name);
+      await before.client.close();
+      expect(await until(async () => !isOnline(await agent(requester, name)), 5_000)).toBeGreaterThanOrEqual(0);
+      const after = await modelRegister("second");
+      expect((await reply(after.client, requesterName, taskId)).status).toBe("sent");
+      expect(d.log()).not.toContain("reply_registration_unverified");
+      await after.client.close(); await requester.close();
+    }, 30_000);
+
     it("a different Claude session under the same name is refused with RECIPIENT_REGISTRATION_CHANGED", async () => {
       const { after, requester, requesterName, taskId } = await restartedClaude(randomUUID(), randomUUID());
       expect((await reply(after.client, requesterName, taskId)).error?.code).toBe("RECIPIENT_REGISTRATION_CHANGED");
@@ -1170,6 +1192,7 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
       const { d, second, requester, requesterName, taskId } = await restartedHttp(identity, identity);
       expect((await reply(second, requesterName, taskId)).status).toBe("sent");
       expect(d.log()).not.toContain("reply_registration_unverified");
+      expect(await until(async () => d.log().includes("reply_continuity_supplied"), 3_000)).toBeGreaterThanOrEqual(0);
       await second.close(); await requester.close();
     }, 20_000);
 
