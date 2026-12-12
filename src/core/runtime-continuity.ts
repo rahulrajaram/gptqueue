@@ -37,6 +37,32 @@ export type RuntimeContinuityIdentity = Readonly<{
 }>;
 
 /**
+ * Wire-format bounds for a runtime identity a client supplies on
+ * register_agent (`runtime_identity`). Client kind: a short lowercase token
+ * (`claude`, `opencode`, `my-http-client`). Runtime id: 1-256 printable ASCII
+ * characters without whitespace (session/conversation ids, `process:<pid>:<start>`).
+ * Working directory: optional, at most 4096 characters, no control characters.
+ * These only keep the key and log lines well formed; the identity is never a
+ * credential (see above).
+ */
+export const RUNTIME_CLIENT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/u;
+export const RUNTIME_ID_PATTERN = /^[\x21-\x7e]{1,256}$/u;
+export const RUNTIME_WORKING_DIRECTORY_MAX = 4096;
+// eslint-disable-next-line no-control-regex
+export const RUNTIME_WORKING_DIRECTORY_PATTERN = /^[^\u0000-\u001f\u007f]*$/u;
+
+/** register_agent's `runtime_identity` argument (snake_case wire shape). */
+export type RuntimeIdentityArgument = Readonly<{ client: string; runtime_id: string; working_directory?: string }>;
+
+/** Wire shape -> internal identity; an omitted working directory is the empty string. */
+export const runtimeIdentityFromArgument = (argument: RuntimeIdentityArgument): RuntimeContinuityIdentity =>
+  Object.freeze({ client: argument.client, runtimeId: argument.runtime_id, workingDirectory: argument.working_directory ?? "" });
+
+/** Internal identity -> wire shape (used by the daemon-mode thin client). */
+export const runtimeIdentityArgument = (identity: RuntimeContinuityIdentity): RuntimeIdentityArgument =>
+  Object.freeze({ client: identity.client, runtime_id: identity.runtimeId, working_directory: identity.workingDirectory });
+
+/**
  * Per (client, runtime, agent): two names registered from one runtime (for
  * example a Claude session that registers a second name) each keep their own
  * record, so neither overwrites the other's.

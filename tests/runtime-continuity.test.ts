@@ -6,13 +6,15 @@
  * name is refused with RECIPIENT_REGISTRATION_CHANGED.
  */
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { runtimeContinuityKey, type RuntimeContinuityIdentity } from "../src/core/runtime-continuity.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { sendMessage, sendMessageSchema } from "../src/mcp-server/tools/send-message.js";
 import { claudeRuntimeContinuity } from "../src/claude/mcp-record.js";
+import { registerAgent, registerAgentSchema } from "../src/mcp-server/tools/register-agent.js";
+import { localRuntimeIdentity, withLocalRuntimeIdentity } from "../src/mcp-server/daemon-proxy.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
 
@@ -137,5 +139,111 @@ describe("runtime continuity across a restart (ID-5)", () => {
       .toEqual({ client: "claude", runtimeId: "session:abc", workingDirectory: "/w" });
     expect(claudeRuntimeContinuity({ GPTQ_CLAUDE_SESSION_RECORD: "1", GPTQ_CLAUDE_PID: String(process.pid) }, "/w")?.runtimeId)
       .toMatch(new RegExp(`^process:${process.pid}:`, "u"));
+  });
+
+  describe("register_agent runtime_identity (clients that cannot declare a host identity)", () => {
+    const register = (client: RedisClient, name: string, runtime_identity?: Record<string, unknown>) =>
+      registerAgent(client, registerAgentSchema.parse({ name, role: "both", description: "d", ...(runtime_identity ? { runtime_identity } : {}) }));
+
+    /** As `restarted`, but the replier declares its runtime only through register_agent. */
+    const restartedViaTool = async (before?: Record<string, unknown>, after?: Record<string, unknown>) => {
+      const requester = actor();
+      await requester.register("both", `requester-${randomUUID().slice(0, 8)}`);
+      const name = `tool-replier-${randomUUID().slice(0, 8)}`;
+      const first = actor();
+      await register(first, name, before);
+      const taskId = (await send(requester, { to: name, type: "task", content: "work" })).message_id as string;
+      await first.closeCurrentSession();
+      await tick();
+      const second = actor();
+      await register(second, name, after);
+      return { requester: requester.requireRegistered(), taskId, second };
+    };
+
+    it("a fresh registration with the same runtime_identity answers its pre-restart task", async () => {
+      const identity = { client: "my-http", runtime_id: `run-${randomUUID()}`, working_directory: "/w" };
+      const { requester, taskId, second } = await restartedViaTool(identity, identity);
+      expect((await send(second, { to: requester, type: "result", content: "done", in_reply_to: taskId })).status).toBe("sent");
+      expect(await redis.get(SESSION_KEYS.taskAnswered(taskId))).not.toBeNull();
+    });
+
+    it.each([
+      ["a different runtime_id", { client: "my-http", runtime_id: "other" }],
+      ["a different working_directory", { client: "my-http", runtime_id: "same", working_directory: "/elsewhere" }],
+      ["no runtime_identity", undefined],
+    ] as const)("refuses %s after a registration that declared one", async (_label, after) => {
+      const { requester, taskId, second } = await restartedViaTool({ client: "my-http", runtime_id: "same" }, after);
+      await expect(send(second, { to: requester, type: "result", content: "x", in_reply_to: taskId }))
+        .rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
+      expect(await redis.get(SESSION_KEYS.taskAnswered(taskId))).toBeNull();
+    });
+
+    it("without any runtime_identity the reply is accepted and logged unverified, as before", async () => {
+      const writes: string[] = [];
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; });
+      try {
+        const { requester, taskId, second } = await restartedViaTool(undefined, undefined);
+        expect((await send(second, { to: requester, type: "result", content: "done", in_reply_to: taskId })).status).toBe("sent");
+      } finally { spy.mockRestore(); }
+      expect(writes.join("")).toContain('"event":"reply_registration_unverified"');
+    });
+
+    it("a host-declared identity wins over one supplied on register_agent", async () => {
+      const host: RuntimeContinuityIdentity = { client: "opencode", runtimeId: `ses_${randomUUID()}`, workingDirectory: "/h" };
+      const client = actor(host);
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      try {
+        await register(client, "host-wins", { client: "my-http", runtime_id: "model-supplied" });
+        expect(spy.mock.calls.map(([chunk]) => String(chunk)).join("")).toContain('"event":"runtime_identity_ignored"');
+      } finally { spy.mockRestore(); }
+      const proof = JSON.parse((await redis.get(SESSION_KEYS.runtimeProof("host-wins")))!) as { key: string };
+      expect(proof.key).toBe(runtimeContinuityKey(host, "host-wins"));
+    });
+
+    it("a supplied identity persists across a later register_agent that omits it", async () => {
+      const client = actor();
+      const identity = { client: "my-http", runtime_id: "persist" };
+      await register(client, "persist-a", identity);
+      await register(client, "persist-b");
+      const proof = JSON.parse((await redis.get(SESSION_KEYS.runtimeProof("persist-b")))!) as { key: string };
+      expect(proof.key).toBe(runtimeContinuityKey({ client: "my-http", runtimeId: "persist", workingDirectory: "" }, "persist-b"));
+    });
+
+    it("the schema accepts the documented shape and rejects junk", () => {
+      const parse = (runtime_identity: unknown) => registerAgentSchema.safeParse({ name: "n", role: "both", description: "d", runtime_identity }).success;
+      expect(parse({ client: "claude", runtime_id: "session:2f1c-ab" })).toBe(true);
+      expect(parse({ client: "my_http-1", runtime_id: "process:123:456", working_directory: "/home/u/project dir" })).toBe(true);
+      expect(parse({ client: "x", runtime_id: "r".repeat(256), working_directory: "" })).toBe(true);
+      for (const junk of [
+        null, "claude", [], {},
+        { client: "claude" },
+        { runtime_id: "r" },
+        { client: "Claude", runtime_id: "r" },
+        { client: "1abc", runtime_id: "r" },
+        { client: "c".repeat(33), runtime_id: "r" },
+        { client: "claude", runtime_id: "" },
+        { client: "claude", runtime_id: "has space" },
+        { client: "claude", runtime_id: "tab\there" },
+        { client: "claude", runtime_id: "naïve" },
+        { client: "claude", runtime_id: "r".repeat(257) },
+        { client: "claude", runtime_id: 42 },
+        { client: "claude", runtime_id: "r", working_directory: "/a\nb" },
+        { client: "claude", runtime_id: "r", working_directory: "/".repeat(4097) },
+        { client: "claude", runtime_id: "r", secret: "unknown fields are refused" },
+      ]) expect(parse(junk), JSON.stringify(junk)).toBe(false);
+      expect(registerAgentSchema.safeParse({ name: "n", role: "both", description: "d" }).success).toBe(true);
+    });
+
+    it("the daemon-mode thin client supplies the Claude identity and overrides a model-supplied one", () => {
+      const env = { GPTQ_CLAUDE_SESSION_RECORD: "1", CLAUDE_SESSION_ID: "abc" };
+      const runtime = localRuntimeIdentity(["node", "index.js"], env, "/w");
+      expect(runtime).toEqual({ client: "claude", runtime_id: "session:abc", working_directory: "/w" });
+      expect(localRuntimeIdentity(["node", "index.js"], {}, "/w")).toBeNull();
+      expect(localRuntimeIdentity(["node", "index.js"], { ...env, GPTQUEUE_WORKER: "1" }, "/w")).toBeNull();
+      expect(withLocalRuntimeIdentity("register_agent", { name: "n", runtime_identity: { client: "x", runtime_id: "y" } }, runtime))
+        .toEqual({ name: "n", runtime_identity: runtime });
+      expect(withLocalRuntimeIdentity("register_agent", { name: "n" }, null)).toEqual({ name: "n" });
+      expect(withLocalRuntimeIdentity("send_message", { to: "n" }, runtime)).toEqual({ to: "n" });
+    });
   });
 });

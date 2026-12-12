@@ -163,6 +163,8 @@ export class RedisClient {
   private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
   /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
   private runtimeContinuity: RuntimeContinuityIdentity | null = null;
+  /** "host": declared by the owning process; "registration": supplied on register_agent. */
+  private runtimeContinuitySource: "host" | "registration" | null = null;
   private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
@@ -235,6 +237,25 @@ export class RedisClient {
    */
   setRuntimeContinuity(identity: RuntimeContinuityIdentity): void {
     this.runtimeContinuity = Object.freeze({ ...identity });
+    this.runtimeContinuitySource = "host";
+  }
+
+  /**
+   * ID-5: a runtime identity the CALLER supplied on register_agent (HTTP
+   * clients, the daemon-mode thin client). It takes effect only when the host
+   * declared none, so a model-supplied value can never displace a host
+   * identity; it then persists for this client like a host identity (a later
+   * register_agent without one keeps it, a later one with another replaces it).
+   * Returns whether it was applied. Continuity only: never sender proof.
+   */
+  declareRegistrationRuntimeIdentity(identity: RuntimeContinuityIdentity): boolean {
+    if (this.runtimeContinuitySource === "host") {
+      process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: "host_declared", client: identity.client })}\n`);
+      return false;
+    }
+    this.runtimeContinuity = Object.freeze({ ...identity });
+    this.runtimeContinuitySource = "registration";
+    return true;
   }
 
   /** Record (or refresh) this runtime's continuity for the held name; best effort. */

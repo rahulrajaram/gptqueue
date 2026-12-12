@@ -2,6 +2,34 @@ import { z } from "zod";
 import type { RedisClient } from "../redis-client.js";
 import { toolResult } from "../tool-result.js";
 import { AGENT_NAME_PATTERN, AGENT_NAME_RULE } from "../../core/session-store.js";
+import {
+  RUNTIME_CLIENT_PATTERN,
+  RUNTIME_ID_PATTERN,
+  RUNTIME_WORKING_DIRECTORY_MAX,
+  RUNTIME_WORKING_DIRECTORY_PATTERN,
+  runtimeIdentityFromArgument,
+} from "../../core/runtime-continuity.js";
+
+/**
+ * Optional, non-secret runtime identity (ID-5 continuity only; see
+ * core/runtime-continuity.ts). Strict: unknown fields are refused.
+ */
+export const runtimeIdentitySchema = z.strictObject({
+  client: z
+    .string()
+    .regex(RUNTIME_CLIENT_PATTERN, "client must be 1-32 characters: a lowercase letter, then lowercase letters, digits, '_' or '-'.")
+    .describe("Client kind, e.g. claude, opencode or your HTTP client's name."),
+  runtime_id: z
+    .string()
+    .regex(RUNTIME_ID_PATTERN, "runtime_id must be 1-256 printable ASCII characters without whitespace.")
+    .describe("Stable id of the runtime this client speaks for (for example its session id); it must stay the same across a restart of this client."),
+  working_directory: z
+    .string()
+    .max(RUNTIME_WORKING_DIRECTORY_MAX)
+    .regex(RUNTIME_WORKING_DIRECTORY_PATTERN, "working_directory must not contain control characters.")
+    .optional()
+    .describe("Optional working directory of the runtime; part of the continuity value, so pass the same one after a restart."),
+});
 
 export const registerAgentSchema = z.object({
   name: z
@@ -23,6 +51,11 @@ export const registerAgentSchema = z.object({
     .optional()
     .describe(
       "Opt into sharing this name with other live sessions that also opted in. Names are exclusive by default: registering a name a live session holds fails with AGENT_NAME_HELD. Defaults to GPTQ_AGENT_SHARED=1 when set."
+    ),
+  runtime_identity: runtimeIdentitySchema
+    .optional()
+    .describe(
+      "Optional stable identity of the runtime behind this client. After a restart, a fresh registration under the same name with the same runtime_identity can still answer (result/error) tasks received before the restart; a different one is refused with RECIPIENT_REGISTRATION_CHANGED. Not a credential and never proof of sender; ignored when the host already declared one."
     ),
 });
 
@@ -50,6 +83,9 @@ export async function registerAgent(
   client: RedisClient,
   params: z.infer<typeof registerAgentSchema>
 ) {
+  // ID-5: declared before register() so the registration records it. A
+  // host-declared identity (stdio Claude, OpenCode, agy) always wins.
+  if (params.runtime_identity) client.declareRegistrationRuntimeIdentity(runtimeIdentityFromArgument(params.runtime_identity));
   const result = await client.register(
     params.role,
     params.name,
