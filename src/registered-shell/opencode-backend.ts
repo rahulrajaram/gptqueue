@@ -22,6 +22,8 @@ import { GptQueueError } from "../mcp-server/errors.js";
 import { isExplicitWorker } from "../claude/worker-mode.js";
 import { HEADLESS_WORKER_MESSAGE } from "./worker-shell.js";
 
+export type OpenCodeActivationUnavailableReason = "v2_wake_not_enabled";
+
 export type OpenCodeBackendOptions = Readonly<{
   redisUrl: string;
   runtimePort: OpenCodeRuntimePort;
@@ -32,6 +34,7 @@ export type OpenCodeBackendOptions = Readonly<{
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   /** How often a backend without a live dispatcher retries taking activation ownership. */
   activationRetryMs?: number;
+  activationUnavailableReason?: OpenCodeActivationUnavailableReason;
 }>;
 
 export type OpenCodeBackendFactoryOptions = Readonly<{
@@ -43,6 +46,8 @@ export type OpenCodeBackendFactoryOptions = Readonly<{
   runtimeOptions?: OpenCodeRuntimeOptions;
   dispatcherOptions?: Readonly<{ intervalMs?: number; maxAttempts?: number }>;
   activationRetryMs?: number;
+  activationUnavailableReason?: OpenCodeActivationUnavailableReason |
+    ((identity: OpenCodeSessionIdentity) => OpenCodeActivationUnavailableReason | undefined);
 }>;
 
 const DEFAULT_ACTIVATION_RETRY_MS = 5_000;
@@ -64,6 +69,7 @@ const cleanup = async (
   server: ReturnType<typeof createBoundMcpServer> | undefined,
   client: Client | undefined,
   sessionRegistered: boolean,
+  keepRedisOpen = false,
 ): Promise<void> => {
   const failures: unknown[] = [];
   if (dispatcher) {
@@ -78,7 +84,9 @@ const cleanup = async (
   if (sessionRegistered) {
     try { await redis.closeCurrentSession(); } catch (error) { failures.push(error); }
   }
-  try { await redis.shutdown(); } catch (error) { failures.push(error); }
+  if (!keepRedisOpen) {
+    try { await redis.shutdown(); } catch (error) { failures.push(error); }
+  }
   if (failures.length > 0) throw new AggregateError(failures, "OpenCode backend cleanup failed");
 };
 
@@ -112,6 +120,8 @@ export const createOpenCodeBackend = async (
   let activationErrorCode: string | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let closeResult: Promise<void> | undefined;
+  let localCleanup: Promise<void> | undefined;
+  let sessionClosed = false;
 
   try {
     await redis.register(
@@ -148,7 +158,9 @@ export const createOpenCodeBackend = async (
           status: "ok",
           agent: agentName,
           activation_ready: ready,
-          ...(ready ? {} : { activation_state: "standby", activation_error: activationError ?? "activation dispatcher is not running",
+          ...(options.activationUnavailableReason ? {
+            activation_state: "unsupported", activation_error_code: options.activationUnavailableReason,
+          } : ready ? {} : { activation_state: "standby", activation_error: activationError ?? "activation dispatcher is not running",
             ...(activationErrorCode ? { activation_error_code: activationErrorCode } : {}) }),
           runtime: createdRuntime.binding,
         };
@@ -191,7 +203,7 @@ export const createOpenCodeBackend = async (
       retryTimer = setTimeout(() => { void superviseActivation(); }, retryMs);
       retryTimer.unref?.();
     };
-    await superviseActivation();
+    if (!options.activationUnavailableReason) await superviseActivation();
 
     const boundClient = client;
     return Object.freeze({
@@ -202,9 +214,25 @@ export const createOpenCodeBackend = async (
         stopping.abort();
         if (retryTimer) clearTimeout(retryTimer);
         // Dispatchers never close the shared adapter; the backend always does.
-        closeResult ??= cleanup(redis, dispatcher, server, boundClient, sessionRegistered)
-          .finally(async () => { await createdRuntime.close(); })
-          .finally(() => shutdown.abort());
+        closeResult ??= (async () => {
+          // Local transports/runtime stop once. Preserve the Redis connection
+          // and exact session identity until server-side retirement succeeds.
+          localCleanup ??= cleanup(redis, dispatcher, server, boundClient, false, true)
+            .finally(async () => { await createdRuntime.close(); })
+            .finally(() => shutdown.abort());
+          try {
+            await localCleanup;
+          } finally {
+            if (!sessionClosed) {
+              await redis.closeCurrentSession();
+              sessionClosed = true;
+            }
+            await redis.shutdown();
+          }
+        })().catch((error: unknown) => {
+          closeResult = undefined;
+          throw error;
+        });
         return closeResult;
       },
     });
@@ -235,6 +263,8 @@ export const createOpenCodeBackendFactory = (
     runtimeOptions: options.runtimeOptions,
     dispatcherOptions: options.dispatcherOptions,
     activationRetryMs: options.activationRetryMs,
+    activationUnavailableReason: typeof options.activationUnavailableReason === "function"
+      ? options.activationUnavailableReason(identity) : options.activationUnavailableReason,
   });
   return Object.freeze({ factory, owner: new OpenCodeSessionOwner(factory) });
 };

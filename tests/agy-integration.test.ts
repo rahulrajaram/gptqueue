@@ -1,0 +1,671 @@
+import { createServer, type Server } from "node:http";
+import { createServer as createTcpServer } from "node:net";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Redis } from "ioredis";
+import { afterEach, describe, expect, it } from "vitest";
+import { runAgyAttachCli } from "../src/agy/attach.js";
+import { runAgyHook } from "../src/agy/hook.js";
+import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
+import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
+import {
+  conversationRecordPath,
+  ensureAgyRuntimeDir,
+  readConversationRecord,
+  writeConversationRecord,
+} from "../src/agy/state.js";
+import { SESSION_KEYS } from "../src/core/keys.js";
+import { TurnStateStore } from "../src/core/turn-state.js";
+import { RedisClient } from "../src/mcp-server/redis-client.js";
+import { sendMessage } from "../src/mcp-server/tools/send-message.js";
+// @ts-expect-error untyped .mjs module
+import { computeManifest, stageRelease, verifyRelease } from "../scripts/lib/runtime-release.mjs";
+import { testRedisUrl } from "./helpers/test-redis.js";
+
+const REDIS_URL = testRedisUrl();
+const REPO_ROOT = resolve(process.cwd());
+const ATTACH_BIN = join(REPO_ROOT, "bin/gptqueue-agy-attach");
+
+type MockLsState = {
+  runState: string;
+  projectId: string;
+  statusOverride: number | null;
+  expectedCsrf: string;
+  requests: number;
+};
+
+const cleanupTasks: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanupTasks.length > 0) {
+    const fn = cleanupTasks.pop();
+    if (fn) await fn().catch(() => undefined);
+  }
+});
+
+const startMockLs = async (initial: Partial<MockLsState> = {}) => {
+  const state: MockLsState = {
+    runState: "RUN_STATE_IDLE",
+    projectId: "proj-test-001",
+    statusOverride: null,
+    expectedCsrf: "csrf-secret-test-token",
+    requests: 0,
+    ...initial,
+  };
+
+  const server: Server = createServer((req, res) => {
+    state.requests += 1;
+    let body = "";
+    req.on("data", (c) => {
+      body += String(c);
+    });
+    req.on("end", () => {
+      if (req.headers["x-antigravity-csrf-token"] !== state.expectedCsrf) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "unauthenticated" }));
+        return;
+      }
+      if (state.statusOverride !== null) {
+        res.writeHead(state.statusOverride, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ status: state.statusOverride }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          state: { runState: state.runState },
+          metadata: { projectId: state.projectId },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", () => resolveListen()));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Failed to bind mock LS");
+  const lsAddress = `127.0.0.1:${address.port}`;
+
+  cleanupTasks.push(
+    () =>
+      new Promise<void>((r) => {
+        server.close(() => r());
+      }),
+  );
+
+  return { lsAddress, state, server };
+};
+
+const makeFakeAgyBin = (dir: string, logPath: string): string => {
+  const binPath = join(dir, "fake-agy");
+  const script = `#!/usr/bin/env node
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  ls: process.env.ANTIGRAVITY_LS_ADDRESS,
+  cid: process.env.ANTIGRAVITY_CONVERSATION_ID,
+  pid: process.env.ANTIGRAVITY_PROJECT_ID,
+  hasCsrf: Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN),
+}) + "\\n");
+process.stdout.write(JSON.stringify({ response: { sendMessage: { ok: true } } }) + "\\n");
+`;
+  writeFileSync(binPath, script, { mode: 0o755 });
+  chmodSync(binPath, 0o755);
+  return binPath;
+};
+
+const waitUntil = async (pred: () => Promise<boolean> | boolean, timeoutMs = 4_000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await pred()) return;
+    await delay(40);
+  }
+  throw new Error(`Condition did not hold within ${timeoutMs}ms`);
+};
+
+describe("AGY end-to-end acceptance & integration suite", () => {
+  it("T1.1 + T4.4: concurrent attaches in the same repo get distinct non-colliding mailboxes, omit CSRF on disk, and reuse idempotently", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "gptq-agy-int-"));
+    chmodSync(scratch, 0o700);
+    cleanupTasks.push(async () => rmSync(scratch, { recursive: true, force: true }));
+
+    const repoDir = join(scratch, "demo-workspace");
+    mkdtempSync(join(scratch, "unused-"));
+    writeFileSync(join(scratch, "placeholder"), "");
+    const rtDir = join(scratch, "rt");
+    const wakeLog = join(scratch, "wakes.jsonl");
+    const fakeAgy = makeFakeAgyBin(scratch, wakeLog);
+    const { lsAddress } = await startMockLs();
+
+    // Create sample directory
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(repoDir, { recursive: true });
+
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      REDIS_URL,
+      GPTQ_AGY_RUNTIME_DIR: rtDir,
+      GPTQ_AGY_BIN: fakeAgy,
+      GPTQ_AGY_POLL_MS: "250",
+      GPTQ_AGY_SETTLE_MS: "50",
+      ANTIGRAVITY_LS_ADDRESS: lsAddress,
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-secret-test-token",
+      ANTIGRAVITY_PROJECT_ID: "proj-test-001",
+    };
+
+    const cidA = "11111111-1111-4111-8111-111111111111";
+    const cidB = "22222222-2222-4222-8222-222222222222";
+
+    const [resA, resB] = await Promise.all([
+      runAgyAttachCli([], ATTACH_BIN, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: cidA }, repoDir),
+      runAgyAttachCli([], ATTACH_BIN, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: cidB }, repoDir),
+    ]);
+
+    expect(resA.exitCode, resA.stderr).toBe(0);
+    expect(resB.exitCode, resB.stderr).toBe(0);
+    const bodyA = JSON.parse(resA.stdout);
+    const bodyB = JSON.parse(resB.stdout);
+
+    cleanupTasks.push(async () => {
+      try { process.kill(bodyA.sentinel_pid, "SIGTERM"); } catch { /* gone */ }
+      try { process.kill(bodyB.sentinel_pid, "SIGTERM"); } catch { /* gone */ }
+      await delay(150);
+    });
+
+    expect(bodyA.status).toBe("connected");
+    expect(bodyB.status).toBe("connected");
+    expect(bodyA.mailbox).not.toBe(bodyB.mailbox);
+    const names = [bodyA.mailbox, bodyB.mailbox].sort();
+    expect(names[0]).toBe("agy-demo-workspace");
+    expect(names[1]).toMatch(/^gptqueue-shell-agy-demo-workspace-/u);
+    expect(bodyA.session_id).not.toBe(bodyB.session_id);
+
+    // Record permissions 0600 and ZERO CSRF token persisted anywhere on disk
+    const recPathA = conversationRecordPath(rtDir, cidA);
+    expect(lstatSync(recPathA).mode & 0o777).toBe(0o600);
+    expect(readFileSync(recPathA, "utf8")).not.toContain("csrf-secret-test-token");
+
+    // Idempotent second attach for cidA returns already_connected with exact same session_id & sentinel_pid
+    const againA = await runAgyAttachCli([], ATTACH_BIN, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: cidA }, repoDir);
+    expect(againA.exitCode).toBe(0);
+    const againBody = JSON.parse(againA.stdout);
+    expect(againBody.status).toBe("already_connected");
+    expect(againBody.mailbox).toBe(bodyA.mailbox);
+    expect(againBody.session_id).toBe(bodyA.session_id);
+    expect(againBody.sentinel_pid).toBe(bodyA.sentinel_pid);
+  });
+
+  it("T1.2 + T1.3 + T1.4 + T1.5: multiplexed AGY MCP isolates session_ids, rejects missing session_id without bleed, hides session_id on read tools, and restricts close_session/unregister_agent", async () => {
+    const router = createAgyClientRouter(REDIS_URL);
+    const mcpServer = new McpServer({ name: "gptqueue-agy-test", version: "1.0.0" });
+    registerAgyMcpTools(mcpServer, router);
+
+    const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+    await mcpServer.connect(serverTransport);
+    const mcpClient = new Client({ name: "agy-test-client", version: "1.0.0" });
+    await mcpClient.connect(clientTransport);
+
+    const holderA = new RedisClient(null, REDIS_URL);
+    const holderB = new RedisClient(null, REDIS_URL);
+    const sender = new RedisClient(null, REDIS_URL);
+    cleanupTasks.push(async () => {
+      await mcpClient.close().catch(() => undefined);
+      await mcpServer.close().catch(() => undefined);
+      await router.shutdownAll();
+      await holderA.closeCurrentSession().catch(() => undefined);
+      await holderB.closeCurrentSession().catch(() => undefined);
+      await sender.closeCurrentSession().catch(() => undefined);
+      await Promise.all([holderA.shutdown(), holderB.shutdown(), sender.shutdown()]);
+    });
+
+    const regA = await holderA.register("both", "agy-conv-alpha");
+    const regB = await holderB.register("both", "agy-conv-beta");
+    const regSender = await sender.register("both", "agy-peer-sender");
+
+    // T1.5: close_session and unregister_agent excluded from AGY MCP tool catalog by default
+    const toolsList = await mcpClient.listTools();
+    const toolNames = toolsList.tools.map((t) => t.name);
+    expect(toolNames).not.toContain("close_session");
+    expect(toolNames).not.toContain("unregister_agent");
+    expect(toolNames).toEqual(
+      expect.arrayContaining([
+        "claim_tasks",
+        "acknowledge_tasks",
+        "acknowledge_messages",
+        "renew_claim",
+        "send_message",
+        "list_agents",
+        "get_queue_status",
+        "list_my_claims",
+      ]),
+    );
+
+    // T1.3: claim_tasks without session_id fails with AGENT_NOT_REGISTERED
+    const unauthBefore = await mcpClient.callTool({ name: "claim_tasks", arguments: {} });
+    expect(unauthBefore.isError).toBe(true);
+    expect(JSON.stringify(unauthBefore.content)).toContain("AGENT_NOT_REGISTERED");
+
+    // Enqueue distinct messages to alpha and beta via MCP send_message(session_id: regSender.session_id)
+    const sentAlpha = await mcpClient.callTool({
+      name: "send_message",
+      arguments: {
+        session_id: regSender.session_id,
+        to: "agy-conv-alpha",
+        content: "alpha-only-payload",
+        type: "task",
+        idempotency_key: "idem-alpha-1",
+      },
+    });
+    expect(sentAlpha.isError).toBeFalsy();
+
+    const sentBeta = await mcpClient.callTool({
+      name: "send_message",
+      arguments: {
+        session_id: regSender.session_id,
+        to: "agy-conv-beta",
+        content: "beta-only-payload",
+        type: "task",
+        idempotency_key: "idem-beta-1",
+      },
+    });
+    expect(sentBeta.isError).toBeFalsy();
+
+    // T1.2: Concurrent claim_tasks for alpha and beta claim strictly from their own mailboxes
+    const [claimAlphaRes, claimBetaRes] = await Promise.all([
+      mcpClient.callTool({ name: "claim_tasks", arguments: { session_id: regA.session_id, max_batch: 4 } }),
+      mcpClient.callTool({ name: "claim_tasks", arguments: { session_id: regB.session_id, max_batch: 4 } }),
+    ]);
+    const alphaPayload = JSON.parse((claimAlphaRes.content as Array<{ text: string }>)[0]!.text);
+    const betaPayload = JSON.parse((claimBetaRes.content as Array<{ text: string }>)[0]!.text);
+    expect(alphaPayload.claim.actor_id).toBe("agy-conv-alpha");
+    expect(JSON.parse(alphaPayload.claim.tasks[0]).payload.content).toBe("alpha-only-payload");
+    expect(betaPayload.claim.actor_id).toBe("agy-conv-beta");
+    expect(JSON.parse(betaPayload.claim.tasks[0]).payload.content).toBe("beta-only-payload");
+
+    // T1.3 after active session calls: omitting session_id STILL fails instead of bleeding alpha/beta!
+    const unauthAfter = await mcpClient.callTool({ name: "claim_tasks", arguments: {} });
+    expect(unauthAfter.isError).toBe(true);
+    expect(JSON.stringify(unauthAfter.content)).toContain("AGENT_NOT_REGISTERED");
+
+    // renew_claim + list_my_claims + acknowledge_tasks honor per-call session_id
+    const renewed = await mcpClient.callTool({
+      name: "renew_claim",
+      arguments: { session_id: regA.session_id, claim_id: alphaPayload.claim.claim_id, ttl_seconds: 600 },
+    });
+    expect(renewed.isError).toBeFalsy();
+
+    const myClaims = await mcpClient.callTool({
+      name: "list_my_claims",
+      arguments: { session_id: regA.session_id },
+    });
+    expect(JSON.stringify(myClaims.content)).toContain(alphaPayload.claim.claim_id);
+
+    const ackA = await mcpClient.callTool({
+      name: "acknowledge_tasks",
+      arguments: { session_id: regA.session_id, claim_id: alphaPayload.claim.claim_id },
+    });
+    expect(ackA.isError).toBeFalsy();
+
+    const ackB = await mcpClient.callTool({
+      name: "acknowledge_tasks",
+      arguments: { session_id: regB.session_id, claim_id: betaPayload.claim.claim_id },
+    });
+    expect(ackB.isError).toBeFalsy();
+
+    // get_agent_details works both pre-registration and with session_id (Finding 2 / REQ-04)
+    const detailsWithSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha", session_id: regA.session_id },
+    });
+    expect(detailsWithSession.isError).toBeFalsy();
+    expect(JSON.parse((detailsWithSession.content as Array<{ text: string }>)[0]!.text)).toMatchObject({
+      name: "agy-conv-alpha",
+      online: true,
+    });
+
+    const detailsWithoutSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha" },
+    });
+    expect(detailsWithoutSession.isError).toBeFalsy();
+
+    const detailsBadSession = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha", session_id: "nonexistent-session-id" },
+    });
+    expect(detailsBadSession.isError).toBe(true);
+    expect(JSON.stringify(detailsBadSession.content)).toContain("SESSION_UNAVAILABLE");
+
+    // register_agent honors injected router redisUrl (Finding 4)
+    const registeredManual = await mcpClient.callTool({
+      name: "register_agent",
+      arguments: { name: "agy-manual-role", role: "both", description: "manual test role" },
+    });
+    expect(registeredManual.isError).toBeFalsy();
+
+    // T1.4: list_agents and get_queue_status never leak session_id
+    const agentsRes = await mcpClient.callTool({ name: "list_agents", arguments: { name_prefix: "agy-conv-" } });
+    const statusRes = await mcpClient.callTool({ name: "get_queue_status", arguments: { agent: "agy-conv-alpha" } });
+    expect(JSON.stringify(agentsRes.content)).not.toContain(regA.session_id);
+    expect(JSON.stringify(statusRes.content)).not.toContain(regA.session_id);
+
+    // Finding 1 regression: while router stays alive, closing sentinel holderA must NOT leave any leaked heartbeatTimer recreating gptq:heartbeat:agy-conv-alpha!
+    const probeRedis = new Redis(REDIS_URL);
+    cleanupTasks.push(async () => { probeRedis.disconnect(); });
+    await holderA.closeCurrentSession();
+    expect(await probeRedis.exists(SESSION_KEYS.heartbeat("agy-conv-alpha"))).toBe(0);
+    expect(await probeRedis.exists(SESSION_KEYS.lease(regA.session_id))).toBe(0);
+
+    const detailsClosed = await mcpClient.callTool({
+      name: "get_agent_details",
+      arguments: { agent: "agy-conv-alpha" },
+    });
+    expect(JSON.parse((detailsClosed.content as Array<{ text: string }>)[0]!.text).online).toBe(false);
+
+    // Shutting down MCP router must NOT close still-live sentinel-owned session regB
+    await router.shutdownAll();
+    expect(await probeRedis.exists(SESSION_KEYS.lease(regB.session_id))).toBe(1);
+  });
+
+  it("T2.1 + T2.2 + T2.3 + T2.4 + T2.5 + T3.1 + T4.5: sentinel wakes on IDLE, defers while RUNNING/CANCELLING, survives restart without duplicate wake, and coordinates journal + TurnState with Stop hook", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "gptq-agy-wake-"));
+    chmodSync(scratch, 0o700);
+    cleanupTasks.push(async () => rmSync(scratch, { recursive: true, force: true }));
+
+    const rtDir = ensureAgyRuntimeDir({ GPTQ_AGY_RUNTIME_DIR: join(scratch, "rt") });
+    const wakeLog = join(scratch, "wakes.jsonl");
+    writeFileSync(wakeLog, "");
+    const fakeAgy = makeFakeAgyBin(scratch, wakeLog);
+    const { lsAddress, state: lsState } = await startMockLs({ runState: "RUN_STATE_IDLE" });
+    const cid = "33333333-3333-4333-8333-333333333333";
+
+    let sentinel: SentinelHandle | null = await startAgySentinel({
+      config: {
+        runtimeDir: rtDir,
+        conversationId: cid,
+        lsAddress,
+        lsPid: process.pid,
+        lsStart: null,
+        projectId: "",
+        cwd: scratch,
+        requestedMailbox: "agy-wake-target",
+        requestedOrigin: "explicit",
+        forceFallback: false,
+        shared: false,
+        redisUrl: REDIS_URL,
+        livenessIntervalMs: 120,
+        initialSettleMs: 20,
+        agyBin: fakeAgy,
+      },
+      csrfToken: "csrf-secret-test-token",
+    });
+    cleanupTasks.push(async () => {
+      if (sentinel) await sentinel.stop();
+    });
+
+    writeConversationRecord(rtDir, {
+      version: 1,
+      conversation_id: cid,
+      mailbox: sentinel.mailbox,
+      session_id: sentinel.sessionId,
+      name_origin: sentinel.nameOrigin,
+      sentinel_pid: process.pid,
+      sentinel_start: "1",
+      ls_pid: null,
+      ls_start: null,
+      ls_address: lsAddress,
+      cwd: scratch,
+      started_at: new Date().toISOString(),
+    });
+
+    const sender = new RedisClient(null, REDIS_URL);
+    const redis = new Redis(REDIS_URL);
+    cleanupTasks.push(async () => {
+      await sender.closeCurrentSession().catch(() => undefined);
+      await sender.shutdown();
+      redis.disconnect();
+    });
+    const senderReg = await sender.register("both", "agy-wake-sender");
+
+    // T2.1: Mail arrives while RUN_STATE_IDLE -> wakes within <1s with projectId & CSRF
+    await sendMessage(sender, {
+      session_id: senderReg.session_id,
+      to: "agy-wake-target",
+      content: "first idle wake task",
+      type: "task",
+      idempotency_key: "wake-1",
+    });
+
+    const readWakes = () =>
+      readFileSync(wakeLog, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { argv: string[]; pid: string; cid: string; hasCsrf: boolean });
+
+    await waitUntil(() => readWakes().length === 1, 2_500);
+    expect(readWakes()[0]).toMatchObject({
+      cid,
+      pid: "proj-test-001",
+      hasCsrf: true,
+    });
+    expect(readWakes()[0]!.argv[0]).toBe("agentapi");
+    expect(readWakes()[0]!.argv[1]).toBe("send-message");
+
+    // T2.4: Simulate sentinel restart while task 1 is still unclaimed -> journal suppresses duplicate wake
+    await sentinel.stop();
+    sentinel = await startAgySentinel({
+      config: {
+        runtimeDir: rtDir,
+        conversationId: cid,
+        lsAddress,
+        lsPid: process.pid,
+        lsStart: null,
+        projectId: "proj-test-001",
+        cwd: scratch,
+        requestedMailbox: "agy-wake-target",
+        requestedOrigin: "explicit",
+        forceFallback: false,
+        shared: false,
+        redisUrl: REDIS_URL,
+        livenessIntervalMs: 120,
+        initialSettleMs: 20,
+        agyBin: fakeAgy,
+      },
+      csrfToken: "csrf-secret-test-token",
+    });
+    await delay(320);
+    expect(readWakes().length).toBe(1);
+
+    // T2.2 + T2.3: Switch LS to RUN_STATE_RUNNING, send task 2 -> sentinel defers; switch to CANCELLING -> still defers; switch to IDLE -> delivers!
+    lsState.runState = "RUN_STATE_RUNNING";
+    await sendMessage(sender, {
+      session_id: senderReg.session_id,
+      to: "agy-wake-target",
+      content: "second deferred task",
+      type: "task",
+      idempotency_key: "wake-2",
+    });
+    await delay(300);
+    expect(readWakes().length).toBe(1);
+
+    lsState.runState = "RUN_STATE_CANCELLING";
+    await delay(250);
+    expect(readWakes().length).toBe(1);
+
+    lsState.runState = "RUN_STATE_IDLE";
+    await waitUntil(() => readWakes().length === 2, 2_500);
+
+    // T2.5 + T3.1 + T4.5: Switch LS to RUN_STATE_RUNNING, send task 3, deliver via Stop hook -> Stop returns continue once, then allow + records TurnState(cid), and sentinel skips duplicate wake when IDLE!
+    lsState.runState = "RUN_STATE_RUNNING";
+    writeConversationRecord(rtDir, {
+      version: 1,
+      conversation_id: cid,
+      mailbox: sentinel.mailbox,
+      session_id: sentinel.sessionId,
+      name_origin: sentinel.nameOrigin,
+      sentinel_pid: process.pid,
+      sentinel_start: "1",
+      ls_pid: null,
+      ls_start: null,
+      ls_address: lsAddress,
+      cwd: scratch,
+      started_at: new Date().toISOString(),
+    });
+
+    await sendMessage(sender, {
+      session_id: senderReg.session_id,
+      to: "agy-wake-target",
+      content: "third mid-turn task",
+      type: "task",
+      idempotency_key: "wake-3",
+    });
+
+    const hookEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      REDIS_URL,
+      GPTQ_AGY_RUNTIME_DIR: rtDir,
+    };
+    const stopStdin = JSON.stringify({
+      hookEventName: "Stop",
+      conversationId: cid,
+      cwd: scratch,
+      fullyIdle: true,
+      continuationActive: false,
+      terminationReason: "NO_TOOL_CALL",
+    });
+
+    const stop1 = await runAgyHook(["stop"], stopStdin, join(REPO_ROOT, "bin"), hookEnv, {
+      alive: () => true,
+    });
+    expect(stop1.exitCode).toBe(0);
+    expect(JSON.parse(stop1.stdout)).toMatchObject({ decision: "continue" });
+
+    const stop2 = await runAgyHook(["stop"], stopStdin, join(REPO_ROOT, "bin"), hookEnv, {
+      alive: () => true,
+    });
+    expect(stop2.exitCode).toBe(0);
+    expect(JSON.parse(stop2.stdout)).toEqual({ decision: "allow" });
+
+    // T4.5: TurnStateStore recorded native conversationId under runtime "agy"
+    const turnState = await new TurnStateStore(redis).read("agy-wake-target");
+    expect(turnState).toMatchObject({
+      agent: "agy-wake-target",
+      phase: "idle",
+      runtime: "agy",
+      session_id: cid,
+    });
+
+    // Sentinel observes RUN_STATE_IDLE next, sees journal already holds task 3's event, and emits NO 3rd wake
+    lsState.runState = "RUN_STATE_IDLE";
+    await delay(350);
+    expect(readWakes().length).toBe(2);
+  });
+
+  it("T3.2 + T4.2 + AC-5: Stop hook fails open within deadline on hung Redis, and sentinel closes session cleanly on 404 or LS pid exit", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "gptq-agy-failopen-"));
+    chmodSync(scratch, 0o700);
+    cleanupTasks.push(async () => rmSync(scratch, { recursive: true, force: true }));
+
+    // Blackhole TCP server that accepts connections and never replies (simulating hung Redis)
+    const hungServer = createTcpServer((socket) => {
+      cleanupTasks.push(async () => { socket.destroy(); });
+    });
+    await new Promise<void>((r) => hungServer.listen(0, "127.0.0.1", () => r()));
+    cleanupTasks.push(() => new Promise<void>((r) => hungServer.close(() => r())));
+    const hungPort = (hungServer.address() as { port: number }).port;
+
+    const rtDir = ensureAgyRuntimeDir({ GPTQ_AGY_RUNTIME_DIR: join(scratch, "rt") });
+    const cid = "44444444-4444-4444-8444-444444444444";
+    writeConversationRecord(rtDir, {
+      version: 1,
+      conversation_id: cid,
+      mailbox: "agy-hung-check",
+      session_id: "sid-hung",
+      name_origin: "default",
+      sentinel_pid: process.pid,
+      sentinel_start: "1",
+      ls_pid: null,
+      ls_start: null,
+      ls_address: "127.0.0.1:41111",
+      cwd: scratch,
+      started_at: new Date().toISOString(),
+    });
+
+    const t0 = Date.now();
+    const res = await runAgyHook(
+      ["stop"],
+      JSON.stringify({ hookEventName: "Stop", conversationId: cid, cwd: scratch }),
+      join(REPO_ROOT, "bin"),
+      { ...process.env, REDIS_URL: `redis://127.0.0.1:${hungPort}/0`, GPTQ_AGY_RUNTIME_DIR: rtDir },
+      { alive: () => true, deadlineMs: 250 },
+    );
+    const elapsed = Date.now() - t0;
+    expect(elapsed).toBeLessThan(1_200);
+    expect(res.exitCode).toBe(0);
+    expect(JSON.parse(res.stdout)).toEqual({ decision: "allow" });
+
+    // AC-5 + T4.2: Sentinel exits cleanly and releases Redis session lease when LS pid terminates
+    const { lsAddress } = await startMockLs();
+    let lsAlive = true;
+    const cidExit = "55555555-5555-4555-8555-555555555555";
+    const sentinel = await startAgySentinel(
+      {
+        config: {
+          runtimeDir: rtDir,
+          conversationId: cidExit,
+          lsAddress,
+          lsPid: 424242,
+          lsStart: "ticks-42",
+          projectId: "p1",
+          cwd: scratch,
+          requestedMailbox: "agy-ls-exit-test",
+          requestedOrigin: "explicit",
+          forceFallback: false,
+          shared: false,
+          redisUrl: REDIS_URL,
+          livenessIntervalMs: 100,
+          initialSettleMs: 10,
+        },
+        csrfToken: "csrf-secret-test-token",
+      },
+      { alive: (pid, start) => (pid === 424242 && start === "ticks-42" ? lsAlive : true) },
+    );
+
+    const redis = new Redis(REDIS_URL);
+    cleanupTasks.push(async () => { redis.disconnect(); });
+    expect(await redis.exists(SESSION_KEYS.lease(sentinel.sessionId))).toBe(1);
+
+    lsAlive = false;
+    await sentinel.closed;
+    expect(await redis.exists(SESSION_KEYS.lease(sentinel.sessionId))).toBe(0);
+    expect(readConversationRecord(rtDir, cidExit)).toBeNull();
+  });
+
+  it("T5.2: release verifier smoke-checks gptqueue-agy-hook with synthetic camelCase JSON and empty PATH", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "gptq-agy-rel-"));
+    cleanupTasks.push(async () => rmSync(scratch, { recursive: true, force: true }));
+
+    const staged = stageRelease({
+      source: REPO_ROOT,
+      prefix: scratch,
+      shortSha: "0123456789",
+      installDependencies: (dir: string) => {
+        cpSync(join(REPO_ROOT, "node_modules"), join(dir, "node_modules"), {
+          recursive: true,
+          dereference: true,
+        });
+      },
+    });
+    void existsSync;
+    void computeManifest;
+
+    const verify = await verifyRelease(staged.tmp, { redisUrl: REDIS_URL });
+    expect(verify.agyHook).toMatchObject({ ok: true, escapes: [] });
+    expect(verify.imports.ok, JSON.stringify(verify.imports.problems)).toBe(true);
+    expect(verify.ok).toBe(true);
+  }, 60_000);
+});

@@ -25,6 +25,43 @@ describe("Codex runtime", () => {
     await expect(createCodexRuntime(binding, { client, expectedAgent: "agent-a" })).resolves.toBeDefined();
     await expect(createCodexRuntime(binding, { client: fake({ "thread/read": { id: "thread-1", cwd: "/workspace", turns: [] }, "mcpServer/tool/call": { structuredContent: { agent: "agent-b" } } }), expectedAgent: "agent-a" })).rejects.toThrow(/own this GPTQueue/);
   });
+  it("defers repeated fresh wakes when the native thread claims a different mailbox", async () => {
+    const priorTurn = { id: "prior-turn", status: "completed", items: [user("prior-wake", "previous inbox wake")] };
+    const replies = {
+      "thread/read": { id: "thread-1", cwd: "/workspace", turns: [priorTurn] },
+      "mcpServer/tool/call": { structuredContent: { agent: "original-mailbox" } },
+      "turn/start": { turn: { id: "new-turn" } },
+    };
+    const client = fake(replies);
+    const runtime = await createCodexRuntime(binding, { client, expectedAgent: "original-mailbox" });
+
+    replies["mcpServer/tool/call"].structuredContent.agent = "forward-mailbox";
+    for (const operation_id of ["fresh-wake-1", "fresh-wake-2"]) {
+      expect(await runtime.activate({ operation_id, prompt: "original inbox wake" }, sig())).toEqual({ status: "unavailable" });
+    }
+    expect(await runtime.activate({ operation_id: "prior-wake", prompt: "previous inbox wake", recover_only: true }, sig()))
+      .toEqual({ status: "completed", turn_id: "prior-turn" });
+    expect(client.calls.filter(method => method === "mcpServer/tool/call")).toHaveLength(3);
+    expect(client.calls).not.toContain("turn/start");
+  });
+
+  it("uses the adopted mailbox for fresh wakes without starting the same operation twice", async () => {
+    let registeredAgent = "provisional-mailbox";
+    const replies = {
+      "thread/read": { id: "thread-1", cwd: "/workspace", turns: [] },
+      "mcpServer/tool/call": { structuredContent: { agent: registeredAgent } },
+      "turn/start": { turn: { id: "new-turn" } },
+    };
+    const client = fake(replies);
+    const runtime = await createCodexRuntime(binding, { client, expectedAgent: () => registeredAgent });
+    registeredAgent = "adopted-mailbox";
+    replies["mcpServer/tool/call"].structuredContent.agent = registeredAgent;
+    const request = { operation_id: "fresh-wake", prompt: "adopted inbox wake" };
+    const outcomes = await Promise.all([runtime.activate(request, sig()), runtime.activate(request, sig())]);
+    expect(outcomes).toContainEqual({ status: "started", turn_id: "new-turn" });
+    expect(outcomes).toContainEqual({ status: "ambiguous" });
+    expect(client.calls.filter(method => method === "turn/start")).toHaveLength(1);
+  });
   it("recovers terminal history without replaying and honors recover_only", async () => {
     const client = fake({ "thread/read": { id: "thread-1", cwd: "/workspace", turns: [{ id: "turn-old", status: "failed", items: [{ type: "userMessage", clientId: "op-old", content: [{ type: "text", text: "old" }] }] }] } });
     const runtime = await createCodexRuntime(binding, { client });

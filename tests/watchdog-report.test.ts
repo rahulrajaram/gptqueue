@@ -6,6 +6,7 @@ import type { WatchdogReport, WatchdogResult } from "../src/core/watchdog-shell.
 const AT = "2030-01-01T00:00:00.000Z";
 const report = (overrides: Partial<WatchdogReport> = {}): WatchdogReport => ({
   at: AT,
+  schema: 1,
   leads: [
     { lead: "a", state: { kind: "waiting", on: "w", for: "t", subject: "s", since: AT }, sw4rm_state: "WAITING" },
     { lead: "b", state: { kind: "idle", since: AT }, sw4rm_state: "RUNNABLE" },
@@ -20,6 +21,20 @@ const ok = (r: WatchdogReport): WatchdogResult => ({ exitCode: 0, output: r });
 describe("W5: quiet journal", () => {
   it("prints one compact line for a quiet pass", () => {
     expect(formatWatchdogOutput(ok(report()), false)).toBe(`gptqueue watchdog: ok at=${AT} leads=4 waiting=1 stalled=1 idle=1 uncorrelated=2`);
+  });
+
+  it("counts schema-2 states in the quiet line", () => {
+    const v2 = report({
+      schema: 2,
+      leads: [
+        { lead: "a", soa: "s", state: { kind: "running", since: AT }, sw4rm_state: "RUNNING" },
+        { lead: "b", soa: "s", state: { kind: "quiet", turn: "idle" }, sw4rm_state: "RUNNABLE" },
+        { lead: "c", soa: "s", state: { kind: "quiet", turn: "unknown" }, sw4rm_state: "AGENT_STATE_UNSPECIFIED" },
+        { lead: "d", soa: "s", state: { kind: "dormant", turn: "idle", work: { kind: "inbox", id: "m", at: AT, subject: "x" }, since: AT }, sw4rm_state: "WAITING" },
+        { lead: "e", soa: "s", state: { kind: "busy", until: "2030-01-01T01:00:00.000Z", by: "sentinel", reason: "worker" }, sw4rm_state: "RUNNING" },
+      ],
+    });
+    expect(formatWatchdogOutput(ok(v2), false)).toBe(`gptqueue watchdog: ok at=${AT} schema=2 leads=5 running=1 busy=1 dormant=1 quiet=2 uncorrelated=2`);
   });
 
   it.each([

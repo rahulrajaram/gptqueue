@@ -52,7 +52,9 @@ export const formatWatchdogOutput = (result: WatchdogResult, forceJson: boolean)
   if (forceJson || result.exitCode !== 0 || !("leads" in output)) return JSON.stringify(output);
   if (output.actions.length > 0 || output.deferred > 0 || output.rate_limited > 0) return JSON.stringify(output);
   const count = (kind: string) => output.leads.filter((l) => l.state.kind === kind).length;
-  return `gptqueue watchdog: ok at=${output.at} leads=${output.leads.length} waiting=${count("waiting")} stalled=${count("stalled")} idle=${count("idle")} uncorrelated=${output.uncorrelated}`;
+  return output.schema === 2
+    ? `gptqueue watchdog: ok at=${output.at} schema=2 leads=${output.leads.length} running=${count("running")} busy=${count("busy")} dormant=${count("dormant")} quiet=${count("quiet")} uncorrelated=${output.uncorrelated}`
+    : `gptqueue watchdog: ok at=${output.at} leads=${output.leads.length} waiting=${count("waiting")} stalled=${count("stalled")} idle=${count("idle")} uncorrelated=${output.uncorrelated}`;
 };
 
 /** A pass older than this is stale for --status. */

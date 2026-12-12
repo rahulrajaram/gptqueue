@@ -1,6 +1,7 @@
 import { mkdir, open, readdir, stat, unlink, type FileHandle } from "node:fs/promises";
-import { constants } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { constants, readFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import type { AdoptionRefusalReason } from "../core/adoption-refusal.js";
 
@@ -29,6 +30,20 @@ export const defaultLogDir = (): string => {
   if (configured && isAbsolute(configured)) return configured;
   if (isAbsolute(process.env.XDG_STATE_HOME ?? "")) return join(process.env.XDG_STATE_HOME!, "gptqueue", "logs");
   return join(homedir(), ".local", "state", "gptqueue", "logs");
+};
+
+/** Node resolves ESM modules to their physical location on a normal wrapper launch. */
+const loadedRelease = (): string => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const id = basename(root);
+  if (basename(dirname(root)) !== "releases" || !/^[a-f0-9]{10,40}-[a-f0-9]{12}$/u.test(id)) return "unknown";
+  try {
+    const manifest = JSON.parse(readFileSync(join(root, "manifest.json"), "utf8"));
+    if (manifest.id === id && typeof manifest.fullDigest === "string" &&
+        /^[a-f0-9]{64}$/u.test(manifest.fullDigest) &&
+        id === `${manifest.shortSha}-${manifest.fullDigest.slice(0, 12)}`) return id;
+  } catch { /* An unreadable manifest must not interrupt startup. */ }
+  return "unknown";
 };
 
 export const safeLifecycleCode = (error: unknown): string => {
@@ -73,6 +88,7 @@ export const createLifecycleLog = (agentName: string, client: string, start = pr
   })().catch(warn);
   const emit = (entry: LifecycleLog & { session_id?: string }): void => {
     const record = Object.freeze({ schema_version: 1, timestamp: new Date().toISOString(), event: entry.event,
+      ...(entry.event === "startup_started" ? { loaded_release: loadedRelease() } : {}),
       client, pid: process.pid, agent_name: agentName, ...(entry.session_id ? { session_id: entry.session_id } : {}),
       elapsed_ms: Math.round(elapsed() * 100) / 100, ...(entry.phase ? { phase: entry.phase } : {}),
       ...(entry.duration_ms === undefined ? {} : { duration_ms: Math.round(entry.duration_ms * 100) / 100 }),

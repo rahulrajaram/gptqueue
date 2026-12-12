@@ -105,6 +105,9 @@ export const SESSION_KEYS = {
   /** Latest turn phase (running/idle) reported by an agent's runtime hooks (string JSON with EX). */
   turnState: (agent: string) => `gptq:turn-state:${agent}`,
 
+  /** An observer's "busy until" marker for an agent whose work runs in a headless worker (string JSON with EX). */
+  turnBusy: (agent: string) => `gptq:turn-busy:${agent}`,
+
   /** Mail event id the last Stop-gate block for a runtime session cited (string with EX). */
   stopGate: (client: string, runtimeId: string) => `gptq:stop-gate:${sha256(JSON.stringify([client, runtimeId]))}`,
 
@@ -114,6 +117,10 @@ export const SESSION_KEYS = {
   /** Stable mailbox mapping for a (client, runtime_id) binding (string). */
   runtimeMailbox: (client: string, runtimeId: string) =>
     `gptq:runtime-mailbox:${sha256(JSON.stringify([client, runtimeId]))}`,
+  /** Exact trusted binding snapshot used only at task admission. */
+  runtimeProof: (agent: string) => `gptq:runtime-proof:${agent}`,
+  /** Adoption of a specific live session, keyed by its non-bearer tag. */
+  adoptedSession: (agent: string, tag: string) => `gptq:adopted-session:${agent}:${tag}`,
 
   /** Append-only audit of identity continuity adoptions (stream). */
   continuityAudit: "gptq:continuity-audit",
@@ -145,6 +152,9 @@ export const SESSION_KEYS = {
    * retirement is forwarded or refused instead of stranded.
    */
   forward: (name: string) => `gptq:forward:${name}`,
+
+  /** Exact-name retirement fence, stable across names and checked by registration Lua. */
+  retired: (name: string) => `gptq:retired:${sha256(name)}`,
 } as const;
 
 /** Default constants. */

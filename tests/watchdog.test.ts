@@ -22,7 +22,7 @@ const at = (min: number): string => new Date(T0 + min * 60_000).toISOString();
 const now = (min: number): Date => new Date(T0 + min * 60_000);
 
 const turn = (phase: TurnState["phase"], sinceMin: number, agent = "lead-a"): TurnState =>
-  ({ agent, phase, since: at(sinceMin), reported_at: at(sinceMin), runtime: "codex", session_id: "s-1", turn_id: null });
+  ({ agent, phase, since: at(sinceMin), reported_at: at(sinceMin), runtime: "codex", session_id: "s-1", turn_id: null, source: "hook" });
 const req = (sender: string, recipient: string, task: string, sentMin: number, subject = `subject ${task}`): OutstandingRequest =>
   ({ sender, recipient, task_id: task, sent_at: at(sentMin), subject });
 
@@ -51,6 +51,9 @@ describe("watchdog config admission", () => {
     ["no leads", { ...config, leads: [] }],
     ["non-string lead", { ...config, leads: ["a", 3] }],
     ["bad operator", { ...config, operator: 5 }],
+    ["operator is the escalation log sentinel", { ...config, operator: "escalation-log" }],
+    ["reserved root", { ...config, root: SYSTEM_SENDER }],
+    ["reserved lead", { ...config, leads: ["a", SYSTEM_SENDER] }],
     ["missing threshold", { ...config, thresholds_min: { waiting: 10, idle: 15 } }],
     ["negative threshold", { ...config, thresholds_min: { waiting: -1, escalate_after: 10, idle: 15 } }],
     ["bad cap", { ...config, max_actions_per_run: 0 }],

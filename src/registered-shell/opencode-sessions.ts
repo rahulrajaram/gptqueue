@@ -78,6 +78,10 @@ class SessionClosedDuringCreationError extends Error {
  */
 export class OpenCodeSessionOwner {
   private readonly entries = new Map<string, SessionEntry>();
+  private readonly pendingCleanup = new Map<string, Readonly<{
+    identity: OpenCodeSessionIdentity;
+    close: () => Promise<void>;
+  }>>();
   private disposed = false;
   private disposal: Promise<void> | undefined;
 
@@ -101,6 +105,7 @@ export class OpenCodeSessionOwner {
   ): Promise<OpenCodeSessionHandle> {
     const identity = validateIdentity(rawIdentity);
     if (this.disposed) throw new Error("OpenCode session owner is disposed");
+    if (this.pendingCleanup.has(identity.sessionID)) throw new Error("OpenCode session cleanup is pending");
     const existing = this.entries.get(identity.sessionID);
     if (existing) {
       if (existing.identity.directory !== identity.directory) {
@@ -115,10 +120,21 @@ export class OpenCodeSessionOwner {
     const result = Promise.resolve()
       .then(() => this.factory(identity))
       .then(async (backend) => {
+        let backendClose: Promise<void> | undefined;
+        const retire = (): Promise<void> => {
+          backendClose ??= Promise.resolve().then(() => backend.close()).then(() => {
+            this.pendingCleanup.delete(identity.sessionID);
+          }, (error: unknown) => {
+            backendClose = undefined;
+            this.pendingCleanup.set(identity.sessionID, { identity, close: retire });
+            throw error;
+          });
+          return backendClose;
+        };
         if (entry.cancelled) {
           const cancellation = new SessionClosedDuringCreationError(identity.sessionID);
           try {
-            await backend.close();
+            await retire();
           } catch (error) {
             throw new AggregateError(
               [cancellation, error],
@@ -146,7 +162,7 @@ export class OpenCodeSessionOwner {
           close: () => {
             if (!closeResult) {
               closing = true;
-              closeResult = backend.close().finally(() => {
+              closeResult = retire().finally(() => {
                 closed = true;
                 if (this.entries.get(identity.sessionID) === entry) {
                   this.entries.delete(identity.sessionID);
@@ -178,6 +194,12 @@ export class OpenCodeSessionOwner {
 
   /** Retire one session. Closing an in-flight creation closes any late handle. */
   public async close(sessionID: string, directory?: string): Promise<boolean> {
+    const pending = this.pendingCleanup.get(sessionID);
+    if (pending) {
+      if (directory !== undefined && pending.identity.directory !== directory) return false;
+      await pending.close();
+      return true;
+    }
     const entry = this.entries.get(sessionID);
     if (!entry) return false;
     if (directory !== undefined && entry.identity.directory !== directory) return false;
@@ -204,7 +226,7 @@ export class OpenCodeSessionOwner {
     this.disposed = true;
     this.disposal = (async () => {
       const outcomes = await Promise.allSettled(
-        [...this.entries.keys()].map((sessionID) => this.close(sessionID))
+        [...new Set([...this.entries.keys(), ...this.pendingCleanup.keys()])].map((sessionID) => this.close(sessionID))
       );
       const failures = outcomes.flatMap((outcome) =>
         outcome.status === "rejected" ? [outcome.reason] : []

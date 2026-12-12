@@ -41,6 +41,7 @@ export type ConfigAdmission =
   | Readonly<{ ok: false; error: "config_invalid"; reason: string }>;
 
 const isName = (v: unknown): v is string => typeof v === "string" && v.length > 0;
+const isReserved = (v: unknown): boolean => v === SYSTEM_SENDER || v === ESCALATION_LOG_TARGET;
 const isMinutes = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const invalid = (reason: string): ConfigAdmission => Object.freeze({ ok: false, error: "config_invalid", reason });
 
@@ -49,10 +50,11 @@ export const admitWatchdogConfig = (value: unknown): ConfigAdmission => {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return invalid("config is not an object");
   const v = value as Record<string, unknown>;
   if (v.schema_version !== 1) return invalid("schema_version must be 1");
-  if (!isName(v.root)) return invalid("root must be a mailbox name");
-  if (!Array.isArray(v.leads) || v.leads.length === 0 || !v.leads.every(isName)) return invalid("leads must be a non-empty list of mailbox names");
+  if (!isName(v.root) || isReserved(v.root)) return invalid("root must be a mailbox name (not a reserved name)");
+  if (!Array.isArray(v.leads) || v.leads.length === 0 || !v.leads.every(isName) || v.leads.some(isReserved)) return invalid("leads must be a non-empty list of mailbox names (no reserved names)");
   const operator = v.operator ?? null;
-  if (operator !== null && !isName(operator)) return invalid("operator must be a mailbox name or null");
+  // The escalation sentinel is not deliverable: an operator by that name would silently get nothing.
+  if (operator !== null && (!isName(operator) || isReserved(operator))) return invalid("operator must be a mailbox name (not a reserved name) or null");
   const t = v.thresholds_min as Record<string, unknown> | undefined;
   if (typeof t !== "object" || t === null || !isMinutes(t.waiting) || !isMinutes(t.escalate_after) || !isMinutes(t.idle)) {
     return invalid("thresholds_min needs non-negative waiting, escalate_after and idle");
@@ -174,7 +176,8 @@ export const sw4rmState = (state: LeadState): Sw4rmState => {
 
 // ---------------------------------------------------------------- plan
 
-export type WatchdogRule = 1 | 2 | 3 | 4 | 5;
+/** Rules 1-5: schema 1 (this module). Rules 6-7: schema 2, dormant with work (core/watchdog-dormant.ts). */
+export type WatchdogRule = 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface WatchdogAction {
   readonly kind: "remind" | "escalate";
@@ -294,9 +297,16 @@ export const planActions = (
     .flatMap((lead) => leadActions(lead, config, fired, now))
     .filter((a) => !fired.has(a.fire_key) && !pending.has(a.fire_key))
     .sort((a, b) => ms(a.since) - ms(b.since) || a.fire_key.localeCompare(b.fire_key));
-  // W2: recipient eligibility is applied in plan order, before the cap. A fire key that already holds a
-  // reservation (a retry) consumes nothing; escalations are never rate limited. This read-only view only
-  // plans; the atomic reserve at execution is the source of truth.
+  return capPlan(candidates, config.max_actions_per_run, capacity);
+};
+
+/**
+ * Pure: W2 recipient eligibility, applied in plan order before the run cap. A
+ * fire key that already holds a reservation (a retry) consumes nothing;
+ * escalations are never rate limited. This read-only view only plans; the
+ * atomic reserve at execution is the source of truth.
+ */
+export const capPlan = (candidates: readonly WatchdogAction[], maxActions: number, capacity: RecipientCapacity): WatchdogPlan => {
   const { eligible, limited } = candidates.reduce(
     (acc, a) => {
       const slot = a.kind === "remind" ? capacity.get(a.to) : undefined;
@@ -309,8 +319,8 @@ export const planActions = (
     { eligible: [] as WatchdogAction[], limited: [] as WatchdogAction[], used: new Map<string, number>() },
   );
   return Object.freeze({
-    actions: Object.freeze(eligible.slice(0, config.max_actions_per_run)),
-    deferred: Math.max(0, eligible.length - config.max_actions_per_run),
+    actions: Object.freeze(eligible.slice(0, maxActions)),
+    deferred: Math.max(0, eligible.length - maxActions),
     rate_limited: Object.freeze(limited),
   });
 };

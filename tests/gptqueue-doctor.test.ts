@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
-import { CLAIM_KEYS, SESSION_KEYS, SYSTEM_SENDER } from "../src/core/keys.js";
+import { CLAIM_KEYS, DLQ_KEYS, SESSION_KEYS, SYSTEM_SENDER } from "../src/core/keys.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import {
   probeActivationReady,
@@ -58,6 +58,40 @@ describe("gptqueue-doctor CLI", () => {
     await flushTestKeys(redis, TEST_REDIS_URL);
     await redis.quit();
     await rm(workdir, { recursive: true, force: true });
+  });
+
+  it("lists only headers for one exact queue and DLQ without consuming either", async () => {
+    const name = "fixture-box";
+    const raw = JSON.stringify({ id: "m1", from: "sender", to: name, type: "result", timestamp: "2030-01-01T00:00:00Z",
+      payload: { in_reply_to: "request", content: "private fixture", metadata: { marker: "private fixture" } } });
+    await redis.rpush(SESSION_KEYS.queue(name), raw, "invalid private fixture");
+    await redis.rpush(DLQ_KEYS.list(name), raw);
+    await redis.rpush(SESSION_KEYS.queue(name + "-other"), "neighbor");
+    const args = ["mailbox-headers", "--redis-url", TEST_REDIS_URL, "--agent", name, "--limit", "1"];
+    const first = run(args);
+    expect(first.status).toBe(0);
+    expect(first.stdout).not.toMatch(/private fixture|neighbor|content|metadata/);
+    const header = { id: "m1", from: "sender", to: name, type: "result", timestamp: "2030-01-01T00:00:00Z", in_reply_to: "request" };
+    expect(JSON.parse(first.stdout)).toEqual({ mailbox: name, offset: 0,
+      queue: { count: 2, next_offset: 1, entries: [header] }, dlq: { count: 1, next_offset: null, entries: [header] } });
+    const tail = JSON.parse(run([...args, "--offset", "1"]).stdout);
+    expect(tail.queue.entries).toEqual([{ id: null, from: null, to: null, type: null, timestamp: null, in_reply_to: null }]);
+    expect(tail.dlq.entries).toEqual([]);
+    expect(await redis.lrange(SESSION_KEYS.queue(name), 0, -1)).toEqual([raw, "invalid private fixture"]);
+    expect(await redis.lrange(DLQ_KEYS.list(name), 0, -1)).toEqual([raw]);
+  });
+
+  it("resumes an exact reaper page at the returned name", async () => {
+    const ids = [1, 2, 3].map(n => "gptqueue-shell-codex-test-00000000-0000-0000-0000-00000000000" + n);
+    for (const name of ids) await redis.hset(SESSION_KEYS.registry, name, JSON.stringify({ name, registered_at: "2020-01-01T00:00:00Z" }));
+    await redis.rpush(SESSION_KEYS.queue(ids[0]!), "work");
+    await redis.rpush(SESSION_KEYS.queue(ids[1]!), "work");
+    const args = ["reap-offline", "--dry-run", "--json", "--redis-url", TEST_REDIS_URL, "--limit", "2"];
+    const first = JSON.parse(run(args).stdout);
+    expect(first).toMatchObject({ remaining: 1, next_after: ids[1], candidates: [] });
+    expect(JSON.parse(run([...args, "--after-name", first.next_after]).stdout)).toMatchObject({
+      remaining: 0, next_after: null, candidates: [{ name: ids[2] }],
+    });
   });
 
   const seedAgent = async (name: string, metadata: Record<string, unknown> = {}) => {
@@ -480,7 +514,9 @@ describe("gptqueue-doctor CLI", () => {
       const s = await seed();
       const cases: Array<[string[], string]> = [
         [["remap-runtime-mailbox", "--redis-url", TEST_REDIS_URL, "--client", "opencode", "--runtime-id", s.runtimeId, "--from", s.from, "--to", s.to],
-          "--client must be codex or pi"],
+          "--client must be codex or pi (agy uses per-conversation sentinels, not runtime-mailbox mappings)"],
+        [["remap-runtime-mailbox", "--redis-url", TEST_REDIS_URL, "--client", "agy", "--runtime-id", s.runtimeId, "--from", s.from, "--to", s.to],
+          "--client must be codex or pi (agy uses per-conversation sentinels, not runtime-mailbox mappings)"],
         [s.args("--apply", "true"), "Pass --apply yes"],
         [s.args("--accept-incomplete-disclosure", "true"), "Pass --accept-incomplete-disclosure yes"],
         [s.args("--max-correlation-scan", "0"), "--max-correlation-scan must be a positive integer"],
@@ -496,6 +532,34 @@ describe("gptqueue-doctor CLI", () => {
       }
       await unchanged(s);
     });
+  });
+
+  it("retire-mailbox requires an exact dry-run generation and state, then restores", async () => {
+    const name = `claude-cli-${randomUUID()}`;
+    const near = `${name}-near`;
+    await seedAgent(name);
+    await seedAgent(near);
+    const before = await redis.hget(SESSION_KEYS.registry, name);
+    const args = ["--redis-url", TEST_REDIS_URL, "--name", name];
+    const dry = run(["retire-mailbox", ...args]);
+    expect(dry.status, dry.stderr).toBe(0);
+    const plan = JSON.parse(dry.stdout) as { status: string; generation: string; state: string; token: string };
+    expect(plan.status).toBe("ready");
+    expect(plan.generation).toMatch(/^[0-9a-f]{64}$/u);
+    expect(plan.state).toMatch(/^[0-9a-f]{40}$/u);
+    expect(dry.stdout).not.toContain("registry_value");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBe(before);
+    const missing = run(["retire-mailbox", ...args, "--apply", "yes", "--generation", plan.generation, "--token", plan.token]);
+    expect(missing.status).toBe(2);
+    const applied = run(["retire-mailbox", ...args, "--apply", "yes", "--generation", plan.generation, "--state", plan.state, "--token", plan.token]);
+    expect(applied.status, applied.stderr).toBe(0);
+    expect(JSON.parse(applied.stdout).status).toBe("applied");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBeNull();
+    expect(await redis.hget(SESSION_KEYS.registry, near)).not.toBeNull();
+    const restored = run(["undo-retirement", ...args, "--generation", plan.generation, "--token", plan.token]);
+    expect(restored.status, restored.stderr).toBe(0);
+    expect(JSON.parse(restored.stdout).status).toBe("restored");
+    expect(await redis.hget(SESSION_KEYS.registry, name)).toBe(before);
   });
 });
 

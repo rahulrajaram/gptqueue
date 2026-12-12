@@ -129,7 +129,7 @@ export const startRegisteredShell = async (
   let bindingState: CodexBindingState | undefined;
   const runtime = createRuntimeController(redis,
     { client: options.client, working_directory: identity.working_directory }, async (binding) => {
-      if (binding.client === "codex") return createCodexRuntime(binding, { expectedAgent: redis.requireRegistered() });
+      if (binding.client === "codex") return createCodexRuntime(binding, { expectedAgent: () => redis.requireRegistered() });
       return {
         binding,
         activate: async (request, signal) => {

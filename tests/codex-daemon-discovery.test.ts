@@ -28,9 +28,13 @@ import { defaultCodexSocketPath } from "../src/registered-shell/codex-socket.js"
 // Deterministic access-denial fixtures; no host UID, Docker, or chmod assumptions.
 const deniedPaths = vi.hoisted(() => new Map<string, string>());
 const deniedLinks = vi.hoisted(() => new Set<string>());
+const transientEmptyReads = vi.hoisted(() => new Set<string>());
 vi.mock("node:fs/promises", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  return { ...actual, realpath: async (path: string, ...args: unknown[]) => {
+  return { ...actual, readFile: async (...args: Parameters<typeof actual.readFile>) => {
+    if (transientEmptyReads.delete(String(args[0]))) return Buffer.alloc(0);
+    return actual.readFile(...args);
+  }, realpath: async (path: string, ...args: unknown[]) => {
     const code = deniedPaths.get(String(path));
     if (code) throw Object.assign(new Error("fixture path access denied"), { code });
     return actual.realpath(path, ...args as []);
@@ -39,7 +43,7 @@ vi.mock("node:fs/promises", async importOriginal => {
     return actual.readlink(path, ...args as []);
   } };
 });
-afterEach(() => { deniedPaths.clear(); deniedLinks.clear(); });
+afterEach(() => { deniedPaths.clear(); deniedLinks.clear(); transientEmptyReads.clear(); });
 
 type ProcSpec = Readonly<{
   argv?: readonly string[];
@@ -526,6 +530,14 @@ describe("zombie processes are exited, not unreadable", () => {
       11: { argv: daemonArgv("/run/codex.sock"), fds: ["socket:[10]"] }, 12: { argv: [], state: "S", ppid: 777 },
     } });
     expect((await discoveryError(discoverCodexDaemon({ socketPath: socketPath(), procRoot: root }))).mode).toBe("proc_unreadable");
+  });
+
+  it("classifies a live process whose cmdline is empty on the first read", async () => {
+    const { root, socketPath } = await makeProcTree({ sockets: [{ path: "/run/codex.sock", inode: 10 }], procs: {
+      11: { argv: daemonArgv("/run/codex.sock"), fds: ["socket:[10]"] }, 12: { argv: ["worker"] },
+    } });
+    transientEmptyReads.add(join(root, "12", "cmdline"));
+    expect((await discoverCodexDaemon({ socketPath: socketPath(), procRoot: root })).pid).toBe(11);
   });
 
   it("a zombie daemon child is left out of the snapshot instead of refusing it", async () => {

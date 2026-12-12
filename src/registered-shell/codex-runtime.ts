@@ -20,7 +20,8 @@ export interface CodexRpcClient {
 export interface CodexRuntimeOptions {
   readonly client?: CodexRpcClient;
   readonly timeoutMs?: number;
-  readonly expectedAgent?: string;
+  /** Read the current registered name after continuity may have adopted a mailbox. */
+  readonly expectedAgent?: string | (() => string);
   /** Wait after first seeing systemError before delivering into it (default 60 s). */
   readonly systemErrorFirstDelayMs?: number;
   /** Cap on the doubling wait between deliveries while systemError persists (default 15 min). */
@@ -164,13 +165,19 @@ export const createCodexRuntime = async (
   let raw: Record_;
   try { raw = await readMetadata(signal); } catch (error) { await client.close(); throw error; }
   if (!sameThread(raw)) { await client.close(); throw new Error("Codex thread identity does not match binding"); }
-  if (options.expectedAgent) {
+  const expectedAgent = options.expectedAgent;
+  const registeredAgent = typeof expectedAgent === "function" ? expectedAgent : () => expectedAgent;
+  const ownsMailbox = async (abortSignal: AbortSignal): Promise<boolean> => {
+    const agent = registeredAgent();
+    const ownConnection = await client.request("mcpServer/tool/call", {
+      threadId: binding.runtime_id, server: "gptqueue-shared", tool: "get_runtime_status", arguments: {},
+    }, abortSignal);
+    const status = ownConnection.structuredContent as Record_ | undefined;
+    return !ownConnection.isError && status?.agent === agent && registeredAgent() === agent;
+  };
+  if (expectedAgent !== undefined) {
     try {
-      const ownConnection = await client.request("mcpServer/tool/call", {
-        threadId: binding.runtime_id, server: "gptqueue-shared", tool: "get_runtime_status", arguments: {},
-      }, signal);
-      const status = ownConnection.structuredContent as Record_ | undefined;
-      if (ownConnection.isError || status?.agent !== options.expectedAgent) {
+      if (!await ownsMailbox(signal)) {
         throw new Error("Codex thread does not own this GPTQueue connection");
       }
     } catch (error) { await client.close(); throw error; }
@@ -240,8 +247,16 @@ export const createCodexRuntime = async (
       // `notLoaded` (no attached TUI) still runs turns headless through the daemon;
       // delivery continues and presence reports it via describe().
       if (lookup.kind === "unsupported") return { status: "ambiguous" };
+      // A Stop continuation is part of the original native turn. Its active
+      // state fences every follow-up, including for messages surfaced by Stop.
+      // Once it ends, any still-unclaimed mail can follow the normal retry.
       if (lookup.busy || statusType === "active") { await subscribe(abortSignal); return { status: "busy" }; }
       if (seen.has(request.operation_id) || request.recover_only) return { status: "ambiguous" };
+      // The native thread can reconnect to a different claim inbox after startup.
+      // Reconcile history above, but require current ownership before submitting new work.
+      if (expectedAgent !== undefined && !await ownsMailbox(abortSignal).catch(() => false)) return { status: "unavailable" };
+      if (stale || abortSignal.aborted) return { status: "unavailable" };
+      if (seen.has(request.operation_id)) return { status: "ambiguous" };
       // systemError means the last turn failed (e.g. "model at capacity"), and only a
       // new turn clears it, so deferring until it clears would never wake the thread.
       // History reconciliation above always runs; only a NEW turn is gated: wait

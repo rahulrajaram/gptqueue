@@ -1,17 +1,19 @@
 import { privateRedisEnv } from "../helpers/test-redis.js";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { readFile, readdir, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Redis } from "ioredis";
 import { afterEach, describe, it } from "vitest";
 import { startOwnedRedis, type OwnedRedis } from "./owned-redis.js";
+import { homePath } from "./local-tools.js";
 import { opencodeBin, modelsPath, newConfigHome, newWorkDir, opencodePrerequisites, repo } from "./opencode-support.js";
 
 const pluginPath = join(repo, "dist/registered-shell/opencode-plugin.js");
-const artifactDir = join(repo, ".gptqueue/repair-qualification/20260912/native-plugin-smoke");
+const artifactDir = join(tmpdir(), "gptqueue-native-plugin-smoke");
 const sleep = (milliseconds: number) => new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 
 const freePort = async (): Promise<number> => {
@@ -72,6 +74,11 @@ describe("native OpenCode plugin loader smoke", () => {
     ctx.skip(prerequisites.kind === "unavailable", "OpenCode model/binary prerequisites unavailable");
     // OpenCode is present: a missing built plugin is a build failure, not a skip.
     if (prerequisites.kind === "build_missing") throw new Error(prerequisites.detail);
+    const installedVersion = (() => {
+      try { return execFileSync(opencodeBin, ["--version"], { encoding: "utf8", timeout: 5_000 }); } catch { return ""; }
+    })();
+    ctx.skip(/^opencode v2\./mu.test(installedVersion),
+      "OpenCode v2 host installed; legacy v1 file:// plugin smoke applies to OpenCode v1 (v2 is covered by tests/opencode-v2*.test.ts)");
     const stderr: string[] = [];
     const stdout: string[] = [];
     let phase = "prerequisites";
@@ -90,6 +97,11 @@ describe("native OpenCode plugin loader smoke", () => {
       owned = await startOwnedRedis();
       configHome = newConfigHome();
       homeDir = newConfigHome();
+      const hostNoRegistry = homePath(".local/bin/no-registry");
+      if (existsSync(hostNoRegistry)) {
+        mkdirSync(join(homeDir, ".local", "bin"), { recursive: true, mode: 0o700 });
+        symlinkSync(hostNoRegistry, join(homeDir, ".local", "bin", "no-registry"));
+      }
       dataHome = newConfigHome();
       cacheHome = newConfigHome();
       stateHome = newConfigHome();

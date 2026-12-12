@@ -20,6 +20,8 @@ export type ActivationRequest = Readonly<{
   prompt: string;
   /** An earlier submission may have succeeded: observe, never resubmit blindly. */
   recover_only?: boolean;
+  /** Accepted admissions are observed only; uncertain submissions may be reconciled. */
+  recovery_state?: "submitting" | "accepted" | "ambiguous";
 }>;
 export type ActivationOutcome =
   | Readonly<{ status: "started"; turn_id: string }>

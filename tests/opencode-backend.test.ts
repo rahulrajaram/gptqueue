@@ -120,6 +120,28 @@ describe("OpenCode backend", () => {
     }
   });
 
+  it("reports unsupported activation without starting a dispatcher", async () => {
+    const sessionID = `backend-unsupported-${Date.now()}`;
+    const name = opencodeAgentName(sessionID);
+    const port = portFor(sessionID);
+    const backend = await createOpenCodeBackend(
+      { sessionID, directory },
+      { redisUrl: REDIS_URL, runtimePort: port, activationUnavailableReason: "v2_wake_not_enabled" },
+    );
+    try {
+      expect(payload(await backend.callTool("get_runtime_status", {}))).toMatchObject({
+        activation_ready: false,
+        activation_state: "unsupported",
+        activation_error_code: "v2_wake_not_enabled",
+      });
+      expect(await redis.exists(SESSION_KEYS.runtimeBinding(name))).toBe(0);
+      expect(port.promptAsync).not.toHaveBeenCalled();
+    } finally {
+      await backend.close();
+      await cleanupAgent(name);
+    }
+  });
+
   // Previously asserted that losing the lease rejects backend startup, which
   // left every gptqueue_* tool failing in the second process. The second
   // process now runs in standby: tools work, activation stays with the owner.

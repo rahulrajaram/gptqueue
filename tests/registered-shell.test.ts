@@ -29,7 +29,7 @@ describe("registered shell boundaries", () => {
   it("requires explicit client and redis URL", () => {
     expect(parseRegisteredShellArgs(["--client", "codex", "--redis-url", "redis://127.0.0.1:6379/15"]).client).toBe("codex");
     expect(() => parseRegisteredShellArgs(["--client", "codex"])).toThrow(/redis-url/u);
-    expect(() => parseRegisteredShellArgs(["--client", "nope", "--redis-url", "redis://127.0.0.1:6379/15"])).toThrow(/codex or pi/u);
+    expect(() => parseRegisteredShellArgs(["--client", "nope", "--redis-url", "redis://127.0.0.1:6379/15"])).toThrow(/codex, pi or agy/u);
     expect(() => parseRegisteredShellArgs(["--client", "codex", "--redis-url", "https://user:secret@example.test/15"])).toThrow(/Invalid Redis URL/u);
   });
 
@@ -88,6 +88,25 @@ describe("registered shell boundaries", () => {
     expect(await redis.hexists(SESSION_KEYS.registry, shell.agentName)).toBe(1);
     expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(["send_message", "receive_message", "list_agents", "get_queue_status", "claim_tasks", "acknowledge_tasks", "renew_claim", "claim_details", "release_claim", "bind_runtime", "get_runtime_status", "acknowledge_messages", "dlq_requeue", "find_agents", "get_agent_details", "get_delivery_status", "set_agent_profile", "dlq_status", "list_my_claims"]);
     expect(JSON.stringify(await client.listTools())).not.toContain("session_id");
+  });
+
+  it("projects public task fields on bound claim and recovery reads", async () => {
+    const { client, shell, redis } = await connected();
+    const message = { id: "fixture-task", from: "fixture-sender", to: shell.agentName,
+      type: "task", timestamp: "2030-01-01T00:00:00.000Z",
+      payload: { content: "keep the task text", metadata: { session_id: "user-authored label" }, in_reply_to: "fixture-parent" } };
+    const marker = "private-envelope-fixture";
+    const raw = JSON.stringify({ ...message, internal: { marker }, payload: { ...message.payload, internal: marker } });
+    await redis.rpush(SESSION_KEYS.queue(shell.agentName), raw);
+    const claim = await client.callTool({ name: "claim_tasks", arguments: {} });
+    const details = await client.callTool({ name: "claim_details", arguments: { claim_id: json(claim).claim_id } });
+    for (const result of [claim, details]) {
+      for (const body of [json(result), result.structuredContent as ReturnType<typeof json>]) {
+        expect(body.claim).not.toHaveProperty("session_id");
+        expect(JSON.stringify(body)).not.toContain(marker);
+        expect(JSON.parse(body.claim.tasks[0])).toEqual(message);
+      }
+    }
   });
 
   it("creates distinct identities for concurrent shells", async () => {

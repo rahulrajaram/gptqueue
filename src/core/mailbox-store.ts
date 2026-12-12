@@ -14,6 +14,7 @@ import { LUA_DIR } from "./stored-read.js";
 import { taskSubject } from "./task-ledger.js";
 import { composeWatchdogPush } from "./watchdog-push.js";
 import { GptQueueError } from "../mcp-server/errors.js";
+import { sessionFingerprint } from "./session-tag.js";
 
 const eventKey = SESSION_KEYS.inboxEvents;
 const outstandingKey = SESSION_KEYS.outstanding;
@@ -37,6 +38,8 @@ const forwardedMessage = (message: QueueMessage, tombstone: string): QueueMessag
 
 /** Why an ordinary send was refused (waking-admission-lib.lua). */
 export type QueueFullReason = "waking_full" | "full" | "oversize";
+/** Internal control signal: public send retries this exact correlation through the verified late path. */
+export class RecipientChangedError extends Error {}
 const fullReason = (value: unknown): QueueFullReason =>
   value === "waking_full" || value === "oversize" ? value : "full";
 
@@ -51,6 +54,12 @@ const CLASS_COUNTS_SCRIPT = `${admissionLib}\nlocal waking, quiet = adm_counts(K
 
 const eligible = (message: QueueMessage): boolean =>
   message.type === "task" || (message.type === "result" || message.type === "error") && !!message.payload.in_reply_to;
+
+/** Service-owned context; the Lua script rechecks it against live Redis state. */
+export type TaskAdmissionIdentity = Readonly<{
+  sessionId: string;
+  runtimeMapping?: Readonly<{ key: string; value: string }>;
+}>;
 
 
 /** One get_queue_status entry (MailboxStore.status). */
@@ -75,6 +84,7 @@ export class MailboxStore {
   private readonly subscriber: Redis;
   private readonly boundedPushScript: string;
   private readonly boundedPushIdempotentScript: string;
+  private readonly lateReplyScript: string;
   private readonly watchdogPushScript: string;
   private readonly migrateMessagesScript: string;
   /** Blocking connections owned by in-flight receives, broken on client shutdown. */
@@ -95,6 +105,7 @@ export class MailboxStore {
 
     this.boundedPushScript = withAdmission("bounded-push.lua");
     this.boundedPushIdempotentScript = withAdmission("bounded-push-idempotent.lua");
+    this.lateReplyScript = withAdmission("late-correlated-reply.lua");
     this.watchdogPushScript = composeWatchdogPush(this.boundedPushIdempotentScript);
     this.migrateMessagesScript = `${readFileSync(join(LUA_DIR, "dlq-notice-lib.lua"), "utf-8")}\n` + readFileSync(
       join(LUA_DIR, "migrate-messages.lua"),
@@ -110,7 +121,8 @@ export class MailboxStore {
   /** send(), reporting the last refusal's reason when every attempt was refused. */
   async sendWithOutcome(
     message: QueueMessage,
-    maxAttempts = 10
+    maxAttempts = 10,
+    identity?: TaskAdmissionIdentity
   ): Promise<{ status: "sent"; messageId: string } | { status: "full"; messageId: string; reason: QueueFullReason }> {
     let current = message;
     let reason: QueueFullReason = "full";
@@ -138,9 +150,16 @@ export class MailboxStore {
         current.from,
         taskSubject(current.payload.content),
         new Date().toISOString(),
-        OUTSTANDING_PREFIX
+        OUTSTANDING_PREFIX,
+        message.type === "task" ? identity?.sessionId ?? "" : "",
+        message.type === "task" ? identity?.runtimeMapping?.key ?? "" : "",
+        message.type === "task" ? identity?.runtimeMapping?.value ?? "" : "",
+        message.to,
+        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) return { status: "sent", messageId: current.id };
+      if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
+      if (raw[0] === -2) throw new GptQueueError("SESSION_UNAVAILABLE", "Task sender binding changed before admission.");
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
@@ -164,7 +183,8 @@ export class MailboxStore {
     message: QueueMessage,
     sender: string,
     idempotencyKey: string,
-    maxAttempts = 10
+    maxAttempts = 10,
+    identity?: TaskAdmissionIdentity
   ): Promise<{ status: "sent" | "duplicate"; messageId: string } | { status: "full"; messageId: string; reason: QueueFullReason }> {
     let current = message;
     let reason: QueueFullReason = "full";
@@ -192,10 +212,17 @@ export class MailboxStore {
         current.from,
         taskSubject(current.payload.content),
         new Date().toISOString(),
-        OUTSTANDING_PREFIX
+        OUTSTANDING_PREFIX,
+        message.type === "task" ? identity?.sessionId ?? "" : "",
+        message.type === "task" ? identity?.runtimeMapping?.key ?? "" : "",
+        message.type === "task" ? identity?.runtimeMapping?.value ?? "" : "",
+        message.to,
+        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) return { status: "sent", messageId: raw[1] };
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };
+      if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
+      if (raw[0] === -2) throw new GptQueueError("SESSION_UNAVAILABLE", "Task sender binding changed before admission.");
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
@@ -205,6 +232,42 @@ export class MailboxStore {
       delay = Math.min(delay * 2, 5000);
     }
     return { status: "full", messageId: message.id, reason };
+  }
+
+  /** Fail-closed, correlation-specific delivery across a verified requester adoption. */
+  async sendLateReply(message: QueueMessage, identity: TaskAdmissionIdentity | undefined,
+    idempotencyKey?: string): Promise<{ status: "sent" | "duplicate"; messageId: string; to: string } | { status: "rejected" | "full"; reason?: QueueFullReason }> {
+    const taskId = message.payload.in_reply_to;
+    if (!taskId || !identity?.runtimeMapping || (message.type !== "result" && message.type !== "error")) return { status: "rejected" };
+    const mapping = identity.runtimeMapping;
+    const raw = await this.redis.get(SESSION_KEYS.taskLedger(taskId));
+    // Read-only routing hint. Lua rechecks the ledger and every proof atomically.
+    let tag: string | undefined;
+    try { tag = JSON.parse(raw ?? "null")?.from_session_tag; } catch { /* legacy or malformed ledger */ }
+    if (typeof tag !== "string" || !tag.startsWith("sid-sha256:")) return { status: "rejected" };
+    const linkKey = SESSION_KEYS.adoptedSession(message.to, tag);
+    const linkRaw = await this.redis.get(linkKey);
+    let target: unknown;
+    try { target = JSON.parse(linkRaw ?? "null")?.target; } catch { /* incomplete adoption */ }
+    if (typeof target !== "string") return { status: "rejected" };
+    const envelope = JSON.stringify({ ...message, to: target });
+    let delay = 100;
+    let reason: QueueFullReason = "full";
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const result = await this.redis.eval(this.lateReplyScript, 3,
+        SESSION_KEYS.taskLedger(taskId),
+        idempotencyKey ? SESSION_KEYS.idempotencyFor(message.from, message.to, idempotencyKey) : SESSION_KEYS.taskAnswered(taskId),
+        linkKey,
+        envelope, message.from, message.to, taskId, identity.sessionId,
+        mapping.key, mapping.value, idempotencyKey ?? "", this.queueBound,
+        new Date().toISOString(), OUTSTANDING_PREFIX) as [number, string, string?];
+      if (result[0] === 1 || result[0] === 2) return { status: result[0] === 1 ? "sent" : "duplicate", messageId: result[1], to: result[2] ?? message.to };
+      if (result[0] !== 0) return { status: "rejected" };
+      reason = fullReason(result[2]);
+      if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 5000);
+    }
+    return { status: "full", reason };
   }
 
   /**
@@ -247,6 +310,7 @@ export class MailboxStore {
         taskSubject(current.payload.content),
         new Date().toISOString(),
         OUTSTANDING_PREFIX,
+        "", "", "", message.to, "",
         rate.fireKey,
         rate.cap
       ) as [number, string, string?];

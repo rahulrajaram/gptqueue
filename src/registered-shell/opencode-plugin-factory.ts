@@ -60,8 +60,11 @@ export interface OpenCodePluginOptions {
     identity: OpenCodeSessionIdentity,
   ) => OpenCodeRuntimePort | Promise<OpenCodeRuntimePort>;
   readonly activationRetryMs?: OpenCodeBackendFactoryOptions["activationRetryMs"];
+  readonly activationUnavailableReason?: OpenCodeBackendFactoryOptions["activationUnavailableReason"];
   /** Most-recently-updated pre-existing sessions bound on load (default 32). */
   readonly bootstrapLimit?: number;
+  /** Exact native IDs to look up and bind, with deferred retry on transient failure. */
+  readonly bootstrapSessionIds?: readonly string[];
   /** Base delay of the bounded retry for a session whose directory lookup failed transiently. */
   readonly deferredRetryMs?: number;
   /** Observes the load-time binding of pre-existing sessions (tests, diagnostics). */
@@ -76,6 +79,9 @@ export type OpenCodeBootstrapResult = Readonly<{
   skipped: number;
   error?: string;
 }>;
+
+/** A definitive native lookup rejection that must never use a fallback directory. */
+export class OpenCodeSessionLookupError extends Error {}
 
 export interface OpenCodeEvent {
   readonly type: string;
@@ -324,6 +330,9 @@ export const createOpenCodePlugin = (
     status: (signal: AbortSignal) => port.status(signal),
     history: (signal: AbortSignal) => port.history(signal),
     promptAsync: (prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal) => port.promptAsync(prompt, signal),
+    ...(port.recoverPrompt ? {
+      recoverPrompt: (prompt: Readonly<{ messageID: string; text: string }>, signal: AbortSignal) => port.recoverPrompt!(prompt, signal),
+    } : {}),
     ...(port.close ? { close: () => port.close!() } : {}),
     onIdle: (listener: () => void) => {
       const set = idleListeners.get(sessionID) ?? new Set<() => void>();
@@ -344,6 +353,7 @@ export const createOpenCodePlugin = (
     runtimeOptions: options.runtimeOptions,
     dispatcherOptions: options.dispatcherOptions,
     activationRetryMs: options.activationRetryMs,
+    activationUnavailableReason: options.activationUnavailableReason,
   });
 
   const ensure = async (identity: OpenCodeSessionIdentity): Promise<void> => {
@@ -367,40 +377,91 @@ export const createOpenCodePlugin = (
       if (native?.sessionID === sessionID) return native;
       return undefined;
     } catch (error) {
+      if (error instanceof OpenCodeSessionLookupError) throw error;
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} lookup failed: ${error instanceof Error ? error.message : String(error)}`);
       return isNotFound(error) ? { sessionID, directory: fallback } : undefined;
     }
   };
 
-  const deferred = new Map<string, Readonly<{ attempts: number; timer: ReturnType<typeof setTimeout> }>>();
+  const deferred = new Map<string, Readonly<{ attempts: number; timer: ReturnType<typeof setTimeout>; task: "bind" | "close" }>>();
   const retryBaseMs = options.deferredRetryMs ?? 1_000;
   const deferredLimit = 5;
   let disposed = false;
-  const scheduleDeferred = (sessionID: string, fallback: string) => {
+  const scheduleDeferred = (sessionID: string, fallback: string, task: "bind" | "close" = "bind") => {
     const attempts = (deferred.get(sessionID)?.attempts ?? 0) + 1;
     if (deferred.get(sessionID)) clearTimeout(deferred.get(sessionID)!.timer);
-    if (disposed || attempts > deferredLimit) {
+    if (disposed) { deferred.delete(sessionID); return; }
+    if (attempts > deferredLimit) {
       deferred.delete(sessionID);
-      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} left unbound: its directory could not be read after ${deferredLimit} attempts; the next hook for it retries`);
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} ${task === "close" ? "cleanup" : "left unbound: binding"} failed after ${deferredLimit} attempts; ${task === "close" ? "disposal retries cleanup" : "the next hook for it retries"}`);
       return;
     }
-    const timer = setTimeout(() => { void bindSession(sessionID, fallback).catch(() => undefined); },
+    const timer = setTimeout(() => { void (task === "close" ? closeSession(sessionID, fallback) : bindSession(sessionID, fallback)).catch(() => undefined); },
       retryBaseMs * 2 ** (attempts - 1));
     timer.unref?.();
-    deferred.set(sessionID, Object.freeze({ attempts, timer }));
+    deferred.set(sessionID, Object.freeze({ attempts, timer, task }));
+  };
+  const closeSession = async (sessionID: string, directory: string): Promise<void> => {
+    const pending = deferred.get(sessionID);
+    if (pending?.task === "bind") {
+      clearTimeout(pending.timer);
+      deferred.delete(sessionID);
+    }
+    try {
+      await owner.close(sessionID, directory);
+      const retry = deferred.get(sessionID);
+      if (retry) clearTimeout(retry.timer);
+      deferred.delete(sessionID);
+    } catch (error) {
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} cleanup failed: ${error instanceof Error ? error.message : String(error)}`);
+      scheduleDeferred(sessionID, directory, "close");
+      throw error;
+    }
   };
   /** Bind a hook's session in its own directory, or defer with a bounded retry. */
   const bindSession = async (sessionID: string, fallback: string): Promise<OpenCodeSessionHandle | undefined> => {
-    const identity = await sessionIdentity(sessionID, fallback);
+    if (deferred.get(sessionID)?.task === "close") throw new Error("OpenCode session cleanup is pending");
+    let identity: OpenCodeSessionIdentity | undefined;
+    try { identity = await sessionIdentity(sessionID, fallback); }
+    catch (error) {
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} dropped: ${error instanceof Error ? error.message : String(error)}`);
+      if (error instanceof OpenCodeSessionLookupError) {
+        const pending = deferred.get(sessionID);
+        if (pending) clearTimeout(pending.timer);
+        deferred.delete(sessionID);
+      } else scheduleDeferred(sessionID, fallback);
+      throw error;
+    }
     if (!identity) { scheduleDeferred(sessionID, fallback); return undefined; }
+    let handle: OpenCodeSessionHandle;
+    try { handle = await owner.getOrCreate(identity); }
+    catch (error) {
+      console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} binding failed: ${error instanceof Error ? error.message : String(error)}`);
+      scheduleDeferred(sessionID, fallback);
+      throw error;
+    }
     const pending = deferred.get(sessionID);
     if (pending) { clearTimeout(pending.timer); deferred.delete(sessionID); }
-    return owner.getOrCreate(identity);
+    return handle;
   };
   /** Sessions whose binding is deferred because their directory is not yet known. */
   const deferredSessions = (): readonly string[] => Object.freeze([...deferred.keys()]);
 
   /** Bind sessions that existed before this plugin loaded (or before a restart). */
   const bootstrap = async (): Promise<OpenCodeBootstrapResult> => {
+    if (options.bootstrapSessionIds) {
+      const ids = options.bootstrapSessionIds.slice(0, options.bootstrapLimit ?? 32);
+      const outcomes = await Promise.allSettled(ids.map((id) => bindSession(id, input.directory)));
+      return {
+        bound: ids.filter((_, i) => outcomes[i]!.status === "fulfilled" && outcomes[i]!.value !== undefined),
+        failed: ids.flatMap((sessionID, i) => {
+          const outcome = outcomes[i]!;
+          return outcome.status === "rejected" ? [{ sessionID, error: String(outcome.reason) }]
+            : outcome.value === undefined ? [{ sessionID, error: "native lookup deferred" }] : [];
+        }),
+        skipped: options.bootstrapSessionIds.length - ids.length,
+      };
+    }
     if (!input.client.session.list) return { bound: [], failed: [], skipped: 0, error: "session.list unavailable" };
     let sessions: unknown;
     try {
@@ -464,7 +525,7 @@ export const createOpenCodePlugin = (
         return;
       }
       if (event.type === "session.deleted") {
-        if (identity) await owner.close(identity.sessionID, identity.directory);
+        if (identity) await closeSession(identity.sessionID, identity.directory);
         return;
       }
       if (event.type === "session.idle") {

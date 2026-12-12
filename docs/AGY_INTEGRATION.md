@@ -1,0 +1,99 @@
+# Antigravity CLI (`agy`) Integration
+
+GPTQueue ships native, non-blocking support for Antigravity CLI (`agy`) across three entry points:
+
+1. **`bin/gptqueue-agy-mcp`**: Multiplexed stdio MCP server shared across conversations on one `agy` Language Server.
+2. **`bin/gptqueue-agy-hook`**: Lifecycle hook for `SessionStart`, `PreInvocation`, and `Stop`.
+3. **`bin/gptqueue-agy-attach`** (also reachable via `gptqueue-session --client agy`): Fast synchronous attachment command that spawns a detached, Language-Server-pinned behind-the-scenes wake sentinel leaving **`0` open background tasks** in the `agy` UI.
+
+---
+
+## 1. Configuration
+
+### MCP Server (`~/.gemini/config/mcp_config.json`)
+
+```json
+{
+  "mcpServers": {
+    "gptqueue": {
+      "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-mcp",
+      "args": [],
+      "env": {
+        "REDIS_URL": "redis://127.0.0.1:6379/0"
+      }
+    }
+  }
+}
+```
+
+### Lifecycle Hooks (`~/.gemini/config/hooks.json`)
+
+Add the `gptqueue-agy` block alongside any existing hook groups:
+
+```json
+{
+  "gptqueue-agy": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook session-start",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook pre-invocation",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook stop",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+---
+
+## 2. How Multi-Conversation Routing Works
+
+1. **Shared MCP Process, Isolated Per-Conversation Sessions:**
+   `agy` starts one `gptqueue-agy-mcp` child process per Language Server without conversation-specific environment variables. `gptqueue-agy-mcp` starts unregistered so it never squats a repository's mailbox before a conversation attaches.
+2. **One-Shot Attachment (`gptqueue-agy-attach`):**
+   On `SessionStart`, if the conversation is not yet attached, `gptqueue-agy-hook` injects a one-line instruction telling the agent to run `gptqueue-agy-attach` once via `run_command`.
+   - The first conversation in a repository claims `agy-<repo>` (or `--name <mailbox>` / `GPTQ_AGENT_NAME` / `agy-agent-names.tsv`).
+   - Additional concurrent conversations in the same repository automatically receive collision-free `gptqueue-shell-agy-<repo>-<conversation-prefix>` mailboxes unless `GPTQ_AGENT_SHARED=1` is set.
+   - `gptqueue-agy-attach` exits synchronously after confirming the sentinel's registration handshake over an internal pipe, leaving `0` background tasks open in `agy` (`RUN_STATE_IDLE`).
+   - Every session-bound MCP tool call (`claim_tasks`, `acknowledge_tasks`, `acknowledge_messages`, `renew_claim`, `send_message`, `list_my_claims`) passes `session_id` returned by `gptqueue-agy-attach`.
+3. **Coordinated Idle Wake & `Stop` Gate:**
+   - When `agy` is `RUN_STATE_IDLE` and actionable mail arrives, the sentinel wakes the conversation via `agy agentapi send-message`.
+   - When `agy` is mid-turn (`RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`), the sentinel defers delivery without marking the event consumed; `gptqueue-agy-hook stop` either surfaces the mail via `{"decision": "continue", "reason": "..."}` at turn end or the sentinel delivers it on the next `RUN_STATE_IDLE` check.
+   - Both paths share an atomic `0600` per-conversation delivery journal (`journal-<conversationId>.json`) so each inbox event triggers at most one wake/continuation.
+
+---
+
+## 3. Operational & Security Notes
+
+- **Language Server Restart Recovery:**
+  Each sentinel is pinned to its Language Server's `(pid, startTicks)` and loopback `ANTIGRAVITY_LS_ADDRESS`. If `agy` exits, restarts on a new port, or returns `404` / repeated `401`/`403` responses, the sentinel closes its GPTQueue session and exits cleanly without scanning files or environment for credentials. Re-running `gptqueue-agy-attach` reattaches to the new Language Server instance.
+- **CSRF Token Handling & Threat Model:**
+  `ANTIGRAVITY_CSRF_TOKEN` is validated against loopback-only `ANTIGRAVITY_LS_ADDRESS` (`127.0.0.1`, `localhost`, `[::1]`), passed from `gptqueue-agy-attach` to the sentinel over a closed stdin pipe (never argv, sentinel `/proc/<pid>/environ`, state files, stdout, or logs). When waking an idle conversation, `agy agentapi send-message` requires `ANTIGRAVITY_CSRF_TOKEN` in its child environment for the duration of the brief loopback HTTP call (~50–200 ms), bounded under a 10-second child timeout with a minimal allowlisted environment.
+- **Session-Mutation Restriction on Shared MCP:**
+  `close_session` and `unregister_agent` are omitted on `gptqueue-agy-mcp` by default (set `GPTQ_AGY_ALLOW_SESSION_MUTATION=1` to opt in) so one conversation cannot close or delete another conversation's sentinel-owned mailbox over the shared MCP transport.

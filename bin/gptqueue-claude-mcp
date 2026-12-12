@@ -17,4 +17,8 @@ if (isWorkerSession(process.env)) {
   process.env.GPTQ_CLAUDE_SESSION_RECORD = "1";
 }
 process.argv.length = 2;
-await import("../dist/mcp-server/index.js");
+// Through the shared mode switch, so GPTQUEUE_DAEMON_URL is honoured here too
+// (an unreachable daemon fails startup; it never falls back to Redis).
+const { startFromEnv } = await import("../dist/mcp-server/start.js");
+const { registerClaudePeerDetails } = await import("../dist/claude/peer-details.js");
+await startFromEnv(registerClaudePeerDetails);

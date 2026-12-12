@@ -388,6 +388,19 @@ describe("registry reaper (reap-offline)", () => {
     for (const { name } of [byActor, bySession, garbled]) expect(skipOf(report, name)).toBe("claim_record");
   });
 
+  it("continues past two protected names with one state check per batch", async () => {
+    const names = (await Promise.all([dead(), dead(), dead()])).map(row => row.name).sort();
+    await redis.rpush(SESSION_KEYS.queue(names[0]!), "work");
+    await redis.set(SESSION_KEYS.heartbeat(names[1]!), "live");
+    const first = await reapOfflineIdentities(redis, { dryRun: false, limit: 1 });
+    expect(first).toMatchObject({ next_after: names[0], remaining: 2, counts: { queue_not_empty: 1, reaped: 0 } });
+    const second = await reapOfflineIdentities(redis, { dryRun: false, limit: 1, afterName: first.next_after! });
+    expect(second).toMatchObject({ next_after: names[1], remaining: 1, counts: { heartbeat: 1, reaped: 0 } });
+    const last = await reapOfflineIdentities(redis, { dryRun: false, limit: 1, afterName: second.next_after! });
+    expect(last).toMatchObject({ next_after: null, remaining: 0, candidates: [{ name: names[2] }] });
+    expect((await redis.hkeys(SESSION_KEYS.registry)).sort()).toEqual(names.slice(0, 2));
+  });
+
   it("limit bounds the input batch and reports how many remain", async () => {
     // Mutation caught: applying the limit after the step (unbounded Lua batch).
     await dead(); await dead(); await dead();

@@ -117,6 +117,13 @@ Opt-in (`GPTQUEUE_DAEMON_URL`), the daemon owns Redis and agents run thin client
 that hold none. Proxied tools are the same tools, so **delivery semantics in
 §1-§9 are unchanged**. Operator-visible defaults worth knowing:
 
+- Scope: daemon mode covers the stdio MCP entry points only — `gptqueue-server`
+  and the Claude wrapper (`gptqueue-claude-mcp`). The agy clients and sentinel,
+  `gptqueue-turn-state` and the watchdog still connect to Redis directly.
+- The Claude wrapper's `get_agent_details` tool reads Redis locally, so it is
+  deliberately omitted in daemon mode (startup logs `adapter_tools_omitted`);
+  every proxied catalog tool is still available.
+
 - `GPTQUEUE_HTTP_DISCONNECT_GRACE_MS` (default **5000 ms**): when a connected
   client's accepted stream closes, the session stays alive this long so it can
   reconnect. After that the session closes — the agent goes **offline and its
@@ -269,11 +276,22 @@ never admits a non-shared claimant, or the reverse), or set
 `GPTQ_AGENT_SHARED=1` as the default for processes that cannot pass the
 flag. Reconnecting by `session_id` is unaffected.
 
+### Inspecting parked mail
+
+A service owner with an existing administrative Redis connection can read one exact mailbox using the built doctor CLI.
+
+```sh
+bin/gptqueue-doctor mailbox-headers --redis-url "$GPTQUEUE_ADMIN_REDIS_URL" --agent "$MAILBOX" --limit 100
+```
+
+Each page gives queue and dead-letter counts and the message ID, sender, recipient, type, timestamp and reply correlation for each entry. Unreadable envelopes have null fields and still count. Pass the returned next offset as `--offset N` to continue. Each page observes one atomic snapshot. If traffic changes between pages, repeat the inventory and reconcile by ID before acting. An acknowledgement of a parent request does not settle its queued replies.
+
 ### Bounded offline reaper sweep
 
 Use `reap-offline --dry-run --limit N --json`, then `--apply` once the report is
 acceptable. A dry run writes nothing; a refused batch exits 4 with
-`report.refused` and nothing written, so resolve the refusal and run it again.
-The report's `remaining` count covers names still awaiting state checks. There is
-no cursor or pagination option: each run scans from the beginning, so repeated
-runs reconsider earlier names and newly eligible registrations.
+`report.refused` and nothing written, so resolve the refusal and retry the same
+page. Pass the returned `next_after` as `--after-name NAME` on the following
+page. A protected name consumes one evaluation slot. The report's `remaining`
+count covers names still awaiting state checks. For a new sweep start without a
+cursor, so earlier names and newly eligible registrations are considered again.

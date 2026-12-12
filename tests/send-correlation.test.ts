@@ -11,6 +11,7 @@ import { MailboxStore } from "../src/core/mailbox-store.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import type { QueueMessage } from "../src/core/types.js";
 import { assertPrivateTestRedis } from "./helpers/redis-test-utils.js";
+import { sessionFingerprint } from "../src/core/session-tag.js";
 
 const REDIS_URL = testRedisUrl();
 assertPrivateTestRedis(REDIS_URL, "send-correlation");
@@ -51,7 +52,7 @@ describe("send-path correlation records (S8)", () => {
     const task = msg(a, b, "task", "first line\nsecond \"quoted\" line");
     expect(await store.send(task)).toBe(true);
     expect(calls).toEqual(["eval"]);
-    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toEqual({ from: a, to: b, subject: "first line second \"quoted\" line", sent_at: task.timestamp });
+    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toEqual({ task_id: task.id, from: a, to: b, original_to: b, subject: "first line second \"quoted\" line", sent_at: task.timestamp });
     expect(await redis.ttl(SESSION_KEYS.taskLedger(task.id))).toBeGreaterThan(604800 - 60);
   });
 
@@ -68,6 +69,20 @@ describe("send-path correlation records (S8)", () => {
     expect(calls).toEqual(["eval", "eval"]);
     expect(Date.parse((await redis.get(SESSION_KEYS.taskAnswered(task.id)))!)).not.toBeNaN();
     expect(await redis.exists(SESSION_KEYS.taskLedger(stranger.id))).toBe(0);
+  });
+
+  it("retains the original requested address when provisional forwarding changes delivery", async () => {
+    const { a, b } = names();
+    const old = `corr-old-${randomUUID().slice(0, 8)}`;
+    keys.push(SESSION_KEYS.forward(old));
+    await redis.set(SESSION_KEYS.forward(old), `to:${b}`);
+    const task = msg(a, old, "task", "forwarded");
+    const { store } = recorded();
+    expect(await store.send(task)).toBe(true);
+    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toMatchObject({
+      task_id: task.id, from: a, to: b, original_to: old,
+    });
+    expect(JSON.parse((await redis.lindex(SESSION_KEYS.queue(b), 0))!).to).toBe(b);
   });
 
   it("an idempotent duplicate leaves both records unchanged", async () => {
@@ -90,5 +105,57 @@ describe("send-path correlation records (S8)", () => {
     await redis.set(SESSION_KEYS.taskAnswered(task.id), "sentinel", "KEEPTTL");
     expect((await store.sendIdempotent(reply, b, key)).status).toBe("duplicate");
     expect(await redis.get(SESSION_KEYS.taskAnswered(task.id))).toBe("sentinel");
+  });
+
+  it("atomically snapshots a verified session and runtime mapping, and refuses stale bindings", async () => {
+    const { a, b } = names();
+    const sid = randomUUID();
+    const sessionKey = SESSION_KEYS.session(sid);
+    const leaseKey = SESSION_KEYS.lease(sid);
+    const mappingKey = SESSION_KEYS.runtimeMailbox("pi", randomUUID());
+    const sessionsKey = SESSION_KEYS.agentSessions(a);
+    const mappingValue = JSON.stringify({ agent: a, working_directory: "/example" });
+    keys.push(sessionKey, leaseKey, mappingKey, sessionsKey);
+    await redis.hset(sessionKey, "agent_name", a);
+    await redis.hset(SESSION_KEYS.registry, a, "registered");
+    await redis.hset(SESSION_KEYS.registry, b, "recipient-v1");
+    await redis.sadd(sessionsKey, sid);
+    await redis.set(leaseKey, "alive");
+    await redis.set(mappingKey, mappingValue);
+    const { store } = recorded();
+    const identity = { sessionId: sid, runtimeMapping: { key: mappingKey, value: mappingValue } };
+    const task = msg(a, b, "task", "verified");
+    expect((await store.sendWithOutcome(task, 1, identity)).status).toBe("sent");
+    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toMatchObject({
+      task_id: task.id, from: a, to: b, original_to: b, from_session_tag: sessionFingerprint(sid),
+      to_registration_value: "recipient-v1",
+      from_runtime_mapping_key: mappingKey, from_runtime_mapping_value: mappingValue,
+    });
+    await redis.hset(SESSION_KEYS.registry, b, "recipient-v2");
+    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe("recipient-v1");
+    expect(await redis.ttl(SESSION_KEYS.taskLedger(task.id))).toBeGreaterThan(604800 - 60);
+    expect((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).not.toContain(sid);
+
+    const stale = msg(a, b, "task", "stale");
+    await redis.set(mappingKey, JSON.stringify({ agent: "replacement", working_directory: "/example" }));
+    await expect(store.sendWithOutcome(stale, 1, identity)).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+    expect(await redis.llen(SESSION_KEYS.queue(b))).toBe(1);
+    expect(await redis.exists(SESSION_KEYS.taskLedger(stale.id))).toBe(0);
+
+    await redis.set(mappingKey, mappingValue);
+    await redis.hset(sessionKey, "agent_name", "replacement");
+    const rebound = msg(a, b, "task", "rebound");
+    await expect(store.sendWithOutcome(rebound, 1, identity)).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+    expect(await redis.exists(SESSION_KEYS.taskLedger(rebound.id))).toBe(0);
+    await redis.hset(sessionKey, "agent_name", a);
+
+    const retryKey = `idem-${randomUUID()}`;
+    keys.push(SESSION_KEYS.idempotencyFor(a, b, retryKey));
+    const first = msg(a, b, "task", "before transition");
+    expect((await store.sendIdempotent(first, a, retryKey, 1, identity)).status).toBe("sent");
+    await redis.del(leaseKey);
+    expect((await store.sendIdempotent(msg(a, b, "task", "retry", first.id), a, retryKey, 1, identity)).status).toBe("duplicate");
+    expect(await redis.llen(SESSION_KEYS.queue(b))).toBe(2);
+    await redis.hdel(SESSION_KEYS.registry, a, b);
   });
 });

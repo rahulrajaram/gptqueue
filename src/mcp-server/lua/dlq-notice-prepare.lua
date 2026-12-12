@@ -3,6 +3,7 @@
 -- pending-to-enqueued transition itself is atomic, including on lost replies.
 -- Extra KEYS: 9 pending set, 10 overflow, 11 window, 12 registry,
 -- 13 reserved sender's sessions, 14 collision diagnostic counter.
+-- ARGV[9] is the ordinary push sender. System notices have no session.
 local kinds = { [1] = 'list', [2] = 'hash', [4] = 'stream', [5] = 'string',
   [6] = 'string', [7] = 'string', [8] = 'string', [9] = 'set',
   [10] = 'string', [11] = 'string', [12] = 'hash', [13] = 'set', [14] = 'string' }
@@ -22,7 +23,7 @@ end
 ARGV[2] = tostring(bound)
 local ok, envelope = pcall(cjson.decode, ARGV[1])
 if not ok or type(envelope) ~= 'table' or envelope.id ~= ARGV[3] or
-  envelope.from ~= ARGV[13] or envelope.to ~= ARGV[8] or envelope.type ~= 'task' or
+  envelope.from ~= ARGV[9] or envelope.to ~= ARGV[8] or envelope.type ~= 'task' or
   type(envelope.timestamp) ~= 'string' or type(envelope.payload) ~= 'table' or
   type(envelope.payload.content) ~= 'string' or type(envelope.payload.metadata) ~= 'table' or
   (envelope.payload.in_reply_to ~= nil and type(envelope.payload.in_reply_to) ~= 'string') or
@@ -34,7 +35,7 @@ if count > DN_MAX_COUNT - overflow then return {0, ARGV[3], 'bad_numeric_state'}
 if redis.call('EXISTS', KEYS[11]) == 1 then return {0, ARGV[3], 'window'} end
 if count == 0 and overflow == 0 then return {0, ARGV[3], 'empty'} end
 -- SEC-F4: never speak as an identity an older server let an agent own.
-if redis.call('HEXISTS', KEYS[12], ARGV[13]) == 1 or redis.call('SCARD', KEYS[13]) > 0 then
+if redis.call('HEXISTS', KEYS[12], ARGV[9]) == 1 or redis.call('SCARD', KEYS[13]) > 0 then
   if diagnostic >= DN_MAX_COUNT then return {0, ARGV[3], 'bad_numeric_state'} end
   redis.call('INCR', KEYS[14])
   return {0, ARGV[3], 'reserved_sender_collision'}

@@ -7,8 +7,8 @@ import { testRedisUrl } from "./helpers/test-redis.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Redis } from "ioredis";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { createPiExtension, createRegisteredPiExtension, GPTQUEUE_TOOLS, PI_HEADLESS_WORKER_REASON,
-  type PiAPI, type SessionClient } from "../src/registered-shell/pi-extension.js";
+import { classifyPiWorker, createPiExtension, createRegisteredPiExtension, GPTQUEUE_TOOLS, hasPiPrintFlag,
+  PI_HEADLESS_WORKER_REASON, PI_PRINT_WORKER_REASON, type PiAPI, type SessionClient } from "../src/registered-shell/pi-extension.js";
 import { createOpenCodePlugin, type OpenCodeNativeClient } from "../src/registered-shell/opencode-plugin-factory.js";
 import { createOpenCodeBackend, opencodeAgentName } from "../src/registered-shell/opencode-backend.js";
 import type { OpenCodeRuntimePort } from "../src/registered-shell/opencode-runtime.js";
@@ -59,9 +59,36 @@ describe("Pi extension worker mode", () => {
   it.each([{ GPTQUEUE_WORKER: "0" }, {}])("env %j connects as before", async (env) => {
     const make = vi.fn(async () => piClient());
     const { pi } = fakePi();
-    await createPiExtension(make, 1_000, { env })(pi);
+    await createPiExtension(make, 1_000, { env, argv: [] })(pi);
     expect(make).toHaveBeenCalledOnce();
     expect(pi.registerTool).toHaveBeenCalledTimes(GPTQUEUE_TOOLS.length);
+  });
+  it.each([
+    { argv: ["-p", "hello"], expected: true },
+    { argv: ["--model", "zai/glm-5.3", "--print", "hello"], expected: true },
+    { argv: ["--system-prompt", "-p", "hello"], expected: false },
+    { argv: ["--name", "--print"], expected: false },
+    { argv: ["--", "-p", "--print"], expected: false },
+    { argv: [], expected: false },
+  ])("hasPiPrintFlag($argv) -> $expected", ({ argv, expected }) => {
+    expect(hasPiPrintFlag(argv)).toBe(expected);
+  });
+  it("f-3066: plain pi -p / --print suppresses mailbox registration unless opted in", async () => {
+    expect(classifyPiWorker({}, ["-p", "ping"])?.kind).toBe("print");
+    expect(classifyPiWorker({ GPTQUEUE_WORKER: "0" }, ["-p", "ping"])).toBeUndefined();
+    expect(classifyPiWorker({ GPTQ_AGENT_NAME: "pi-role" }, ["-p", "ping"])).toBeUndefined();
+    expect(classifyPiWorker({ GPTQUEUE_WORKER: "1", GPTQ_AGENT_NAME: "pi-role" }, [])?.kind).toBe("explicit");
+
+    const make = vi.fn(async () => piClient());
+    const { pi, handlers } = fakePi();
+    await createPiExtension(make, 1_000, { runtimeEnabled: true, env: {}, argv: ["--model", "zai/glm-5.3", "-p", "check"] })(pi);
+    const setStatus = vi.fn();
+    await handlers.get("session_start")!({}, { cwd: "/w", ui: { setStatus }, sessionManager: { getSessionId: () => "s" } });
+    const prompt = await handlers.get("before_agent_start")!({ systemPrompt: "base" });
+    expect(prompt.systemPrompt).toContain(PI_PRINT_WORKER_REASON);
+    expect(setStatus).toHaveBeenCalledWith("gptqueue", expect.stringContaining("headless_worker"));
+    expect(make).not.toHaveBeenCalled();
+    expect(pi.registerTool).not.toHaveBeenCalled();
   });
 });
 

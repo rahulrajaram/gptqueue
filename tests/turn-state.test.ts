@@ -15,7 +15,7 @@ const report = (overrides: Partial<TurnReport> = {}): TurnReport => ({ phase: "r
 describe("turn state model", () => {
   it("starts from nothing with the reported phase and time", () => {
     const applied = applyTurnReport(null, "lead-a", report());
-    expect(applied).toEqual({ kind: "changed", state: { agent: "lead-a", phase: "running", since: T(0), reported_at: T(0), runtime: "codex", session_id: "thread-1", turn_id: null } });
+    expect(applied).toEqual({ kind: "changed", state: { agent: "lead-a", phase: "running", since: T(0), reported_at: T(0), runtime: "codex", session_id: "thread-1", turn_id: null, source: "hook" } });
   });
 
   it("keeps the original since when the same session repeats a phase", () => {
@@ -56,7 +56,7 @@ describe("turn state model", () => {
 
   it("S3: admits a legacy record without reported_at, treating it as since", () => {
     expect(admitTurnState({ agent: "a", phase: "idle", since: T(5), runtime: "codex", session_id: "s", turn_id: null }))
-      .toEqual({ agent: "a", phase: "idle", since: T(5), reported_at: T(5), runtime: "codex", session_id: "s", turn_id: null });
+      .toEqual({ agent: "a", phase: "idle", since: T(5), reported_at: T(5), runtime: "codex", session_id: "s", turn_id: null, source: "hook" });
   });
 
   it("rejects malformed reports", () => {

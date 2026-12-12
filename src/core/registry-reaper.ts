@@ -110,7 +110,7 @@ export type SkipReason =
   | "outstanding_request" | "keyspace_too_large" | "unexpected_key_type" | "session_owner_mismatch" | "claim_record" | "too_young" | "age_unknown" | "limit_reached" | "changed_before_delete";
 
 export type ReapOptions = Readonly<{
-  dryRun: boolean; minAgeMs?: number; limit?: number; maxKeys?: number; namePrefix?: string; now?: Date;
+  afterName?: string; dryRun: boolean; minAgeMs?: number; limit?: number; maxKeys?: number; namePrefix?: string; now?: Date;
   /** Full-name shape a candidate must also match; defaults to the sidecar shape under `namePrefix`. */
   nameShape?: RegExp;
 }>;
@@ -126,8 +126,9 @@ export type ReapReport = Readonly<{
   skipped: readonly ReapSkip[];
   counts: Readonly<Record<string, number>>;
   retained: string;
-  /** Eligible names beyond this run's batch (reported as limit_reached); re-run to continue. */
+  /** Age-qualified names beyond this page whose state guards have not yet run. */
   remaining: number;
+  next_after: string | null;
   /** Growth-breaker threshold; DBSIZE at the step (null when no step ran) and whether it tripped. */
   /** Batch-wide refusal with nothing written (keyspace_too_large | unexpected_key_type), else null. */
   refused: string | null;
@@ -369,7 +370,7 @@ export const reapOfflineIdentities = async (redis: Redis, options: ReapOptions):
   const now = options.now ?? new Date();
   const cutoff = now.getTime() - minAgeMs;
   const registry = await redis.hgetall(SESSION_KEYS.registry);
-  const names = Object.keys(registry).filter(name => name.startsWith(prefix) && shape.test(name)).sort();
+  const names = Object.keys(registry).filter(name => name > (options.afterName ?? "") && name.startsWith(prefix) && shape.test(name)).sort();
   const owners = await sessionOwners(redis);
   const skipped: ReapSkip[] = [];
   const skip = (name: string, reason: SkipReason) => { skipped.push(Object.freeze({ name, reason })); };
@@ -413,6 +414,7 @@ export const reapOfflineIdentities = async (redis: Redis, options: ReapOptions):
   return Object.freeze({
     dry_run: options.dryRun, name_prefix: prefix, min_age_ms: minAgeMs, examined: names.length,
     candidates: Object.freeze(candidates), skipped: Object.freeze(skipped), counts: Object.freeze(counts), retained: RETAINED_NOTE,
+    next_after: !refused && pending.length > batch.length ? batch.at(-1)?.name ?? null : null,
     remaining: pending.length - batch.length, max_keys: maxKeys,
     refused, keyspace_keys: keyspace.keys,
     anomalies: refused ? 0 : skipped.filter(s => s.reason === "unexpected_key_type").length, keyspace_too_large: keyspace.too_large,

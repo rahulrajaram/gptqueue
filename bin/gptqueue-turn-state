@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// External turn state for a runtime without hooks: gptqueue-turn-state --name A --state idle|running --runtime R --source L --ttl S [--since ISO]
+import '../dist/core/turn-state-cli.js';

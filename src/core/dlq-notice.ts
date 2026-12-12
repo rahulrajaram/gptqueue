@@ -52,8 +52,8 @@ export const notifyDeadLetters = async (redis: Redis, actor: string): Promise<De
     DLQ_NOTICE_KEYS.pending(actor), DLQ_NOTICE_KEYS.overflow(actor), DLQ_NOTICE_KEYS.window(actor),
     SESSION_KEYS.registry, SESSION_KEYS.agentSessions(SYSTEM_SENDER), DLQ_NOTICE_KEYS.collisions(actor),
     JSON.stringify(envelope), process.env.GPTQ_QUEUE_BOUND || SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND,
-    id, 86400, "0", "task", "1", actor, "", "Dead-letter notice", now,
-    SESSION_KEYS.outstanding("", "").slice(0, -1), SYSTEM_SENDER,
+    id, 86400, "0", "task", "1", actor, SYSTEM_SENDER, "Dead-letter notice", now,
+    SESSION_KEYS.outstanding("", "").slice(0, -1),
   ) as [number, string, string?];
   return Object.freeze({ sent: flag === 1, ...(flag === 1 ? {} : { reason: reason ?? "forwarded" }) });
 };

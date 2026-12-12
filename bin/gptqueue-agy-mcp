@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// Multiplexed stdio MCP server for Antigravity CLI (agy).
+import { startAgyStdioServer } from "../dist/agy/mcp.js";
+
+await startAgyStdioServer();

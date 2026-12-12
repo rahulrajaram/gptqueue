@@ -616,7 +616,7 @@ describe("task ledger", () => {
       keys.push(taskLedgerKey(task), taskLedgerKey(status), SESSION_KEYS.outstanding(sender, task), SESSION_KEYS.queue(to), SESSION_KEYS.mailboxMeta(to), SESSION_KEYS.inboxEvents(to));
 
       const entry = JSON.parse((await redis.get(taskLedgerKey(task)))!);
-      expect(entry).toEqual({ from: sender, to, subject: `line one line two ${"x".repeat(300)}`.slice(0, 160), sent_at: timestamp });
+      expect(entry).toEqual({ task_id: task, original_to: to, from_registration_value: await redis.hget(SESSION_KEYS.registry, sender), from: sender, to, subject: `line one line two ${"x".repeat(300)}`.slice(0, 160), sent_at: timestamp });
       expect(await redis.ttl(taskLedgerKey(task))).toBeGreaterThan(TASK_LEDGER_TTL_SECONDS - 60);
       expect(await redis.exists(taskLedgerKey(status))).toBe(0);
       expect(await redis.exists(SESSION_KEYS.taskAnswered(task))).toBe(0);

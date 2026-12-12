@@ -11,12 +11,13 @@
     "gptqueue-pty": "./bin/gptqueue-pty"
   },
   "scripts": {
-    "build": "tsc && cp -r src/mcp-server/lua dist/mcp-server/ && node scripts/write-build-manifest.mjs",
+    "build": "tsc && cp -r src/mcp-server/lua dist/mcp-server/ && cp src/registered-shell/opencode-v2/package.json dist/registered-shell/opencode-v2/ && node scripts/write-build-manifest.mjs",
     "typecheck:tests": "tsc -p tsconfig.test.json",
     "prepare": "npm run build",
     "hooks:install": "scripts/install-commithooks",
     "dev": "tsc --watch",
     "test": "vitest run",
+    "test:push-contract": "npm run build && vitest run --config vitest.push-contract.config.ts",
     "test:py": "python3 tests/inbox-hook-installer.test.py && python3 tests/install-commithooks.test.py",
     "test:watch": "vitest",
     "prepublishOnly": "npm test"

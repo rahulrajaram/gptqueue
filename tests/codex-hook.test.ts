@@ -63,6 +63,21 @@ describe("Codex runtime hook", () => {
     expect(rpc.calls[1]).toEqual({ method: "mcpServer/tool/call", params: expectedBindParams, signal: expect.any(AbortSignal) });
   });
 
+  it.each([session, "another-thread"])("defers only a confirmed source-busy refusal on the exact thread (%s)", async (id) => {
+    const refused = { isError: true, structuredContent: { error: { message: "Continuity adoption refused (-6): source_busy, first blocker outbound_activity" } } };
+    const probe = { structuredContent: {
+      status: "ok", readiness: "awaiting_adoption", dispatcher: "off",
+      runtime: { client: "codex", runtime_id: id, epoch: id }, continuity: { reason: "source_busy" },
+    } };
+    const rpc = call([refused, probe, { structuredContent: { activation_ready: true } }]);
+    const onUnavailable = vi.fn();
+    const bound = await bindCodexHook(event(), rpc as never, { onUnavailable, retryMs: 1, timeoutMs: 1000 });
+    expect(rpc.calls[1]?.params).toEqual({ threadId: session, server: "gptqueue-shared", tool: "get_runtime_status", arguments: {} });
+    expect(bound).toBe(id !== session);
+    expect(rpc.calls).toHaveLength(id === session ? 2 : 3);
+    if (id === session) expect(onUnavailable).toHaveBeenCalledWith("awaiting_adoption");
+  });
+
   it("returns false for errors and wrong structured readiness, still with the exact RPC contract", async () => {
     const failing = call([new Error("down")]);
     await expect(bindCodexHook(event(), failing as never, { retryMs: 1, timeoutMs: 10 })).resolves.toBe(false);

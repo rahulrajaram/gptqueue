@@ -5,27 +5,27 @@
 import { testRedisUrl, testRedisTarget } from "./helpers/test-redis.js";
 import { spawn } from "node:child_process";
 import { createServer, type Server, type Socket } from "node:net";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { decideCodexStop, runCodexStop, type CodexStopInput } from "../src/registered-shell/codex-stop-gate.js";
+import { CodexSocketClient } from "../src/registered-shell/codex-socket.js";
 import { recordRunning } from "../src/registered-shell/codex-hook.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { TurnStateStore } from "../src/core/turn-state.js";
-import { probeClient, type ProbeResult } from "../src/claude/inbox-probe.js";
+import { probeClient } from "../src/claude/inbox-probe.js";
 import { assertPrivateTestRedis } from "./helpers/redis-test-utils.js";
 
 const REDIS_URL = testRedisUrl();
 assertPrivateTestRedis(REDIS_URL, "codex-stop-gate");
 
-const counts = (unclaimed: number, latest: string | null = "1-0", expired = 0): ProbeResult =>
-  ({ ok: true, counts: { unclaimed, claimed_by_session: null, claimed_by_others: 0, expired_by_others: expired, latest_event_id: latest } });
+const eligible = (...messageIds: string[]): CodexStopInput["probe"] => ({ ok: true, messageIds });
 const input = (overrides: Partial<CodexStopInput> = {}): CodexStopInput =>
-  ({ agent: "lead-a", probe: counts(0), stopHookActive: false, prior: null, ...overrides });
+  ({ agent: "lead-a", probe: eligible(), stopHookActive: false, prior: null, ...overrides });
 
 describe("Codex Stop gate decisions", () => {
   it("allows an empty inbox and records idle", () => {
@@ -33,21 +33,17 @@ describe("Codex Stop gate decisions", () => {
   });
 
   it("blocks pending mail once, naming the agent and the obligation", () => {
-    const decision = decideCodexStop(input({ probe: counts(2, "7-0") }));
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b") }));
     expect(decision.kind).toBe("block");
     if (decision.kind !== "block") return;
-    expect(decision.record).toEqual({ reason: "mail", event_id: "7-0" });
+    expect(decision.record).toEqual({ reason: "mail", message_ids: ["task-a", "task-b"] });
     expect(decision.reason).toContain('"lead-a"');
     expect(decision.reason).toContain("2 unclaimed");
     expect(decision.reason).toContain("claim_tasks");
   });
 
-  it("gates on expired claims too", () => {
-    expect(decideCodexStop(input({ probe: counts(0, "3-0", 1) })).kind).toBe("block");
-  });
-
   it("does not re-block a continued turn when no new mail arrived (no spin trap)", () => {
-    const decision = decideCodexStop(input({ probe: counts(2, "7-0"), stopHookActive: true, prior: { reason: "mail", event_id: "7-0" } }));
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b"), stopHookActive: true, prior: { reason: "mail", message_ids: ["task-a", "task-b"] } }));
     expect(decision.kind).toBe("allow");
     if (decision.kind === "allow") {
       expect(decision.systemMessage).toContain("not re-blocking");
@@ -56,16 +52,18 @@ describe("Codex Stop gate decisions", () => {
   });
 
   it("blocks again when new mail arrived during the continued turn", () => {
-    const decision = decideCodexStop(input({ probe: counts(3, "9-0"), stopHookActive: true, prior: { reason: "mail", event_id: "7-0" } }));
-    expect(decision.kind === "block" && decision.record.event_id).toBe("9-0");
+    const decision = decideCodexStop(input({ probe: eligible("task-a", "task-b", "task-c"), stopHookActive: true, prior: { reason: "mail", message_ids: ["task-a", "task-b"] } }));
+    expect(decision.kind === "block" && decision.record).toEqual({ reason: "mail", message_ids: ["task-a", "task-b", "task-c"] });
   });
 
   it("blocks once on a failed inbox check, then lets the stop through without claiming idle", () => {
-    const failed: ProbeResult = { ok: false, code: "redis_unavailable", message: "connection refused" } as ProbeResult;
+    const failed = { ok: false, code: "redis_unavailable", message: "ECONNREFUSED" } as const;
     const first = decideCodexStop(input({ probe: failed }));
-    expect(first.kind === "block" && first.record).toEqual({ reason: "error", event_id: null });
-    const second = decideCodexStop(input({ probe: failed, stopHookActive: true, prior: { reason: "error", event_id: null } }));
-    expect(second).toMatchObject({ kind: "allow", idle: false });
+    expect(first).toMatchObject({ kind: "block", record: { reason: "error" },
+      reason: expect.stringContaining("redis_unavailable: ECONNREFUSED") });
+    const second = decideCodexStop(input({ probe: failed, stopHookActive: true, prior: { reason: "error" } }));
+    expect(second).toMatchObject({ kind: "allow", idle: false,
+      systemMessage: expect.stringContaining("redis_unavailable: ECONNREFUSED") });
   });
 });
 
@@ -75,11 +73,18 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
   const clients: RedisClient[] = [];
   const keys: string[] = [];
 
+  const owners = new Map<string, string>();
   beforeAll(async () => {
+    vi.spyOn(CodexSocketClient.prototype, "request").mockImplementation(async (method, params) => {
+      expect(method).toBe("mcpServer/tool/call");
+      expect(params.tool).toBe("get_runtime_status");
+      return { structuredContent: { status: "ok", agent: owners.get(String(params.threadId)) } };
+    });
     redis = new Redis(REDIS_URL);
     logDir = await mkdtemp(join(tmpdir(), "gptq-stop-gate-"));
   });
   afterAll(async () => {
+    vi.restoreAllMocks();
     for (const c of clients.splice(0)) { await c.unregister().catch(() => undefined); await c.shutdown(); }
     if (keys.length > 0) await redis.del(...keys);
     redis.disconnect();
@@ -92,12 +97,26 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     clients.push(client);
     const { name } = await client.register("both", `codex-gate-${randomUUID().slice(0, 8)}`);
     const thread = randomUUID();
+    owners.set(thread, name);
     const mapping = SESSION_KEYS.runtimeMailbox("codex", thread);
     await redis.set(mapping, JSON.stringify({ agent: name, working_directory: "/workspace/project" }));
     keys.push(mapping, SESSION_KEYS.stopGate("codex", thread), SESSION_KEYS.turnState(name));
     const send = () => client.sendMessage({ id: randomUUID(), from: "tester", to: name, timestamp: new Date().toISOString(), type: "task", payload: { content: "work" } });
     return { name, thread, send };
   };
+
+  it("silently allows repeated stops when the native claimant differs from the durable mapping", async () => {
+    const { name, thread, send } = await boundThread();
+    await send();
+    owners.set(thread, "forwarding-mailbox");
+    for (const active of [false, true, false]) {
+      expect(await runCodexStop({ session_id: thread, stop_hook_active: active }, redis)).toBe("{}");
+    }
+    expect(await redis.exists(SESSION_KEYS.stopGate("codex", thread))).toBe(0);
+    expect(await new TurnStateStore(redis).read(name)).toBeNull();
+    owners.set(thread, name);
+    expect(JSON.parse(await runCodexStop({ session_id: thread }, redis)).decision).toBe("block");
+  });
 
   it("returns {} for a thread not bound to gptqueue, and writes nothing", async () => {
     const thread = randomUUID();
@@ -162,6 +181,15 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     expect(again.decision).toBe("block");
   });
 
+  it("keeps quiet mail claimable without blocking Stop", async () => {
+    const { name, thread } = await boundThread();
+    const client = clients.at(-1)!;
+    await client.sendMessage({ id: randomUUID(), from: "tester", to: name, timestamp: new Date().toISOString(),
+      type: "status", payload: { content: "quiet" } });
+    expect(await runCodexStop({ session_id: thread }, redis)).toBe("{}");
+    expect(await redis.llen(SESSION_KEYS.queue(name))).toBe(1);
+  });
+
   it("allows an empty inbox with {} and records idle", async () => {
     const { name, thread } = await boundThread();
     expect(await runCodexStop({ session_id: thread }, redis)).toBe("{}");
@@ -201,12 +229,12 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     expect((await new TurnStateStore(redis).read(name))?.phase).toBe("idle");
   });
 
-  it("works end to end through the built gptqueue-codex-hook", async () => {
+  it("fails open through the built hook when the native socket is unavailable", async () => {
     const { thread, send } = await boundThread();
     await send();
     const hook = (payload: Record<string, unknown>) => new Promise<{ stdout: string; code: number | null }>((done) => {
       const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook")], {
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL, GPTQ_LOG_DIR: logDir }, stdio: ["pipe", "pipe", "ignore"],
+        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL, GPTQ_LOG_DIR: logDir, GPTQUEUE_CODEX_APP_SERVER_SOCKET: join(logDir, "absent.sock") }, stdio: ["pipe", "pipe", "ignore"],
       });
       let stdout = "";
       child.stdout.on("data", (d) => { stdout += d; });
@@ -216,28 +244,75 @@ describe("Codex Stop gate against Redis", { timeout: 60_000 }, () => {
     const base = { cwd: "/workspace/project", hook_event_name: "Stop", model: "gpt-6-luna", permission_mode: "default", transcript_path: null, last_assistant_message: "DONE", turn_id: "t-9" };
     const bound = await hook({ ...base, session_id: thread, stop_hook_active: false });
     expect(bound.code).toBe(0);
-    expect(JSON.parse(bound.stdout)).toMatchObject({ decision: "block" });
+    expect(bound.stdout).toBe("{}");
     const unbound = await hook({ ...base, session_id: randomUUID(), stop_hook_active: false });
     expect(unbound.code).toBe(0);
     expect(unbound.stdout).toBe("{}");
   });
 
   it("R1: the built hook probes --redis-url even when REDIS_URL points elsewhere", async () => {
-    const { thread, send } = await boundThread();
+    const { name, thread, send } = await boundThread();
     await send();
-    const wrongDb = `${testRedisTarget().path}?db=14`;
-    const out = await new Promise<{ stdout: string; code: number | null }>((done) => {
-      const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook"), "--redis-url", REDIS_URL], {
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL: wrongDb, GPTQ_LOG_DIR: logDir }, stdio: ["pipe", "pipe", "ignore"],
+    const guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+    const wsFrame = (body: Buffer) => {
+      const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([header, body]);
+    };
+    const appSock = join(logDir, `codex-r1-${randomUUID().slice(0, 8)}.sock`);
+    const appServer = createServer((socket) => {
+      let buf = Buffer.alloc(0);
+      let ready = false;
+      socket.on("data", (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!ready) {
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          const key = /Sec-WebSocket-Key: (.+)/iu.exec(buf.subarray(0, end).toString())?.[1]?.trim() ?? "";
+          const accept = createHash("sha1").update(key + guid).digest("base64");
+          socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+          buf = buf.subarray(end + 4);
+          ready = true;
+        }
+        while (buf.length >= 2) {
+          const opcode = buf[0]! & 0x0f;
+          const lenCode = buf[1]! & 127;
+          let hdr = 2;
+          let len = lenCode;
+          if (lenCode === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); hdr = 4; }
+          if (buf.length < hdr + 4 + len) return;
+          const mask = buf.subarray(hdr, hdr + 4);
+          const payload = Buffer.alloc(len);
+          for (let i = 0; i < len; i += 1) payload[i] = buf[hdr + 4 + i]! ^ mask[i % 4]!;
+          buf = buf.subarray(hdr + 4 + len);
+          if (opcode === 1) {
+            const msg = JSON.parse(payload.toString()) as { id?: number; method?: string };
+            if (msg.id === undefined) continue;
+            const result = msg.method === "mcpServer/tool/call"
+              ? { structuredContent: { status: "ok", agent: name } }
+              : { ok: true };
+            socket.write(wsFrame(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }))));
+          }
+        }
       });
-      let stdout = "";
-      child.stdout.on("data", (d) => { stdout += d; });
-      child.on("close", (code) => done({ stdout: stdout.trim(), code }));
-      child.stdin.end(JSON.stringify({ session_id: thread, cwd: "/workspace/project", hook_event_name: "Stop", stop_hook_active: false }));
     });
-    expect(out.code).toBe(0);
-    // Without the URL the hook probes REDIS_URL (db 14: no mapping) and silently allows every Stop.
-    expect(JSON.parse(out.stdout)).toMatchObject({ decision: "block" });
+    await new Promise<void>((r) => appServer.listen(appSock, r));
+    try {
+      const wrongDb = `${testRedisTarget().path}?db=14`;
+      const out = await new Promise<{ stdout: string; code: number | null }>((done) => {
+        const child = spawn(process.execPath, [resolve(__dirname, "..", "bin", "gptqueue-codex-hook"), "--redis-url", REDIS_URL], {
+          env: { PATH: process.env.PATH, HOME: process.env.HOME, REDIS_URL: wrongDb, GPTQ_LOG_DIR: logDir, GPTQUEUE_CODEX_APP_SERVER_SOCKET: appSock }, stdio: ["pipe", "pipe", "ignore"],
+        });
+        let stdout = "";
+        child.stdout.on("data", (d) => { stdout += d; });
+        child.on("close", (code) => done({ stdout: stdout.trim(), code }));
+        child.stdin.end(JSON.stringify({ session_id: thread, cwd: "/workspace/project", hook_event_name: "Stop", stop_hook_active: false }));
+      });
+      expect(out.code).toBe(0);
+      // Without the URL the hook probes REDIS_URL (db 14: no mapping) and silently allows every Stop.
+      expect(JSON.parse(out.stdout)).toMatchObject({ decision: "block" });
+    } finally {
+      await new Promise((r) => appServer.close(r));
+    }
   });
 });
 
@@ -277,13 +352,17 @@ describe("Codex Stop gate end-to-end deadline (S1)", () => {
     let disconnected = false;
     const fake = {
       get: (key: string) => slow(key.startsWith("gptq:runtime-mailbox:") ? JSON.stringify({ agent: "lead-slow", working_directory: "/w" }) : null),
-      eval: () => slow([0, "", [], []]),
+      lrange: () => slow([]),
       set: () => slow("OK"),
       del: () => slow(1),
       disconnect: () => { disconnected = true; },
     } as unknown as Redis;
+    using owner = vi.spyOn(CodexSocketClient.prototype, "request").mockResolvedValue({
+      structuredContent: { status: "ok", agent: "lead-slow" },
+    });
     const started = Date.now();
     expect(await runCodexStop({ session_id: randomUUID() }, fake)).toBe("{}");
+    expect(owner).toHaveBeenCalledOnce();
     expect(Date.now() - started).toBeLessThan(4_500);
     expect(disconnected).toBe(true);
   }, 10_000);

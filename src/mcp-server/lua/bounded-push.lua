@@ -7,15 +7,63 @@
 -- KEYS[5] (COR-F2): the recipient's forwarding tombstone. A retired or
 -- adopted provisional name answers {-1, target|'retired'} so the caller
 -- forwards or refuses, instead of pushing into a queue nothing will claim.
+local envelope = cjson.decode(ARGV[1])
+-- A requester may adopt after public recipient resolution. Do not let that
+-- race write a correlated reply into a newly reused old-name mailbox.
+if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'table'
+    and type(envelope.payload.in_reply_to) == 'string' then
+  local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
+  if taskRaw then
+    local ok, task = pcall(cjson.decode, taskRaw)
+    if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
+        then
+      local adopted = type(task.from_session_tag) == 'string' and
+        redis.call('EXISTS', 'gptq:adopted-session:' .. task.from .. ':' .. task.from_session_tag) == 1
+      local replaced = type(task.from_registration_value) == 'string' and
+        redis.call('HGET', 'gptq:registry', task.from) ~= task.from_registration_value
+      if adopted or replaced then return {-3, ''} end
+    end
+  end
+end
 local forwarded = redis.call('GET', KEYS[5])
 if forwarded then return {-1, forwarded} end
+-- Optional authenticated task admission context. The session and runtime
+-- mapping are checked here, in the same atomic step as the queue write.
+local session = ARGV[12] or ''
+local mappingKey, mappingValue = ARGV[13] or '', ARGV[14] or ''
+if ARGV[4] == 'task' and session ~= '' then
+  if redis.call('HGET', 'gptq:session:' .. session, 'agent_name') ~= ARGV[8]
+      or redis.call('EXISTS', 'gptq:lease:' .. session) ~= 1
+      or redis.call('SISMEMBER', 'gptq:agent-sessions:' .. ARGV[8], session) ~= 1
+      or redis.call('HEXISTS', 'gptq:registry', ARGV[8]) ~= 1 then return {-2, ''} end
+  if (mappingKey == '') ~= (mappingValue == '') then return {-2, ''} end
+  if mappingKey ~= '' then
+    local ok, mapping = pcall(cjson.decode, mappingValue)
+    if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[8]
+        or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
+  end
+elseif ARGV[4] == 'task' and (mappingKey ~= '' or mappingValue ~= '') then return {-2, ''} end
 local current = redis.call('LLEN', KEYS[1])
 local refusal = adm_refusal(KEYS[1], current, tonumber(ARGV[2]), ARGV[4] == 'task' or (ARGV[5] == '1' and adm_owner(KEYS[4]) == ARGV[8]), ARGV[7], ARGV[11])
 if refusal then return {0, '', refusal} end
 if redis.call('TYPE', KEYS[2]).ok ~= 'none' and redis.call('TYPE', KEYS[2]).ok ~= 'hash' then return redis.error_reply('mailbox metadata key has wrong type') end
 if redis.call('TYPE', KEYS[3]).ok ~= 'none' and redis.call('TYPE', KEYS[3]).ok ~= 'stream' then return redis.error_reply('inbox event key has wrong type') end
 if redis.call('TYPE', KEYS[4]).ok ~= 'none' and redis.call('TYPE', KEYS[4]).ok ~= 'string' then return redis.error_reply('outstanding key has wrong type') end
-local envelope = cjson.decode(ARGV[1])
+-- Redis scripts do not roll back: read recipient evidence before the first write.
+local recipientRegistration = nil
+if ARGV[4] == 'task' then recipientRegistration = redis.call('HGET', 'gptq:registry', envelope.to) end
+local senderRegistration = nil
+local recipientProof = nil
+if ARGV[4] == 'task' then
+  senderRegistration = redis.call('HGET', 'gptq:registry', envelope.from)
+  local raw = redis.call('GET', 'gptq:runtime-proof:' .. envelope.to)
+  if raw then
+    local ok, proof = pcall(cjson.decode, raw)
+    if ok and type(proof) == 'table' and proof.registration == recipientRegistration
+        and type(proof.key) == 'string' and type(proof.value) == 'string'
+        and redis.call('GET', proof.key) == proof.value then recipientProof = proof end
+  end
+end
 redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'current_size', current + 1)
 local owned = ARGV[5] == '1' and ARGV[4] ~= 'task' and redis.call('GET', KEYS[4]) == ARGV[8]
@@ -27,7 +75,13 @@ end
 -- (subject computed in TS); a result/error from the request's owner (the same
 -- ownership test that gates its wake event) marks the request answered.
 if ARGV[4] == 'task' then
-  redis.call('SET', KEYS[6], cjson.encode({from = envelope.from, to = envelope.to, subject = ARGV[9], sent_at = envelope.timestamp}), 'EX', 604800)
+  local ledger = {task_id = envelope.id, from = envelope.from, to = envelope.to, original_to = ARGV[15] or envelope.to, subject = ARGV[9], sent_at = envelope.timestamp}
+  if recipientRegistration then ledger.to_registration_value = recipientRegistration end
+  if senderRegistration then ledger.from_registration_value = senderRegistration end
+  if session ~= '' then ledger.from_session_tag = ARGV[16] end
+  if recipientProof then ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value end
+  if mappingKey ~= '' then ledger.from_runtime_mapping_key = mappingKey; ledger.from_runtime_mapping_value = mappingValue end
+  redis.call('SET', KEYS[6], cjson.encode(ledger), 'EX', 604800)
 elseif (ARGV[4] == 'result' or ARGV[4] == 'error') and owned then
   redis.call('SET', KEYS[7], ARGV[10], 'EX', 604800)
 end
