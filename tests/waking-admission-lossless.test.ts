@@ -1,5 +1,6 @@
 /**
- * Waking admission follow-up: FIFO claiming past quiet mail (R10) and
+ * Waking admission follow-up: claiming past quiet mail (R10, waking-first
+ * since decision P1: the task is claimed ahead of the quiet entries) and
  * overshoot through every lossless path (R3): expired-claim recovery
  * (claims-recover.lua), DLQ requeue (claims-requeue.lua) and provisional
  * forwarding (forwardProvisionalLua). Real Lua on Redis db 15.
@@ -19,7 +20,7 @@ const REDIS_URL = testRedisUrl();
 assertPrivateTestRedis(REDIS_URL, "waking-admission-lossless");
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe("waking admission: FIFO claims and lossless overshoot", () => {
+describe("waking admission: waking-first claims and lossless overshoot", () => {
   let redis: Redis;
   let claims: TaskClaimStore;
   const tracked = new Set<string>();
@@ -63,23 +64,22 @@ describe("waking admission: FIFO claims and lossless overshoot", () => {
     return { to, order: [...quiet.map((m) => m.id), task.id], task };
   };
 
-  it("(R10) batches of 4 reach the task in a later batch, FIFO, nothing skipped or reordered", async () => {
+  it("(R10/P1) batches of 4 claim the task first, then the quiet entries FIFO, nothing skipped", async () => {
     const store = new MailboxStore(redis, redis, 10);
     const { to, order, task } = await quietThenTask(store);
     const batches: (readonly string[])[] = [];
     for (let batch = await claim(to, 4); batch.length > 0; batch = await claim(to, 4)) batches.push(idsOf(batch));
     expect(batches.map((b) => b.length)).toEqual([4, 4, 3]);
-    expect(batches.flat()).toEqual(order);
-    expect(batches[2]![2]).toBe(task.id);
+    expect(batches.flat()).toEqual([task.id, ...order.slice(0, 10)]);
+    expect(batches[0]![0]).toBe(task.id);
     expect(await redis.llen(SESSION_KEYS.queue(to))).toBe(0);
   });
 
-  it("(R10) with max_batch 16 the task is the 11th element claimed", async () => {
+  it("(R10/P1) with max_batch 16 the task is the first element claimed", async () => {
     const store = new MailboxStore(redis, redis, 10);
     const { to, order, task } = await quietThenTask(store);
     const batch = idsOf(await claim(to, 16));
-    expect(batch).toEqual(order);
-    expect(batch[10]).toBe(task.id);
+    expect(batch).toEqual([task.id, ...order.slice(0, 10)]);
   });
 
   /** Later ordinary admission at max_size 3 over 2 waking + 10 quiet actual entries. */
@@ -150,7 +150,7 @@ describe("waking admission: FIFO claims and lossless overshoot", () => {
   // Baseline-compatible regressions (F2): only the boolean send() and raw list
   // reads, so on the pre-waking-admission source they fail at the admission
   // assertion itself (send returned false).
-  it("(R10, baseline API) a task sent behind ten quiet entries is admitted and claimed 11th", async () => {
+  it("(R10/P1, baseline API) a task sent behind ten quiet entries is admitted and claimed first", async () => {
     const store = new MailboxStore(redis, redis, 10);
     const to = mailbox("fifo-b");
     const quiet = Array.from({ length: 10 }, () => envelope(to, "status"));
@@ -160,7 +160,7 @@ describe("waking admission: FIFO claims and lossless overshoot", () => {
     expect(await redis.llen(SESSION_KEYS.queue(to))).toBe(11);
     const first = idsOf(await claim(to, 4));
     const rest = [...idsOf(await claim(to, 4)), ...idsOf(await claim(to, 4))];
-    expect([...first, ...rest]).toEqual([...quiet.map((m) => m.id), task.id]);
+    expect([...first, ...rest]).toEqual([task.id, ...quiet.map((m) => m.id)]);
   });
 
   it("(R3, baseline API) after a DLQ requeue overshoot a task is still admitted", async () => {

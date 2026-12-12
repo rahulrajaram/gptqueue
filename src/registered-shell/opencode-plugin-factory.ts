@@ -217,7 +217,7 @@ const openCodeTools = (forwarded: ToolFactory) =>
 Object.freeze({
   gptqueue_claim_tasks: forwarded(
     "gptqueue_claim_tasks", "claim_tasks",
-    "Claim a recoverable batch from this bound session's inbox.", boundSchema(claimTasksSchema),
+    "Claim a recoverable batch from this bound session's inbox, waking mail before quiet mail, FIFO within each.", boundSchema(claimTasksSchema),
   ),
   gptqueue_acknowledge_tasks: forwarded(
     "gptqueue_acknowledge_tasks", "acknowledge_tasks",

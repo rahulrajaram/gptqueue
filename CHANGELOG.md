@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- `claim_tasks` is waking-first (decision P1): a batch returns every waking
+  entry (a `task`, or a `result`/`error` answering your own outstanding
+  request) ahead of any quiet entry, arrival order within each class. The inbox
+  cap, admission and wake timing are unchanged. `receive_message` stays strictly
+  FIFO. Mail already queued at upgrade needs no migration: it is classified
+  when claimed.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

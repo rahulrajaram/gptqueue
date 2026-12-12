@@ -56,7 +56,7 @@ const boundClaimResult = (result: ReturnType<typeof toolResult>) => {
 export const registerRuntimeTools = (server: McpServer, client: RedisClient, runtime: RuntimeTools): void => {
   const events = new InboxEvents(client.adapterConnection);
   const claimSchema = claimTasksSchema.omit({ session_id: true }).strict();
-  server.tool("claim_tasks", "Claim a recoverable batch from your bound inbox; acknowledge only after processing and replying.",
+  server.tool("claim_tasks", "Claim a recoverable batch from your bound inbox, waking mail (tasks, owned replies) before quiet mail, FIFO within each; acknowledge only after processing and replying.",
     claimSchema.shape, WRITABLE, async (params) => safe(async () => {
       const result = await claimTasks(client, claimSchema.parse(params));
       const payload = result.structuredContent as Record<string, unknown>;

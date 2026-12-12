@@ -27,10 +27,13 @@ retry (bounded to 24 hours). It does not make your handler idempotent.
 ## 2. Two consumption paths exist; do not mix them on one inbox
 
 - `receive_message` — **deprecated**. Destructive BLPOP,
-  at-most-once: a message popped by a session that then fails is lost. It
-  still works for plain agents, but every runtime should consume with
+  at-most-once: a message popped by a session that then fails is lost. It is
+  **strictly FIFO**: it always takes the head of the inbox, whatever the
+  message type, and does not apply the waking-first ordering of `claim_tasks`
+  (§5). It still works for plain agents, but every runtime should consume with
   `claim_tasks`/`acknowledge_tasks` instead.
-- `claim_tasks`/`acknowledge_tasks` — at-least-once, for durable actors.
+- `claim_tasks`/`acknowledge_tasks` — at-least-once, for durable actors;
+  waking mail first (§5).
 
 Durable actors (agents with an actor-directory record) are rejected from
 `receive_message` at the tool boundary. Never build a runtime that uses
@@ -60,10 +63,35 @@ operator (you) decides.
 
 ## 5. Ordering
 
-Recovery re-enters tasks at the tail of the inbox. Per-claim task order is
-preserved; absolute ordering across recoveries is not guaranteed. If your
-workflow depends on strict FIFO across failures, sequence explicitly with
-correlation ids in payloads.
+`claim_tasks` is **waking-first** (decision P1,
+[design/PRIORITIES.md](design/PRIORITIES.md)): a batch holds every waking
+entry ahead of any quiet entry, and arrival order holds within each class.
+
+- **Waking**: a `task`, or a `result`/`error` answering one of your own
+  outstanding requests from the peer you asked.
+- **Quiet**: everything else (`status`, `ping`, stale or unowned replies).
+
+The class is decided when you claim, by the same rule admission uses, so a
+reply whose outstanding request has expired claims as quiet. With `max_batch`
+smaller than the number of waking entries you get the earliest waking ones;
+the rest, and every quiet entry, stay queued in arrival order. The inbox cap,
+admission refusals and wake timing are unchanged, and there is no priority
+field. Claims scan at most the first 1025 entries (the longest queue ordinary
+sends can build); a waking entry that lossless writers (recovery, requeue,
+migration) pushed further back is claimed once the head drains.
+
+Waking-first is strict, so quiet mail can starve: while a consumer claims
+fewer entries than the waking backlog and waking mail keeps arriving, quiet
+entries can wait indefinitely. Quiet mail still occupies the inbox meanwhile,
+so under such load quiet senders may see `full` more often. The cap rule
+itself is unchanged.
+
+`receive_message` ignores classes and pops the head: strictly FIFO (§2).
+
+Recovery and `release_claim` re-enter tasks at the tail of the inbox, where
+the next claim classifies them again. Absolute ordering across recoveries is
+not guaranteed. If your workflow depends on strict FIFO across failures,
+sequence explicitly with correlation ids in payloads.
 
 ## 6. Identity
 

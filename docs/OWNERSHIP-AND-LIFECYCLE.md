@@ -64,8 +64,9 @@ be an ordinary agent name. **Do not use a leading `@`**: it occupies the
 namespace reserved for group addresses.
 
 Nothing in daemon mode changes how mail is ordered or admitted: waking mail is
-still admitted ahead of quiet mail, FIFO within each class, with the fixed inbox
-cap (see [QUEUE-CAPACITY.md](QUEUE-CAPACITY.md)).
+admitted by its own quota under the fixed inbox cap (see
+[QUEUE-CAPACITY.md](QUEUE-CAPACITY.md)), and `claim_tasks` returns it ahead of
+quiet mail, FIFO within each class ([OPERATING_RULES.md](OPERATING_RULES.md) §5).
 
 Diagrams below are Mermaid: they render on GitHub and in Mermaid-aware viewers,
 but not in a plain terminal pager — the prose stands on its own without them.

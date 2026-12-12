@@ -2,8 +2,9 @@
  * TaskClaimStore: Redis-backed durable task-claim persistence for at-least-once
  * batch delivery to durable actor runtimes.
  *
- * A claim atomically pops a bounded batch of raw inbox messages off an actor's
- * inbox list, persists the claim (with the popped tasks) in a claims hash, and
+ * A claim atomically takes a bounded batch of raw inbox messages off an actor's
+ * inbox list, waking mail first and arrival order within each class (decision
+ * P1; claims-batch-claim.lua), persists the claim (with the popped tasks) in a claims hash, and
  * indexes it per-actor in a zset scored by the claim's expiry. Acknowledging
  * removes the claim (confirming same-runtime delivery); an unacknowledged
  * claim whose TTL passes is lazily recovered back onto the inbox on the next
@@ -41,14 +42,14 @@ export const purgeActorClaimsLua: string = readFileSync(
   "utf-8"
 );
 
-/** One outstanding durable task claim. Tasks are raw inbox payloads, pop order. */
+/** One outstanding durable task claim. Tasks are raw inbox payloads, claim order (waking first). */
 export interface TaskClaim {
   readonly claim_id: string; // crypto.randomUUID()
   readonly actor_id: string;
   readonly session_id: string; // owning runtime session
   readonly claimed_at: string; // caller-supplied ISO
   readonly expires_at: string; // claimed_at + ttl_seconds
-  readonly tasks: readonly string[]; // raw inbox message payloads, in pop order
+  readonly tasks: readonly string[]; // raw inbox payloads: waking first, then quiet, FIFO within each
 }
 
 export type TaskClaimStoreErrorCode =
@@ -210,6 +211,17 @@ const noticeLib = readFileSync(join(LUA_DIR, "dlq-notice-lib.lua"), "utf-8");
 export const claimLuaScript = (file: string): string =>
   `${claimsLib}\n${noticeLib}\n${readFileSync(join(LUA_DIR, file), "utf-8")}`;
 
+/** The prefix of SESSION_KEYS.outstanding keys the waking classifier reads. */
+const OUTSTANDING_PREFIX = SESSION_KEYS.outstanding("", "").slice(0, -1);
+
+/**
+ * The batch-claim script, with the waking classifier (adm_entry_wakes in
+ * waking-admission-lib.lua, the one admission counts with) composed in front
+ * so claim ordering and admission always agree on what wakes.
+ */
+export const batchClaimLuaScript = (): string =>
+  `${readFileSync(join(LUA_DIR, "waking-admission-lib.lua"), "utf-8")}\n${claimLuaScript("claims-batch-claim.lua")}`;
+
 export class TaskClaimStore {
   private readonly redis: Redis;
   private readonly recoverScript: string;
@@ -227,7 +239,7 @@ export class TaskClaimStore {
     this.redis = redis;
     this.clock = options.clock ?? "redis";
     this.recoverScript = claimLuaScript("claims-recover.lua");
-    this.batchClaimScript = claimLuaScript("claims-batch-claim.lua");
+    this.batchClaimScript = batchClaimLuaScript();
     this.ackScript = readFileSync(join(LUA_DIR, "claims-ack.lua"), "utf-8");
     this.ackMessagesScript = readFileSync(join(LUA_DIR, "claims-ack-messages.lua"), "utf-8");
     this.renewScript = claimLuaScript("claims-renew.lua");
@@ -376,7 +388,10 @@ return purge_actor_claims(KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], ARGV[1])`
 
   /**
    * Atomically claim up to max_batch messages from an actor's inbox for the
-   * owning runtime session. Returns `claim:null` (an empty batch indication,
+   * owning runtime session. Waking mail (a task, or a result/error answering
+   * the actor's own outstanding request) is claimed ahead of quiet mail,
+   * arrival order within each class (decision P1); the inbox cap, admission
+   * and wake timing are unchanged. Returns `claim:null` (an empty batch indication,
    * not an error) when nothing is pending. Lazy recovery runs first so an
    * expired unacked claim's tasks are re-candidate before any new claim.
    *
@@ -426,7 +441,7 @@ return purge_actor_claims(KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], ARGV[1])`
       input.session_id,
       this.nowArg(input.now),
       input.ttl_seconds * 1000,
-      "",
+      OUTSTANDING_PREFIX,
       input.max_batch,
       // 0 is the "unlimited" sentinel consumed by the script (undefined => the
       // historical plain-agent behavior).
