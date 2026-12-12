@@ -1,0 +1,170 @@
+# Identity: credentials, authorization and held names
+
+**Status:** design reference. Decisions S1, G1, G2, R1, R2, D2 and D3 are
+**Decided (2026-12-05)**. Credential, authorization-model and held-name choices
+are *Proposed*. The LAN credential scheme is *Deferred* by S1. Nothing here is
+implemented, and no credential material exists.
+
+## Baseline in 0.1.1
+
+`src/transports/http.ts` already has a credential gate:
+
+- a non-loopback bind refuses to start unless `GPTQUEUE_HTTP_TOKEN` is set;
+- when set, every `/mcp` request must carry `Authorization: Bearer <token>`,
+  compared in constant time (SHA-256 plus `timingSafeEqual`); `/health` is open.
+
+That secret is shared by the whole deployment, static (no expiry or rotation
+short of restart), unattributable, all-or-nothing (no scopes), and not
+discoverable by a spec-conformant MCP client (no `WWW-Authenticate` challenge,
+no RFC 9728 metadata). Every credential proposal below is a migration from it.
+
+On loopback, the sender of a message is derived server-side from the calling
+session's bound agent name (`src/mcp-server/tools/session-binding.ts`), never
+accepted from the caller, under the single-user trust model in
+[OPERATING_RULES.md](../OPERATING_RULES.md).
+
+## Decided
+
+| Ruling | Decision (2026-12-05) |
+|---|---|
+| **S1** | The first daemon slice is loopback only. LAN exposure and credentials are deferred. |
+| **D2** | In loopback daemon mode, the daemon tracks each connected client session and expires disconnected sessions. |
+| **D3** | When an explicitly selected daemon is unreachable, startup or the tool call fails with a clear error. Redis stays behind the daemon. |
+| **G1** | Initially, only the host operator may add group members or change sender allowlists. |
+| **G2** | `@` is reserved for group addresses (see [GROUPS.md](GROUPS.md)). |
+| **R1** | Configured sender allowlists apply locally as a routing rule. The loopback session identity does not attest remote identity. |
+| **R2** | Group authorization is snapshotted at the start of each send. |
+
+## Standards that bind a future credentialed path
+
+Primary sources: the MCP
+[authorization specification, revision 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization),
+its [client registration](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration)
+page, and the [current revision index](https://modelcontextprotocol.io/specification/latest).
+
+- **MCP authorization (revision 2026-07-28).** Authorization is optional;
+  a protected server is an OAuth 2.1 resource server and must validate token
+  audience. Clients must send RFC 8707 resource indicators; servers must not
+  pass tokens through. Tokens go in the header on every request, never the query
+  string; short-lived tokens are recommended.
+- **Registration.** Pre-registration (hand-issued client information) is the
+  first-priority mechanism. Client ID Metadata Documents are SHOULD-support but
+  require each client to host an HTTPS document. The client registration page
+  marks Dynamic Client Registration (RFC 7591) as deprecated.
+- **OAuth 2.1** is still an IETF draft. Its other dependencies (RFC 6750, 8414,
+  8707, 9728, 9207) are Standards Track RFCs. A built-in issuer should follow
+  RFC 9068 (JWT access tokens) and RFC 9700 §2.2–2.3 (audience restriction,
+  sender-constraining).
+- **Sender-constraining is client proof-of-possession**: RFC 8705 (mTLS-bound
+  tokens, `cnf.x5t#S256` holds the *client's* certificate thumbprint) or RFC 9449
+  (DPoP). Pinning the daemon's *server* certificate authenticates the server; it
+  does not stop replay of a stolen bearer token. Audience restriction is a third,
+  separate control.
+
+| Control | Defends against |
+|---|---|
+| Client pins the daemon's server certificate | sending a token to a counterfeit daemon |
+| RFC 8705 / DPoP client binding | use of a copied token from another machine |
+| Audience restriction (`aud`) | replay of a phished token at the real daemon |
+
+Corrections to commonly repeated claims: `client_credentials` is RFC 6749 §4.4,
+not OpenID Connect; libmacaroons is BSD-3-Clause C and unmaintained since 2021;
+OpenFGA is Apache-2.0 and CNCF Incubating; Biscuit now lives under the Eclipse
+Foundation; UCAN has no IETF draft.
+
+## Proposals
+
+### I-1 Credential model (Deferred by S1)
+
+| Option | Shape | Assessment |
+|---|---|---|
+| 1. Keep the shared static token | as today | zero code; unattributable, never expires, one leak is full access |
+| **2. Per-machine JWT from a built-in issuer** (recommended) | operator pre-registers each machine; short-lived RFC 9068 JWTs with `aud` = daemon URI; mTLS client certificate thumbprint bound into each token; client separately pins the daemon's server certificate | attributable, short-lived, audience-bound; stolen JWT useless without the machine key; verifier is an interface so an external issuer can replace it later |
+| 3. External IdP / RFC 8693 token exchange | standard | needs an issuer on the network; none assumed |
+
+Two key pairs with separate owners: the daemon holds its server key; each
+machine holds its own client key. Neither is shared. Under S1 nothing here is
+built; the loopback gate stays as in 0.1.1. Key format, storage, TTLs and
+issuer-key scope remain open.
+
+### I-2 Authorization model
+
+Explicit tuples in Redis, evaluated in Lua, default-deny where a policy record
+exists (`group:<g>` is the internal notation for the address `@<g>`):
+
+```
+mailbox:<n>#owner@<agent>
+mailbox:<n>#allowed_sender@<agent | group:<g>>
+group:<g>#member@<agent>
+group:<g>#allowed_sender@<agent | group:<g2>>
+```
+
+The principal is the server-derived session name on every transport; what
+differs is assurance (loopback: protocol discipline; credentialed path:
+boundary), not mechanism. An absent mailbox policy is open, preserving today's
+behaviour. Mailbox tuples are checked per push; group tuples once per send in a
+read-only snapshot, after the sender proof (R2). Admin operations stay
+host-local. An external ReBAC service (OpenFGA, SpiceDB) was rejected for the
+first slices: a second service and per-call latency for a tiny tuple set.
+
+### I-3 Held-name semantics under network auth
+
+Settled earlier and not reopened: the server never silently suffixes a held
+explicit name; registration fails `AGENT_NAME_HELD`. (The Claude Code client's
+visible fallback name, recorded as `name_origin` in its session record, is a
+separate client-side behaviour.) Also settled: no automatic sharing on transfer, permanent retire and
+forward records.
+
+| Option | Shape | Effect |
+|---|---|---|
+| **1. One credential = one name** (recommended) | each credential names one agent | a held name is a credential collision and fails closed as today |
+| 2. Credential = machine, name declared at bind | fewer credentials | daemon must arbitrate cross-host liveness (open) |
+
+### I-4 Layering (Deferred by S1)
+
+| Layer | Count per machine | Source |
+|---|---|---|
+| Machine identity (client certificate) | 1 | operator pre-registration |
+| Token | one per agent at a time | built-in issuer, on presentation of the machine certificate |
+| Agent name | 1 per token | a token claim (draft name `gptq_agent`) that must match the envelope sender |
+| Enrollment | n/a | tuple `machine:<id>#may_mint@<agent>`, default-deny, operator-written |
+
+A machine running three agents presents one certificate and holds three tokens.
+Liveness stays a same-host fact; across hosts, token expiry is the only proxy,
+which is why short TTLs are not optional.
+
+## Loopback hardening (approved 2026-12-12, not yet implemented)
+
+These apply to loopback under S1, independent of LAN credentials.
+
+- **ID-2: sender proof must cover every waking class.** In 0.1.1 the push
+  scripts (`src/mcp-server/lua/bounded-push.lua`,
+  `bounded-push-idempotent.lua`) perform no per-push session proof; the sender
+  binding is enforced in the tool layer. The per-push proof under development
+  (session `agent_name`, lease, session-set membership and registry presence,
+  re-read atomically in the push script) is gated on `type == task` only.
+  Approved: extend it to `result` and `error`, so a reply cannot be forged
+  under another name; proof for quiet classes (`status`, `ping`) is optional
+  hardening. Allowlists on non-`task` types inherit the weaker assurance until
+  this lands.
+- **ID-5: owned replies must check the replier's registration continuity.**
+  The task ledger (`src/core/task-ledger.ts`, keys `gptq:task-ledger:<id>`)
+  ships today; the in-development `to_registration_value` field records the
+  replier's registration when the task was sent, but the push path does not
+  compare it with the registry's current value. If the replier's name is taken
+  over, the new holder's `result` is still treated as owned: it wakes the
+  requester and settles the request. Approved 2026-12-12: the push path
+  refuses a reply whose ledgered `to_registration_value` does not match the
+  current registration of the task's recipient (the replier); nothing is
+  written and the request is not settled. Only the exact refusal code is open.
+
+## Other open questions
+
+- What principal an allowlist entry names (mailbox name, seat, or credential
+  subject), and whether rights transfer with an audited name takeover.
+- Who may write each tuple class after G1 (delegating writes to a designated
+  owner session is the proposed next step).
+- Cross-host liveness, if I-3 option 2 is ever chosen.
+- Server-side MCP discovery for the credentialed path: RFC 9728
+  `/.well-known/oauth-protected-resource` and a `WWW-Authenticate` challenge,
+  preserving the existing refuse-to-start behaviour and constant-time compare.
