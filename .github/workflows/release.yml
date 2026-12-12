@@ -56,9 +56,7 @@ jobs:
           npx oxlint src/
 
       - name: Install Redis for the private test fixture
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y redis-server
+        run: scripts/ci-install-redis.sh
 
       - name: Run focused regression tests
         run: npm test -- tests/codex-daemon-discovery.test.ts tests/codex-socket.test.ts

@@ -55,8 +55,7 @@ jobs:
       # the lifecycle harness and owned-Redis fixtures spawn directly.
       - name: Install Redis
         run: |
-          sudo apt-get update
-          sudo apt-get install -y redis-server
+          scripts/ci-install-redis.sh
           timeout 30 sh -c 'until redis-cli ping; do sleep 1; done'
 
       - name: Use Node.js ${{ matrix.node-version }}
