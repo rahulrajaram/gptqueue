@@ -301,6 +301,41 @@ describe("daemon mode: D3 -- an explicitly selected daemon that is unreachable",
     expect(r.stdout).toBe("");
   });
 
+  it("the Claude stdio wrapper honours the switch too: unreachable daemon fails, never dials Redis", async () => {
+    await ensureBuilt();
+    const projectDir = mkdtempSync(join(tmpdir(), "gq-claude-d3-"));
+    try {
+      // Nothing listens on port 1. REDIS_URL points at a different closed port, so
+      // any Redis dial (a fallback to direct mode) would surface that port.
+      const redisPort = freePort();
+      const env = {
+        ...thinEnv(new URL("http://127.0.0.1:1/mcp"), { GPTQ_AGENT_NAME: "dm-claude-d3", CLAUDE_PROJECT_DIR: projectDir }),
+        // Set AFTER thinEnv strips Redis endpoints, so the wrapper's default never
+        // points at a live server.
+        REDIS_URL: `redis://127.0.0.1:${redisPort}/0`,
+      };
+      const child = spawn(process.execPath, ["bin/gptqueue-claude-mcp"], { cwd: ROOT, env, stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "", stderr = "";
+      child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
+      child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+      const code = await new Promise<number | null>((resolve) => {
+        child.on("exit", (c) => resolve(c));
+        setTimeout(() => { child.kill("SIGKILL"); resolve(child.exitCode); }, 10_000).unref?.();
+      });
+      expect(code).toBe(1);
+      const ev = events(stderr);
+      expect(ev.map((e) => e.event)).toEqual(expect.arrayContaining(["daemon_mode_starting", "adapter_tools_omitted", "daemon_unreachable"]));
+      const msg = String(ev.find((e) => e.event === "daemon_unreachable")?.message);
+      expect(msg).toContain("http://127.0.0.1:1");
+      expect(msg).toContain("does not fall back to a direct Redis connection");
+      expect(stderr).not.toContain(`:${redisPort}`);
+      expect(ev.map((e) => e.event)).not.toContain("startup_registered");
+      expect(stdout).toBe("");
+    } finally {
+      rmSync(projectDir, { recursive: true, force: true });
+    }
+  });
+
   it("an invalid or non-loopback switch is a loud exit 1, never direct mode", async () => {
     for (const bad of ["http://10.0.0.5:3001/mcp", "ftp://127.0.0.1/mcp", "not a url"]) {
       const r = await runToExit(thinEnv(new URL("http://127.0.0.1:1/mcp"), { [DAEMON_URL_ENV]: bad }));
