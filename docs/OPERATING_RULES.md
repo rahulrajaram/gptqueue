@@ -102,6 +102,28 @@ sequence explicitly with correlation ids in payloads.
   rejected with `unknown_recipient`; no queue keys are created.
 - A session_id is the bearer credential for its agent. Protect it; anyone
   holding it can act as that agent (single-user deployment trust model).
+- Sender proof covers every message type (ID-2). A send made through a
+  registered session (`send_message`: `RedisClient.sendMessageWithOutcome` and
+  `sendMessageIdempotent`) is rechecked
+  in the push script, atomically with the queue write: the session must still
+  hold the sender name (session `agent_name`, live lease, session-set
+  membership, registry entry, and any presented runtime mapping). A failure
+  writes nothing and returns `SESSION_UNAVAILABLE`. gptqueue's own sessionless
+  senders are exempt by design: the watchdog and the dead-letter notice (both
+  send as `gptqueue-system`, a name no session can register), direct
+  `MailboxStore` users, and `RedisClient.sendMessage`, an in-process injection
+  API with no tool caller. In-process code already has Redis itself, so these
+  are not a trust boundary.
+- A correlated `result`/`error` must come from the registration the task was
+  sent to (ID-5). The task ledger records the recipient's registry value as
+  `to_registration_value`; if that name has since been re-registered, the
+  reply is refused with `RECIPIENT_REGISTRATION_CHANGED` (not retryable).
+  Nothing is written: no queue entry, inbox event, dedupe record or answered
+  marker, so the request stays open. The one continuation accepted is the one
+  the late-reply path also accepts: the replier presents the same verified
+  native runtime mapping the ledger recorded and holds its current runtime
+  proof (a bound runtime that restarted). Tasks ledgered before this field
+  existed are not checked.
 
 ## 7. Wake (offline activation)
 

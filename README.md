@@ -202,7 +202,9 @@ in-session agent collaboration for a workflow, not concurrently with it.
 
 Tool responses retain their legacy text JSON and also expose normalized
 `structuredContent`. Failures use stable codes such as `REDIS_UNAVAILABLE`,
-`SESSION_UNAVAILABLE`, `AGENT_NOT_REGISTERED`, and `QUEUE_FULL`.
+`SESSION_UNAVAILABLE`, `AGENT_NOT_REGISTERED`, `RECIPIENT_REGISTRATION_CHANGED`
+(a correlated reply from a re-registered replier; see docs/OPERATING_RULES.md
+section 6), and `QUEUE_FULL`.
 
 Health check: `GET /health` returns `{"status":"ok","sessions":N}`.
 

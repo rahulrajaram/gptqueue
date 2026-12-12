@@ -958,6 +958,10 @@ export class RedisClient {
 
   async sendMessage(message: QueueMessage): Promise<boolean> {
     this.requireRegistered();
+    // Unproven in-process injection API: no tool path uses it, and test
+    // fixtures rely on it to inject mail from arbitrary senders. Tool sends
+    // use sendMessageWithOutcome/sendMessageIdempotent, which present the
+    // session for the push script's sender proof (ID-2).
     return this.mailbox.send(message);
   }
 

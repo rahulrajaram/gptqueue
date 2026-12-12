@@ -4,28 +4,25 @@
 -- outstanding-key prefix. Admission is the waking rule in
 -- waking-admission-lib.lua (composed in front), checked after the replay
 -- check; a refusal writes nothing (no dedupe record) and answers
--- {0, id, reason}.
+-- {0, id, reason}. Other refusals before any write: {-2} sender binding
+-- (ID-2), {-4} replier registration changed (ID-5), {-3} requester continued.
 local existing = redis.call('GET', KEYS[3])
 if existing then return {2, existing} end
-local envelope = cjson.decode(ARGV[1])
-if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'table'
-    and type(envelope.payload.in_reply_to) == 'string' then
-  local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
-  if taskRaw then
-    local ok, task = pcall(cjson.decode, taskRaw)
-    if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
-        then
-      local adopted = type(task.from_session_tag) == 'string' and
-        redis.call('EXISTS', 'gptq:adopted-session:' .. task.from .. ':' .. task.from_session_tag) == 1
-      local replaced = type(task.from_registration_value) == 'string' and
-        redis.call('HGET', 'gptq:registry', task.from) ~= task.from_registration_value
-      if adopted or replaced then return {-3, ''} end
-    end
-  end
+-- ID-5 continuity exemption; see bounded-push.lua.
+local function same_runtime(task, replier, key, value)
+  if key == '' or task.to_runtime_mapping_key ~= key or task.to_runtime_mapping_value ~= value then return false end
+  local raw = redis.call('GET', 'gptq:runtime-proof:' .. replier)
+  if not raw then return false end
+  local ok, proof = pcall(cjson.decode, raw)
+  return ok and type(proof) == 'table' and proof.key == key and proof.value == value
+    and proof.registration == redis.call('HGET', 'gptq:registry', replier)
 end
+local envelope = cjson.decode(ARGV[1])
+-- ID-2: a presented session (ARGV[13], mapping ARGV[14..15]) must hold the
+-- sender name ARGV[9], for every message type; see bounded-push.lua.
 local session = ARGV[13] or ''
 local mappingKey, mappingValue = ARGV[14] or '', ARGV[15] or ''
-if ARGV[6] == 'task' and session ~= '' then
+if session ~= '' then
   if redis.call('HGET', 'gptq:session:' .. session, 'agent_name') ~= ARGV[9]
       or redis.call('EXISTS', 'gptq:lease:' .. session) ~= 1
       or redis.call('SISMEMBER', 'gptq:agent-sessions:' .. ARGV[9], session) ~= 1
@@ -36,7 +33,27 @@ if ARGV[6] == 'task' and session ~= '' then
     if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[9]
         or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
   end
-elseif ARGV[6] == 'task' and (mappingKey ~= '' or mappingValue ~= '') then return {-2, ''} end
+elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
+if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'table'
+    and type(envelope.payload.in_reply_to) == 'string' then
+  local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
+  if taskRaw then
+    local ok, task = pcall(cjson.decode, taskRaw)
+    -- ID-5: replier registration continuity; see bounded-push.lua.
+    if ok and type(task) == 'table' and task.to == envelope.from
+        and type(task.to_registration_value) == 'string'
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
+        and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+    if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
+        then
+      local adopted = type(task.from_session_tag) == 'string' and
+        redis.call('EXISTS', 'gptq:adopted-session:' .. task.from .. ':' .. task.from_session_tag) == 1
+      local replaced = type(task.from_registration_value) == 'string' and
+        redis.call('HGET', 'gptq:registry', task.from) ~= task.from_registration_value
+      if adopted or replaced then return {-3, ''} end
+    end
+  end
+end
 -- KEYS[6] (COR-F2): the recipient's forwarding tombstone; see bounded-push.lua.
 local forwarded = redis.call('GET', KEYS[6])
 if forwarded then return {-1, forwarded} end

@@ -14,6 +14,20 @@ All notable changes to this project are documented here. The format follows
   FIFO. Mail already queued at upgrade needs no migration: it is classified
   when claimed.
 
+### Security
+- **Sender proof covers every message type (ID-2).** A send made through a
+  registered session is rechecked in the push script, atomically with the
+  queue write, for `result`, `error`, `status` and `ping` as well as `task`: a
+  session can no longer push any type under a name it does not hold
+  (`SESSION_UNAVAILABLE`, nothing written). Sessionless internal senders
+  (watchdog, dead-letter notice) are unchanged.
+- **Replies check the replier's registration continuity (ID-5).** A correlated
+  `result`/`error` whose sender has been re-registered since the task was sent
+  is refused with the new code `RECIPIENT_REGISTRATION_CHANGED`; nothing is
+  written and the request is not settled. A bound runtime that proves the same
+  native runtime mapping the task recorded is still accepted, matching the
+  late-reply path.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

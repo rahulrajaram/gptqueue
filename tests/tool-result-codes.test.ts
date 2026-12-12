@@ -9,6 +9,7 @@ describe("stableToolError classification", () => {
   it("uses a GptQueueError's code regardless of its wording", () => {
     expect(codeOf(new GptQueueError("SESSION_UNAVAILABLE", "reworded: no live binding"))).toMatchObject({ code: "SESSION_UNAVAILABLE", retryable: false });
     expect(codeOf(new GptQueueError("AGENT_NOT_REGISTERED", "reworded: please sign in"))).toMatchObject({ code: "AGENT_NOT_REGISTERED" });
+    expect(codeOf(new GptQueueError("RECIPIENT_REGISTRATION_CHANGED", "reworded"))).toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED", retryable: false });
   });
 
   it("falls back to message patterns for dependency errors", () => {

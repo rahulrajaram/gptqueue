@@ -55,7 +55,26 @@ const CLASS_COUNTS_SCRIPT = `${admissionLib}\nlocal waking, quiet = adm_counts(K
 const eligible = (message: QueueMessage): boolean =>
   message.type === "task" || (message.type === "result" || message.type === "error") && !!message.payload.in_reply_to;
 
-/** Service-owned context; the Lua script rechecks it against live Redis state. */
+/**
+ * ID-2: the presented session no longer holds the sender name (or its runtime
+ * mapping changed); the push script refused before writing anything.
+ */
+const senderBindingChanged = (message: QueueMessage): GptQueueError =>
+  new GptQueueError("SESSION_UNAVAILABLE", `Sender binding for '${message.from}' changed before admission.`,
+    { sender: message.from, type: message.type });
+
+/**
+ * ID-5: the replier's registration changed since the task it answers was
+ * sent (and no verified same-runtime continuity applies). Nothing was written
+ * and the request was not settled.
+ */
+const recipientRegistrationChanged = (message: QueueMessage): GptQueueError =>
+  new GptQueueError("RECIPIENT_REGISTRATION_CHANGED",
+    `'${message.from}' was re-registered after task '${message.payload.in_reply_to}' was sent to it; ` +
+      "this registration cannot answer it. Nothing was delivered and the request stays open.",
+    { sender: message.from, in_reply_to: message.payload.in_reply_to ?? "" });
+
+/** Service-owned sender context (every message type); the Lua script rechecks it against live Redis state. */
 export type TaskAdmissionIdentity = Readonly<{
   sessionId: string;
   runtimeMapping?: Readonly<{ key: string; value: string }>;
@@ -151,15 +170,16 @@ export class MailboxStore {
         taskSubject(current.payload.content),
         new Date().toISOString(),
         OUTSTANDING_PREFIX,
-        message.type === "task" ? identity?.sessionId ?? "" : "",
-        message.type === "task" ? identity?.runtimeMapping?.key ?? "" : "",
-        message.type === "task" ? identity?.runtimeMapping?.value ?? "" : "",
+        identity?.sessionId ?? "",
+        identity?.runtimeMapping?.key ?? "",
+        identity?.runtimeMapping?.value ?? "",
         message.to,
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) return { status: "sent", messageId: current.id };
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
-      if (raw[0] === -2) throw new GptQueueError("SESSION_UNAVAILABLE", "Task sender binding changed before admission.");
+      if (raw[0] === -4) throw recipientRegistrationChanged(current);
+      if (raw[0] === -2) throw senderBindingChanged(current);
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
@@ -213,16 +233,17 @@ export class MailboxStore {
         taskSubject(current.payload.content),
         new Date().toISOString(),
         OUTSTANDING_PREFIX,
-        message.type === "task" ? identity?.sessionId ?? "" : "",
-        message.type === "task" ? identity?.runtimeMapping?.key ?? "" : "",
-        message.type === "task" ? identity?.runtimeMapping?.value ?? "" : "",
+        identity?.sessionId ?? "",
+        identity?.runtimeMapping?.key ?? "",
+        identity?.runtimeMapping?.value ?? "",
         message.to,
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) return { status: "sent", messageId: raw[1] };
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
-      if (raw[0] === -2) throw new GptQueueError("SESSION_UNAVAILABLE", "Task sender binding changed before admission.");
+      if (raw[0] === -4) throw recipientRegistrationChanged(current);
+      if (raw[0] === -2) throw senderBindingChanged(current);
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
