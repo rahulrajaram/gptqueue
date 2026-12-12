@@ -390,6 +390,7 @@ export class RedisClient {
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
     this._agentName = target;
+    this.verifiedRuntimeMapping = null;
     // A fenced continuity adoption transfers the SOURCE registration — this same
     // session — to `target`, so teardown may release it (docs say so). Any OTHER
     // registration this connection owned beforehand is NOT the one transferred:
@@ -401,7 +402,6 @@ export class RedisClient {
       this._ownedRegistration = Object.freeze({ name: target, sessionId: this._sessionId });
       if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
     }
-    this.verifiedRuntimeMapping = null;
     this.startHeartbeat();
     this.notifyIdentity();
   }
