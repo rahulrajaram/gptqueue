@@ -38,9 +38,18 @@ All notable changes to this project are documented here. The format follows
   and the value, password redacted, instead of ioredis silently connecting to
   localhost:6379 (e.g. `redis://`, `redis://:pw@`, `redis://host:notaport`,
   `redis:/x`, `unix:`, or a `?host=`/`?port=`/`?path=` query). Servers exit 1;
-  CLIs report it as a usage error. One shared check (`src/core/redis-url.ts`)
+  CLIs report it as a usage error; the Claude, agy and Codex hooks log
+  `redis_url_invalid` and fail open. One shared check (`src/core/redis-url.ts`)
   accepts `redis://`, `rediss://`, `/abs/path.sock[?db=N]` and
-  `unix:///abs/path.sock[?db=N]`.
+  `unix:///abs/path.sock[?db=N]`, and also refuses any accepted spelling that
+  ioredis would resolve to a different host, port, socket or database (e.g. a
+  percent-encoded host such as `redis://%68ost`). Error messages mask the
+  password and every query value except `db` and `family`.
+  **Newly refused** (ioredis used to accept these, often by falling back to a
+  default): a scheme-less `host:port`; `unix:/abs.sock` (single slash); a socket
+  path with `?db=16` or higher, or with any query option other than `db`; a
+  non-numeric `?db=` on a TCP URL; port 0; percent-encoding in the host; and any
+  whitespace, including spaces in a password or a socket path.
 
 ## [0.2.0] - 2026-12-06
 

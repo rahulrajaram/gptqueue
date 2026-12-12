@@ -17,9 +17,13 @@
  * Query options may not name `host`, `port` or `path` on a TCP URL,
  * since ioredis would let them override the visible target.
  */
+import { Redis } from "ioredis";
 import { parseRedisSocketUrl } from "./redis-socket-url.js";
 
 export type RedisUrlCheck = Readonly<{ ok: true; url: string }> | Readonly<{ ok: false; reason: string }>;
+
+/** Where a URL connects: a TCP host and port, or a socket path, plus the database. */
+export type RedisTarget = Readonly<{ host: string | null; port: number | null; path: string | null; db: number }>;
 
 export const REDIS_URL_EXPECTED =
   "expected redis://host[:port][/db], rediss://host[:port][/db], or an absolute socket path such as /run/redis/redis.sock[?db=N]";
@@ -37,55 +41,122 @@ const TCP_SCHEME = /^rediss?:\/\/[^/?#]/iu;
 const UNIX_SCHEME = /^unix:\/\//iu;
 // `db` is harmless: a database in the path wins over it, and without one it is the database.
 const TARGET_QUERY_KEYS = new Set(["host", "port", "path"]);
+const DEFAULT_PORT = 6379;
 
+export type Parsed = Readonly<{ ok: true; target: RedisTarget }> | Readonly<{ ok: false; reason: string }>;
+const target = (value: RedisTarget): Parsed => Object.freeze({ ok: true, target: Object.freeze(value) });
+const refused = (reason: string): Parsed => Object.freeze({ ok: false, reason });
 const ok = (url: string): RedisUrlCheck => Object.freeze({ ok: true, url });
 const bad = (reason: string): RedisUrlCheck => Object.freeze({ ok: false, reason });
 
-const checkSocket = (url: string, socketPart: string): RedisUrlCheck => {
+const parseSocket = (socketPart: string): Parsed => {
   try {
-    return parseRedisSocketUrl(socketPart) ? ok(url) : bad("a unix socket URL needs an absolute socket path");
+    const socket = parseRedisSocketUrl(socketPart);
+    return socket ? target({ host: null, port: null, path: socket.path, db: socket.db }) : refused("a unix socket URL needs an absolute socket path");
   } catch (error) {
-    return bad((error as Error).message);
+    return refused((error as Error).message);
   }
 };
 
-const checkTcp = (url: string): RedisUrlCheck => {
-  if (!TCP_SCHEME.test(url)) return bad("no host after the scheme");
+const parseTcp = (url: string): Parsed => {
+  if (!TCP_SCHEME.test(url)) return refused("no host after the scheme");
   let parsed: URL;
   try {
     parsed = new URL(url);
   } catch {
-    return bad("not a parseable URL (check the host and that the port is a number from 1 to 65535)");
+    return refused("not a parseable URL (check the host and that the port is a number from 1 to 65535)");
   }
-  if (!parsed.hostname) return bad("no host after the scheme");
-  if (parsed.port === "0") return bad("port 0 is not a Redis port");
-  if (!/^(?:\/(?:[0-9]+)?)?$/u.test(parsed.pathname)) return bad("the database must be a number, as in redis://host:6379/0");
+  if (!parsed.hostname) return refused("no host after the scheme");
+  if (parsed.hostname.includes("%")) return refused("the host contains percent-encoding, which ioredis does not decode the same way");
+  if (parsed.port === "0") return refused("port 0 is not a Redis port");
+  if (!/^(?:\/(?:[0-9]+)?)?$/u.test(parsed.pathname)) return refused("the database must be a number, as in redis://host:6379/0");
   const overriding = [...parsed.searchParams.keys()].find((key) => TARGET_QUERY_KEYS.has(key.toLowerCase()));
-  if (overriding !== undefined) return bad(`the query option "${overriding}" would override the host, port or socket`);
-  return ok(url);
+  if (overriding !== undefined) return refused(`the query option "${overriding}" would override the host, port or socket`);
+  const pathDb = parsed.pathname.length > 1 ? parsed.pathname.slice(1) : null;
+  const queryDb = parsed.searchParams.get("db");
+  if (pathDb === null && queryDb !== null && !/^[0-9]+$/u.test(queryDb)) return refused("the db query option must be a number");
+  return target({
+    host: parsed.hostname.replace(/^\[(.*)\]$/u, "$1").toLowerCase(),
+    port: parsed.port === "" ? DEFAULT_PORT : Number(parsed.port),
+    path: null,
+    db: Number(pathDb ?? queryDb ?? 0),
+  });
 };
 
-/** Pure check; never throws. */
+/** The target this module reads from the spelling, or why it refuses it. Pure. */
+export const parseRedisTarget = (value: unknown): Parsed => {
+  if (typeof value !== "string" || value.length === 0) return refused("the value is empty");
+  if (/\s/u.test(value) || [...value].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)) return refused("the value contains whitespace or control characters");
+  if (value.startsWith("/")) return parseSocket(value);
+  if (UNIX_SCHEME.test(value)) return parseSocket(value.slice("unix://".length));
+  if (/^rediss?:/iu.test(value)) return parseTcp(value);
+  return refused("unsupported scheme");
+};
+
+/**
+ * The target ioredis itself resolves `url` to, read from a lazyConnect client
+ * that is discarded unconnected: no socket is opened.
+ */
+export const ioredisTarget = (url: string): RedisTarget => {
+  const client = new Redis(url, { lazyConnect: true });
+  try {
+    const { host, port, path, db } = client.options;
+    return Object.freeze(path
+      ? { host: null, port: null, path, db: Number(db ?? 0) }
+      : { host: String(host).toLowerCase(), port: Number(port), path: null, db: Number(db ?? 0) });
+  } finally {
+    client.disconnect();
+  }
+};
+
+const sameTarget = (a: RedisTarget, b: RedisTarget): boolean =>
+  a.host === b.host && a.port === b.port && a.path === b.path && a.db === b.db;
+
+const describeTarget = (t: RedisTarget): string =>
+  `${t.path ?? `${t.host?.includes(":") ? `[${t.host}]` : t.host}:${t.port}`} db ${t.db}`;
+
+/**
+ * Check a Redis URL; never throws. An accepted spelling must also resolve to
+ * the same host, port, socket and database under ioredis's own parser, so a
+ * spelling the two read differently is refused rather than trusted.
+ */
 export const checkRedisUrl = (value: unknown): RedisUrlCheck => {
-  if (typeof value !== "string" || value.length === 0) return bad("the value is empty");
-  if (/\s/u.test(value) || [...value].some((ch) => ch.charCodeAt(0) < 0x20 || ch.charCodeAt(0) === 0x7f)) return bad("the value contains whitespace or control characters");
-  if (value.startsWith("/")) return checkSocket(value, value);
-  if (UNIX_SCHEME.test(value)) return checkSocket(value, value.slice("unix://".length));
-  if (/^rediss?:/iu.test(value)) return checkTcp(value);
-  return bad("unsupported scheme");
+  const parsed = parseRedisTarget(value);
+  if (!parsed.ok) return bad(parsed.reason);
+  const actual = ioredisTarget(value as string);
+  return sameTarget(parsed.target, actual)
+    ? ok(value as string)
+    : bad(`ioredis would connect to ${describeTarget(actual)}, not ${describeTarget(parsed.target)}`);
+};
+
+// Query values worth showing in an error; every other value may be a credential
+// (ioredis copies any query option, e.g. password=, into its connection options).
+const SHOWN_QUERY_KEYS = new Set(["db", "family"]);
+
+const redactQuery = (value: string): string => {
+  const hash = value.indexOf("#");
+  const body = hash === -1 ? value : value.slice(0, hash);
+  const fragment = hash === -1 ? "" : "#***";
+  const mark = body.indexOf("?");
+  if (mark === -1) return body + fragment;
+  const pairs = body.slice(mark + 1).split("&").map((pair) => {
+    const eq = pair.indexOf("=");
+    return eq === -1 || SHOWN_QUERY_KEYS.has(pair.slice(0, eq).toLowerCase()) ? pair : `${pair.slice(0, eq)}=***`;
+  });
+  return `${body.slice(0, mark + 1)}${pairs.join("&")}${fragment}`;
 };
 
 /**
  * The value with any credentials replaced by `***`, for error messages and
  * logs. Everything between the scheme and the last `@` is treated as userinfo
- * (a password may itself contain `@`, `/` or `:`), so no part of it survives.
+ * (a password may itself contain `@`, `/` or `:`), so no part of it survives;
+ * query values other than db and family, and any fragment, are masked too.
  */
 export const redactRedisUrl = (value: string): string => {
-  if (value.startsWith("/")) return value;
-  const at = value.lastIndexOf("@");
-  if (at === -1) return value;
+  const at = value.startsWith("/") ? -1 : value.lastIndexOf("@");
+  if (at === -1) return redactQuery(value);
   const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/{0,2}/u.exec(value)?.[0] ?? "";
-  return `${scheme}***${value.slice(at)}`;
+  return `${scheme}***${redactQuery(value.slice(at))}`;
 };
 
 /** The error message for a refused value: names the source and the redacted value. */

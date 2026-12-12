@@ -17,10 +17,10 @@ import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
 import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { resolveRedisUrl } from "../core/redis-url.js";
 
 /** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
 const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
-import { resolveRedisUrl } from "../core/redis-url.js";
 
 /**
  * Retire a name in ONE atomic step (RF5): close this client's session, then
