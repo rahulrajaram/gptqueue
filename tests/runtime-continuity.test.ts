@@ -90,7 +90,7 @@ describe("runtime continuity across a restart (ID-5)", () => {
     const identity: RuntimeContinuityIdentity = { client: "opencode", runtimeId: `ses_${randomUUID()}`, workingDirectory: "/w" };
     const client = actor(identity);
     await client.register("both", "continuity-ttl");
-    const key = runtimeContinuityKey(identity);
+    const key = runtimeContinuityKey(identity, "continuity-ttl");
     expect(key.startsWith("gptq:runtime-continuity:")).toBe(true);
     expect(await redis.ttl(key)).toBeGreaterThan(0);
     expect(await redis.ttl(SESSION_KEYS.runtimeProof("continuity-ttl"))).toBeGreaterThan(0);
@@ -101,6 +101,34 @@ describe("runtime continuity across a restart (ID-5)", () => {
     await redis.set(SESSION_KEYS.runtimeProof("continuity-ttl"), native);
     await client.reconnectSession(client.sessionId!); // re-records continuity
     expect(await redis.get(SESSION_KEYS.runtimeProof("continuity-ttl"))).toBe(native);
+  });
+
+  it("two agents registered from one runtime identity both keep sending (per-agent keys)", async () => {
+    const identity: RuntimeContinuityIdentity = { client: "claude", runtimeId: `session:${randomUUID()}`, workingDirectory: "/w" };
+    const peer = actor();
+    await peer.register("both", "shared-runtime-peer");
+    const first = actor(identity);
+    await first.register("both", "shared-runtime-a");
+    const second = actor(identity);
+    await second.register("both", "shared-runtime-b");
+    expect(runtimeContinuityKey(identity, "shared-runtime-a")).not.toBe(runtimeContinuityKey(identity, "shared-runtime-b"));
+    for (const [client, type] of [[first, "status"], [second, "status"], [first, "result"], [second, "task"]] as const) {
+      expect((await send(client, { to: "shared-runtime-peer", type, content: "still here" })).status).toBe("sent");
+    }
+  });
+
+  it("a stale or missing continuity record never fails the sender proof (ID-2 rests on the session)", async () => {
+    const identity: RuntimeContinuityIdentity = { client: "opencode", runtimeId: `ses_${randomUUID()}`, workingDirectory: "/w" };
+    const peer = actor();
+    await peer.register("both", "stale-peer");
+    const client = actor(identity);
+    await client.register("both", "stale-sender");
+    const key = runtimeContinuityKey(identity, "stale-sender");
+    await redis.set(key, JSON.stringify({ agent: "someone-else", working_directory: "/w" }));
+    expect((await send(client, { to: "stale-peer", type: "task", content: "mismatched" })).status).toBe("sent");
+    await redis.del(key);
+    expect((await send(client, { to: "stale-peer", type: "result", content: "missing", in_reply_to: randomUUID() })).status).toBe("sent");
+    expect(await redis.llen(SESSION_KEYS.queue("stale-peer"))).toBe(2);
   });
 
   it("derives the Claude runtime from its session id, else its process, and only under Claude", () => {

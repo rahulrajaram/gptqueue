@@ -31,9 +31,16 @@ if session ~= '' then
   if mappingKey ~= '' then
     local ok, mapping = pcall(cjson.decode, mappingValue)
     if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[9]
-        or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
+        or redis.call('GET', mappingKey) ~= mappingValue then
+      -- Sender proof rests on the session. A stale runtime-continuity record
+      -- (core/runtime-continuity.ts) only matters to ID-5: drop it, never refuse.
+      if string.sub(mappingKey, 1, 24) ~= 'gptq:runtime-continuity:' then return {-2, ''} end
+      mappingKey, mappingValue = '', ''
+    end
   end
 elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
+-- Accepted-but-unverified ID-5 case, reported as the success reply's third element.
+local unverified = ''
 if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'table'
     and type(envelope.payload.in_reply_to) == 'string' then
   local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
@@ -42,8 +49,15 @@ if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'ta
     -- ID-5: replier registration continuity; see bounded-push.lua.
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) == 'string'
         and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
         and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+    if ok and type(task) == 'table' and task.to == envelope.from
+        and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) ~= 'string'
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
+      unverified = 'unverified_registration_change'
+    end
     if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
         then
       local adopted = type(task.from_session_tag) == 'string' and
@@ -101,4 +115,4 @@ elseif (ARGV[6] == 'result' or ARGV[6] == 'error') and owned then
   redis.call('SET', KEYS[8], ARGV[11], 'EX', 604800)
 end
 if ARGV[7] == '1' then redis.call('SET', KEYS[5], ARGV[8], 'EX', 604800) end
-return {1, ARGV[3]}
+return {1, ARGV[3], unverified}

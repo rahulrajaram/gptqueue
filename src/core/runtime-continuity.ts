@@ -14,7 +14,11 @@
  *
  * A task's ledger copies the proof (bounded-push*.lua); a restarted replier
  * that re-records the same key and value passes the same_runtime check
- * instead of RECIPIENT_REGISTRATION_CHANGED. Unlike runtime-mailbox mappings,
+ * instead of RECIPIENT_REGISTRATION_CHANGED. The identifiers are not secrets
+ * (a Claude session id, an OpenCode session id, an agy conversation id, a
+ * working directory): this prevents ACCIDENTAL cross-runtime replies under a
+ * reused name, not a deliberate impersonation by a local process that knows
+ * them (the loopback single-user trust model). Unlike runtime-mailbox mappings,
  * both keys expire (refreshed while the client lives), so they never pin a
  * name against the registry reaper or exact retirement.
  */
@@ -32,8 +36,13 @@ export type RuntimeContinuityIdentity = Readonly<{
   workingDirectory: string;
 }>;
 
-export const runtimeContinuityKey = (identity: RuntimeContinuityIdentity): string =>
-  `gptq:runtime-continuity:${createHash("sha256").update(JSON.stringify([identity.client, identity.runtimeId])).digest("hex")}`;
+/**
+ * Per (client, runtime, agent): two names registered from one runtime (for
+ * example a Claude session that registers a second name) each keep their own
+ * record, so neither overwrites the other's.
+ */
+export const runtimeContinuityKey = (identity: RuntimeContinuityIdentity, agent: string): string =>
+  `gptq:runtime-continuity:${createHash("sha256").update(JSON.stringify([identity.client, identity.runtimeId, agent])).digest("hex")}`;
 
 /** The mapping value the push scripts compare byte for byte; deterministic for one agent and directory. */
 export const runtimeContinuityValue = (agent: string, identity: RuntimeContinuityIdentity): string =>
@@ -69,7 +78,7 @@ export type ContinuityRecord = Readonly<{ key: string; value: string }>;
 export const recordRuntimeContinuity = async (
   redis: Redis, identity: RuntimeContinuityIdentity, agent: string, sessionId: string,
 ): Promise<ContinuityRecord | null> => {
-  const key = runtimeContinuityKey(identity);
+  const key = runtimeContinuityKey(identity, agent);
   const value = runtimeContinuityValue(agent, identity);
   const result = await redis.eval(RECORD_SCRIPT, 6, key, SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId),
     SESSION_KEYS.agentSessions(agent), SESSION_KEYS.registry, SESSION_KEYS.runtimeProof(agent),

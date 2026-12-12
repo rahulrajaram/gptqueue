@@ -25,7 +25,7 @@ export const composeDeadLetterNotice = (push: string, prepare: string): string =
     "local existing = redis.call('GET', KEYS[3])\nif existing then return {2, existing} end", prepare);
   const withoutRecord = replaceOnce(withoutCheck,
     "redis.call('SET', KEYS[3], ARGV[3], 'EX', tonumber(ARGV[4]))", "-- No independent idempotency key.");
-  return replaceOnce(withoutRecord, "return {1, ARGV[3]}", `
+  return replaceOnce(withoutRecord, "return {1, ARGV[3], unverified}", `
 -- Success-only consumption; every destination was validated before enqueue.
 for _, id in ipairs(sent_ids) do redis.call('SREM', KEYS[9], id) end
 redis.call('DEL', KEYS[10])

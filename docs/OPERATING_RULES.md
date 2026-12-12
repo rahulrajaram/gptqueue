@@ -114,24 +114,35 @@ sequence explicitly with correlation ids in payloads.
   `MailboxStore` users, and `RedisClient.sendMessage`, an in-process injection
   API with no tool caller. In-process code already has Redis itself, so these
   are not a trust boundary.
-- A correlated `result`/`error` must come from the registration the task was
-  sent to (ID-5). The task ledger records the recipient's registry value as
-  `to_registration_value`; if that name has since been re-registered, the
-  reply is refused with `RECIPIENT_REGISTRATION_CHANGED` (not retryable).
-  Nothing is written: no queue entry, inbox event, dedupe record or answered
-  marker, so the request stays open. The one continuation accepted is the one
-  the late-reply path also accepts: the replier presents the same verified
-  native runtime mapping the ledger recorded and holds its current runtime
-  proof (a restarted runtime). Tasks ledgered before this field existed are
-  not checked. Runtimes prove continuity as follows: codex and pi sidecars
-  through their runtime-mailbox binding; OpenCode (native session id), the
-  Claude Code stdio server (Claude session id, else the Claude process) and the
-  agy sentinel (conversation id) through an expiring runtime-continuity record
-  written at every registration (`src/core/runtime-continuity.ts`); a session
-  resumed by `session_id` (agy MCP, HTTP reconnect) keeps the registration, or
-  inherits the owner's record. Not yet covered: Claude Code in daemon mode and
-  a generic HTTP client that registers afresh after its session ended; their
-  replies to pre-restart tasks are refused.
+- ID-5 is enforced only when it is provable. When a task is sent, its ledger
+  records the recipient's registry value (`to_registration_value`) and, if the
+  recipient has proved a runtime identity, that runtime
+  (`to_runtime_mapping_key`/`_value`). A correlated `result`/`error` from a
+  re-registered recipient is then:
+  - **refused** with `RECIPIENT_REGISTRATION_CHANGED` (not retryable) when the
+    ledger recorded a runtime and the replier does not prove that same runtime.
+    Nothing is written (no queue entry, inbox event, dedupe record or answered
+    marker), so the request stays open. The late-reply path refuses the same
+    case with the same code;
+  - **accepted** when the replier proves the ledgered runtime (a restarted
+    runtime: the rule the late-reply path also applies);
+  - **accepted, as before ID-5,** when the ledger recorded no runtime: generic
+    stdio, HTTP or other MCP clients, Claude Code in daemon mode, and every
+    task ledgered before this upgrade. The server logs
+    `{"event":"reply_registration_unverified",...}` to stderr for each such
+    reply.
+  Runtimes are recorded by: codex and pi sidecars (runtime-mailbox binding);
+  OpenCode (native session id), the Claude Code stdio server (Claude session
+  id, else the Claude process) and the agy sentinel (conversation id), through
+  an expiring record written at every registration
+  (`src/core/runtime-continuity.ts`); a session resumed by `session_id`
+  inherits the owner's record. These identifiers are not secrets (session and
+  conversation ids, the working directory), so ID-5 prevents accidental
+  cross-runtime replies under a reused name, not deliberate impersonation by a
+  local process that knows them (single-user trust model). A stale
+  runtime-continuity record never fails the sender proof above; it only
+  forfeits the ID-5 continuation (a changed codex/pi runtime-mailbox binding
+  still fails it, as before).
 
 ## 7. Wake (offline activation)
 

@@ -37,21 +37,38 @@ if session ~= '' then
   if mappingKey ~= '' then
     local ok, mapping = pcall(cjson.decode, mappingValue)
     if not ok or type(mapping) ~= 'table' or mapping.agent ~= ARGV[8]
-        or redis.call('GET', mappingKey) ~= mappingValue then return {-2, ''} end
+        or redis.call('GET', mappingKey) ~= mappingValue then
+      -- Sender proof rests on the session. A stale runtime-continuity record
+      -- (core/runtime-continuity.ts) only matters to ID-5: drop it, never refuse.
+      if string.sub(mappingKey, 1, 24) ~= 'gptq:runtime-continuity:' then return {-2, ''} end
+      mappingKey, mappingValue = '', ''
+    end
   end
 elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
+-- Accepted-but-unverified ID-5 case, reported as the success reply's third element.
+local unverified = ''
 if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'table'
     and type(envelope.payload.in_reply_to) == 'string' then
   local taskRaw = redis.call('GET', 'gptq:task-ledger:' .. envelope.payload.in_reply_to)
   if taskRaw then
     local ok, task = pcall(cjson.decode, taskRaw)
-    -- ID-5: the replier must still hold the registration the task was sent
-    -- to, or prove the same verified native runtime mapping (the continuity
-    -- rule late-correlated-reply.lua applies). Otherwise refuse, writing nothing.
+    -- ID-5, enforced only when provable: when the task ledgered a runtime
+    -- identity for its recipient, a re-registered replier must prove that same
+    -- runtime (the continuity rule late-correlated-reply.lua applies), or the
+    -- reply is refused, writing nothing. Without a ledgered runtime (generic
+    -- clients, pre-upgrade ledgers) the reply is accepted; the caller logs
+    -- the unverified registration change.
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) == 'string'
         and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
         and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+    if ok and type(task) == 'table' and task.to == envelope.from
+        and type(task.to_registration_value) == 'string'
+        and type(task.to_runtime_mapping_key) ~= 'string'
+        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
+      unverified = 'unverified_registration_change'
+    end
     -- A requester may adopt after public recipient resolution. Do not let that
     -- race write a correlated reply into a newly reused old-name mailbox.
     if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
@@ -109,4 +126,4 @@ elseif (ARGV[4] == 'result' or ARGV[4] == 'error') and owned then
   redis.call('SET', KEYS[7], ARGV[10], 'EX', 604800)
 end
 if ARGV[6] == '1' then redis.call('SET', KEYS[4], ARGV[7], 'EX', 604800) end
-return {1, ''}
+return {1, '', unverified}

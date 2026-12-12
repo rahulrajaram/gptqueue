@@ -47,7 +47,7 @@ describe("watchdog send script (rate admission + enqueue in one script)", () => 
     const composed = composeWatchdogPush(base);
     expect(composed).toContain(base.split("\n").find((l) => l.startsWith("redis.call('RPUSH'"))!);
     expect(composed).toContain("redis.call('TIME')");
-    expect(() => composeWatchdogPush(base.replace("return {1, ARGV[3]}", "return {1}"))).toThrow(/anchor/u);
+    expect(() => composeWatchdogPush(base.replace("return {1, ARGV[3], unverified}", "return {1}"))).toThrow(/anchor/u);
   });
 
   it("never admits more than cap enqueues per recipient in a rolling hour, counted by Redis TIME", async () => {

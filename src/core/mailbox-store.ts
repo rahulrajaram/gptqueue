@@ -74,6 +74,41 @@ const recipientRegistrationChanged = (message: QueueMessage): GptQueueError =>
       "this registration cannot answer it. Nothing was delivered and the request stays open.",
     { sender: message.from, in_reply_to: message.payload.in_reply_to ?? "" });
 
+/**
+ * ID-5 standing of a correlated reply's sender, read-only (the push scripts
+ * decide atomically; this only explains an outcome):
+ * - "unchanged": not the task's recipient, no ledger, or same registration;
+ * - "proved": re-registered, but presents the ledgered runtime with a current proof;
+ * - "unverified": re-registered, and the task ledgered no runtime (accepted, logged);
+ * - "refused": re-registered, the task ledgered a runtime this sender does not prove.
+ */
+export type ReplierContinuity = "unchanged" | "proved" | "unverified" | "refused";
+
+export const replierContinuity = async (
+  redis: Redis, message: QueueMessage, mapping?: Readonly<{ key: string; value: string }>,
+): Promise<ReplierContinuity> => {
+  const taskId = message.payload.in_reply_to;
+  if ((message.type !== "result" && message.type !== "error") || !taskId) return "unchanged";
+  let task: Record<string, unknown> | null = null;
+  try { task = JSON.parse(await redis.get(SESSION_KEYS.taskLedger(taskId)) ?? "null") as Record<string, unknown> | null; } catch { return "unchanged"; }
+  if (!task || typeof task !== "object" || task.to !== message.from || typeof task.to_registration_value !== "string") return "unchanged";
+  const registration = await redis.hget(SESSION_KEYS.registry, message.from);
+  if (registration === task.to_registration_value) return "unchanged";
+  if (typeof task.to_runtime_mapping_key !== "string") return "unverified";
+  if (!mapping || mapping.key !== task.to_runtime_mapping_key || mapping.value !== task.to_runtime_mapping_value) return "refused";
+  let proof: Record<string, unknown> | null = null;
+  try { proof = JSON.parse(await redis.get(SESSION_KEYS.runtimeProof(message.from)) ?? "null") as Record<string, unknown> | null; } catch { return "refused"; }
+  return proof && proof.key === mapping.key && proof.value === mapping.value && proof.registration === registration
+    && await redis.get(mapping.key) === mapping.value ? "proved" : "refused";
+};
+
+/** Accepted (pre-ID-5 behaviour), but nothing proves the re-registered replier is the runtime the task went to. */
+const logUnverifiedReply = (message: QueueMessage, flag: unknown): void => {
+  if (flag !== "unverified_registration_change") return;
+  process.stderr.write(`${JSON.stringify({ event: "reply_registration_unverified", sender: message.from,
+    recipient: message.to, in_reply_to: message.payload.in_reply_to, message_id: message.id })}\n`);
+};
+
 /** Service-owned sender context (every message type); the Lua script rechecks it against live Redis state. */
 export type TaskAdmissionIdentity = Readonly<{
   sessionId: string;
@@ -176,7 +211,10 @@ export class MailboxStore {
         message.to,
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
-      if (raw[0] === 1) return { status: "sent", messageId: current.id };
+      if (raw[0] === 1) {
+        logUnverifiedReply(current, raw[2]);
+        return { status: "sent", messageId: current.id };
+      }
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
       if (raw[0] === -4) throw recipientRegistrationChanged(current);
       if (raw[0] === -2) throw senderBindingChanged(current);
@@ -239,7 +277,10 @@ export class MailboxStore {
         message.to,
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
-      if (raw[0] === 1) return { status: "sent", messageId: raw[1] };
+      if (raw[0] === 1) {
+        logUnverifiedReply(current, raw[2]);
+        return { status: "sent", messageId: raw[1] };
+      }
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
       if (raw[0] === -4) throw recipientRegistrationChanged(current);
@@ -259,18 +300,25 @@ export class MailboxStore {
   async sendLateReply(message: QueueMessage, identity: TaskAdmissionIdentity | undefined,
     idempotencyKey?: string): Promise<{ status: "sent" | "duplicate"; messageId: string; to: string } | { status: "rejected" | "full"; reason?: QueueFullReason }> {
     const taskId = message.payload.in_reply_to;
-    if (!taskId || !identity?.runtimeMapping || (message.type !== "result" && message.type !== "error")) return { status: "rejected" };
+    if (!taskId || (message.type !== "result" && message.type !== "error")) return { status: "rejected" };
+    // ID-5, as on the ordinary push path: a re-registered replier that cannot
+    // prove the ledgered runtime gets the typed refusal, not "unknown recipient".
+    const rejected = async (): Promise<{ status: "rejected" }> => {
+      if (await replierContinuity(this.redis, message, identity?.runtimeMapping) === "refused") throw recipientRegistrationChanged(message);
+      return { status: "rejected" };
+    };
+    if (!identity?.runtimeMapping) return rejected();
     const mapping = identity.runtimeMapping;
     const raw = await this.redis.get(SESSION_KEYS.taskLedger(taskId));
     // Read-only routing hint. Lua rechecks the ledger and every proof atomically.
     let tag: string | undefined;
     try { tag = JSON.parse(raw ?? "null")?.from_session_tag; } catch { /* legacy or malformed ledger */ }
-    if (typeof tag !== "string" || !tag.startsWith("sid-sha256:")) return { status: "rejected" };
+    if (typeof tag !== "string" || !tag.startsWith("sid-sha256:")) return rejected();
     const linkKey = SESSION_KEYS.adoptedSession(message.to, tag);
     const linkRaw = await this.redis.get(linkKey);
     let target: unknown;
     try { target = JSON.parse(linkRaw ?? "null")?.target; } catch { /* incomplete adoption */ }
-    if (typeof target !== "string") return { status: "rejected" };
+    if (typeof target !== "string") return rejected();
     const envelope = JSON.stringify({ ...message, to: target });
     let delay = 100;
     let reason: QueueFullReason = "full";
@@ -283,7 +331,7 @@ export class MailboxStore {
         mapping.key, mapping.value, idempotencyKey ?? "", this.queueBound,
         new Date().toISOString(), OUTSTANDING_PREFIX) as [number, string, string?];
       if (result[0] === 1 || result[0] === 2) return { status: result[0] === 1 ? "sent" : "duplicate", messageId: result[1], to: result[2] ?? message.to };
-      if (result[0] !== 0) return { status: "rejected" };
+      if (result[0] !== 0) return rejected();
       reason = fullReason(result[2]);
       if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, delay));
       delay = Math.min(delay * 2, 5000);

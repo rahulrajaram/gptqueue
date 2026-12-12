@@ -12,7 +12,7 @@
  * The refusal writes nothing and does not settle the request.
  */
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { MailboxStore, type TaskAdmissionIdentity } from "../src/core/mailbox-store.js";
 import { SESSION_KEYS, SYSTEM_SENDER } from "../src/core/keys.js";
@@ -140,9 +140,16 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
 
   describe("ID-5", () => {
     /** requester -> replier task, ledgered under the replier's v1 registration. */
-    const ledgered = async () => {
+    /** With `runtime`, the replier has proved a runtime identity, so the ledger records it and ID-5 is enforceable. */
+    const ledgered = async (runtime = true) => {
       const requesterSid = await liveSession("requester");
       const replierSid = await liveSession("replier", "replier-v1");
+      if (runtime) {
+        const key = SESSION_KEYS.runtimeMailbox("pi", randomUUID());
+        const value = JSON.stringify({ agent: "replier", working_directory: "/r" });
+        await redis.set(key, value);
+        await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key, value, registration: "replier-v1" }));
+      }
       const task = msg("requester", "replier", "task");
       expect((await store.sendWithOutcome(task, 1, { sessionId: requesterSid })).status).toBe("sent");
       expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe("replier-v1");
@@ -162,6 +169,20 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
       expect(await snapshot("requester", task.id)).toEqual(before);
       expect(before.answered).toBeNull();
       expect(await redis.exists(SESSION_KEYS.idempotencyFor("replier", "requester", "answer"))).toBe(0);
+    });
+
+    it.each(["result", "error"] as const)("accepts and logs a %s from a re-registered replier when the task ledgered no runtime (pre-ID-5 behaviour)", async (type) => {
+      const { task } = await ledgered(false);
+      expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_runtime_mapping_key).toBeUndefined();
+      const takeoverSid = await liveSession("replier", "replier-v2");
+      const logged: string[] = [];
+      const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { logged.push(String(chunk)); return true; });
+      try {
+        expect((await store.sendWithOutcome(msg("replier", "requester", type, task.id), 1, { sessionId: takeoverSid })).status).toBe("sent");
+      } finally { spy.mockRestore(); }
+      expect(await redis.get(SESSION_KEYS.taskAnswered(task.id))).not.toBeNull();
+      expect(logged.map((line) => JSON.parse(line) as Record<string, unknown>)).toContainEqual(expect.objectContaining({
+        event: "reply_registration_unverified", sender: "replier", recipient: "requester", in_reply_to: task.id }));
     });
 
     it.each(["result", "error"] as const)("delivers and settles a %s from the unchanged registration", async (type) => {
@@ -197,6 +218,7 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
       const requester = actor();
       await requester.register("both", "tool-requester");
       const replier = actor();
+      replier.setRuntimeContinuity({ client: "opencode", runtimeId: "ses_original", workingDirectory: "/w" });
       await replier.register("both", "tool-replier");
       const send = (client: RedisClient, params: Record<string, unknown>) => sendMessage(client, sendMessageSchema.parse(params));
       const sent = (await send(requester, { to: "tool-replier", type: "task", content: "work" })).structuredContent;
@@ -204,6 +226,7 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
       await replier.closeCurrentSession();
       await new Promise((resolve) => setTimeout(resolve, 5)); // distinct registered_at
       const takeover = actor();
+      takeover.setRuntimeContinuity({ client: "opencode", runtimeId: "ses_other", workingDirectory: "/w" });
       await takeover.register("both", "tool-replier");
       expect(await redis.hget(SESSION_KEYS.registry, "tool-replier")).not.toBe(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(taskId)))!).to_registration_value);
       const before = await snapshot("tool-requester", taskId);
@@ -215,6 +238,28 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
       expect(before.answered).toBeNull();
       // An uncorrelated message from the new holder is ordinary mail and still goes through.
       expect((await send(takeover, { to: "tool-requester", type: "status", content: "hello" })).structuredContent.status).toBe("sent");
+    });
+
+    it("returns the same typed refusal on the late-reply path (requester also re-registered)", async () => {
+      const send = (client: RedisClient, params: Record<string, unknown>) => sendMessage(client, sendMessageSchema.parse(params));
+      const requester = actor();
+      await requester.register("both", "late-requester");
+      const replier = actor();
+      replier.setRuntimeContinuity({ client: "opencode", runtimeId: "ses_late", workingDirectory: "/w" });
+      await replier.register("both", "late-replier");
+      const taskId = (await send(requester, { to: "late-replier", type: "task", content: "work" })).structuredContent.message_id as string;
+      await requester.closeCurrentSession();
+      await replier.closeCurrentSession();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const requesterAgain = actor();
+      await requesterAgain.register("both", "late-requester"); // routes the reply through the late path
+      const takeover = actor();
+      takeover.setRuntimeContinuity({ client: "opencode", runtimeId: "ses_someone_else", workingDirectory: "/w" });
+      await takeover.register("both", "late-replier");
+      const before = await snapshot("late-requester", taskId);
+      await expect(send(takeover, { to: "late-requester", type: "result", content: "forged", in_reply_to: taskId }))
+        .rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
+      expect(await snapshot("late-requester", taskId)).toEqual(before);
     });
   });
 });

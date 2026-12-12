@@ -155,24 +155,29 @@ These apply to loopback under S1, independent of LAN credentials.
   tool caller, used by test fixtures). In-process code already holds Redis, so
   these are not a trust boundary. The late-reply script already proved the
   session.
-- **ID-5: owned replies check the replier's registration continuity.
-  Status: implemented.** When a `result`/`error` names an `in_reply_to` whose
-  ledger has `to == sender` and a `to_registration_value`, the push scripts
-  compare it with the registry's current value for the sender. On mismatch
-  they refuse with `RECIPIENT_REGISTRATION_CHANGED`: nothing is written (no
-  queue entry, inbox event, dedupe record or answered marker), so the request
-  is not settled. The one continuation accepted is the late-reply rule
-  (`late-correlated-reply.lua`): the replier presents the same verified native
-  runtime mapping the ledger recorded (`to_runtime_mapping_key/value`) and
-  holds its current runtime proof. Ledgers without the field are not checked.
-  Runtimes without a bound runtime mailbox (OpenCode, the Claude Code stdio
-  server, the agy sentinel) declare a stable host identity and record an
-  expiring continuity key plus runtime proof at every registration
-  (`src/core/runtime-continuity.ts`, kept outside `gptq:runtime-mailbox:*` so
-  it never pins a name against the reaper); sessions resumed by `session_id`
-  inherit it. Open (decision 2026-12-12, option B): Claude Code in daemon mode
-  and generic HTTP clients that register afresh cannot yet prove continuity,
-  since `register_agent` carries no runtime identity.
+- **ID-5: owned replies check the replier's registration continuity, when
+  provable. Status: implemented** (scope decided by the operator 2026-12-12:
+  enforce only when provable). A task's ledger records the recipient's
+  registry value and, when the recipient has proved one, its runtime identity
+  (`to_runtime_mapping_key/value`). A `result`/`error` from that recipient
+  after it re-registered is refused with `RECIPIENT_REGISTRATION_CHANGED`
+  (nothing written, request not settled) only when the ledger recorded a
+  runtime and the replier does not prove that same runtime, the late-reply
+  rule (`late-correlated-reply.lua`); the late-reply path returns the same
+  code. When the ledger recorded no runtime (generic stdio/HTTP clients,
+  Claude Code in daemon mode, any task ledgered before the upgrade) the reply
+  is accepted as before and logged as `reply_registration_unverified`, so an
+  upgrade never strands open requests. Runtimes are recorded by codex/pi
+  (runtime-mailbox binding) and by OpenCode, the Claude Code stdio server and
+  the agy sentinel, which declare a stable host identity and write an expiring
+  continuity record per (client, runtime, agent) at every registration
+  (`src/core/runtime-continuity.ts`, outside `gptq:runtime-mailbox:*` so it
+  never pins a name against the reaper); sessions resumed by `session_id`
+  inherit it. A stale continuity record never fails the ID-2 sender proof.
+  The identifiers are not secrets, so this prevents accidental cross-runtime
+  replies, not deliberate impersonation under the loopback trust model.
+  Covering daemon-mode Claude and fresh HTTP registrations needs a runtime
+  identity on `register_agent` (open).
 
 ## Other open questions
 
