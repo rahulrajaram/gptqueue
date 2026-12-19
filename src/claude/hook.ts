@@ -257,9 +257,9 @@ export const renderDecision = (event: HookEvent, decision: HookDecision): string
 };
 
 /** Record a confirmed session's turn phase. Best effort: a turn-state failure never blocks a prompt or a stop. */
-const recordTurn = async (identity: Identity, phase: TurnPhase, claudeSession: string, env: NodeJS.ProcessEnv): Promise<void> => {
+const recordTurn = async (identity: Identity, phase: TurnPhase, claudeSession: string, redisUrl: string): Promise<void> => {
   if (!isConfirmed(identity) || claudeSession === "unknown") return;
-  const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL" });
+  const redis = probeClient(redisUrl, { source: "REDIS_URL" });
   try {
     await new TurnStateStore(redis).report(identity.agent, { phase, at: new Date().toISOString(), runtime: "claude", session_id: claudeSession });
   } catch {
@@ -306,7 +306,7 @@ const persistDenial = (path: string, record: Exclude<PriorAsk, null>): boolean =
 const usableSession = (raw: unknown): string | null =>
   typeof raw === "string" && raw !== "" && raw !== "unknown" && sessionFileTag(raw) === raw ? raw : null;
 
-const runAskGuard = async (stdin: string, env: NodeJS.ProcessEnv): Promise<{ stdout: string | null; exitCode: number }> => {
+const runAskGuard = async (stdin: string, env: NodeJS.ProcessEnv, redisUrl: string): Promise<{ stdout: string | null; exitCode: number }> => {
   const json = parseHookJson(stdin);
   if (json.tool_name !== "AskUserQuestion") return { stdout: null, exitCode: 0 };
   // F1: fail open unless a denial can be recorded per session.
@@ -319,7 +319,7 @@ const runAskGuard = async (stdin: string, env: NodeJS.ProcessEnv): Promise<{ std
   const resolved = resolveIdentity(typeof json.cwd === "string" ? json.cwd : undefined, env);
   // A guessed name may be another session's inbox: never gate on it, and skip Redis entirely.
   if (!isConfirmed(resolved)) return { stdout: null, exitCode: 0 };
-  const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL" });
+  const redis = probeClient(redisUrl, { source: "REDIS_URL" });
   const { identity, probe } = await (async () => {
     const checked = await confirmLegacyLiveness(redis, resolved, env);
     return { identity: checked, probe: await probeInbox(redis, checked.agent, checked.gptqueue_session_id) };
@@ -349,12 +349,12 @@ export const runClaudeHook = async (argv: readonly string[], stdin: string, binD
     const systemMessage = `gptqueue: inbox checks are off for this session. ${redisUrl.reason}`;
     return { stdout: event === "session-start" ? JSON.stringify({ systemMessage }) : null, exitCode: 0 };
   }
-  if (event === "pre-tool-use") return runAskGuard(stdin, env);
+  if (event === "pre-tool-use") return runAskGuard(stdin, env, redisUrl.url);
   if (event === "user-prompt-submit") {
     let raw: RawHookJson = {};
     try { raw = JSON.parse(stdin || "{}") as RawHookJson; } catch { /* nothing to record */ }
     const session = typeof raw.session_id === "string" && raw.session_id ? raw.session_id : "unknown";
-    await recordTurn(resolveIdentity(typeof raw.cwd === "string" ? raw.cwd : undefined, env), "running", session, env);
+    await recordTurn(resolveIdentity(typeof raw.cwd === "string" ? raw.cwd : undefined, env), "running", session, redisUrl.url);
     return { stdout: null, exitCode: 0 };
   }
   let json: RawHookJson = {};
@@ -363,7 +363,7 @@ export const runClaudeHook = async (argv: readonly string[], stdin: string, binD
   const cwd = typeof json.cwd === "string" ? json.cwd : undefined;
   // SessionStart can run before the MCP server has registered; wait briefly for its record.
   const resolved = event === "session-start" ? await waitForIdentity(cwd, recordWaitMs(env, 2000), env) : resolveIdentity(cwd, env);
-  const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL" });
+  const redis = probeClient(redisUrl.url, { source: "REDIS_URL" });
   const { identity, probe, seat } = await (async () => {
     const checked = await confirmLegacyLiveness(redis, resolved, env);
     const inbox = await probeInbox(redis, checked.agent, checked.gptqueue_session_id);
@@ -393,7 +393,7 @@ export const runClaudeHook = async (argv: readonly string[], stdin: string, binD
     if (decision.kind === "block") writeFileSync(statePath, JSON.stringify(decision.record), { mode: 0o600 });
     else rmSync(statePath, { force: true });
   }
-  if (event === "stop" && decision.kind === "allow") await recordTurn(identity, "idle", claudeSession, env);
+  if (event === "stop" && decision.kind === "allow") await recordTurn(identity, "idle", claudeSession, redisUrl.url);
   return { stdout: renderDecision(event, decision), exitCode: 0 };
 };
 

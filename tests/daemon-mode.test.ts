@@ -1149,10 +1149,16 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
       const sessionId = randomUUID();
       // No startup registration: the model registers explicitly, both times,
       // and each time passes a DIFFERENT runtime_identity the proxy must override.
+      const daemonIgnored = () => events(d.log()).filter((e) => e.event === "runtime_identity_ignored");
       const modelRegister = async (runtime_id: string) => {
         const thin = await claudeThin(d, "", sessionId);
+        const beforeCount = daemonIgnored().length;
         expect((await register(thin.client, name, { client: "model", runtime_id })).status).toBe("registered");
-        expect(events(thin.stderr()).find((e) => e.event === "runtime_identity_ignored")?.reason).toBe("host_declared");
+        expect(await until(async () => daemonIgnored().length > beforeCount, 3_000)).toBeGreaterThanOrEqual(0);
+        expect(daemonIgnored().slice(beforeCount)).toEqual([
+          expect.objectContaining({ reason: "channel_declared", client: "model" }),
+        ]);
+        expect(events(thin.stderr()).filter((e) => e.event === "runtime_identity_ignored")).toHaveLength(0);
         return thin;
       };
       const before = await modelRegister("first");

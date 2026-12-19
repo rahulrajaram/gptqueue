@@ -150,17 +150,24 @@ describe("error messages", () => {
   });
 
   it("redact passwords containing @, / and :", () => {
-    expect(redactRedisUrl("redis://u:p@ss/w:rd@host:1/0")).toBe("redis://***@host:1/0");
+    expect(redactRedisUrl("redis://u:p@ss/w:rd@host:1/0")).toBe("redis://***");
     expect(redactRedisUrl("rediss://:pw@host")).toBe("rediss://***@host");
     expect(redactRedisUrl("pw@host:6379")).toBe("***@host:6379");
     expect(redactRedisUrl("redis://host:1/0")).toBe("redis://host:1/0");
     expect(redactRedisUrl("/run/a@b/redis.sock")).toBe("/run/a@b/redis.sock");
+    expect(redactRedisUrl("/run/a@b/redis.sock?db=4&password=secret#frag")).toBe("/run/a@b/redis.sock?db=4&password=***#***");
+    expect(redactRedisUrl("//host")).toBe("***");
+    expect(redactRedisUrl("//user:secret/path@host:6379?password=x#frag")).toBe("***");
+    expect(redactRedisUrl("/user:secret@host?password=x")).toBe("***");
+    expect(redactRedisUrl("/run/user:secret@host?password=x")).toBe("***");
+    expect(redactRedisUrl("/run/user:secret?password=x")).toBe("***");
   });
 
   it("redact credential-bearing query values and fragments", () => {
     expect(redactRedisUrl("redis://host:1/0?password=hunter2&db=3&family=6")).toBe("redis://host:1/0?password=***&db=3&family=6");
     expect(redactRedisUrl("redis://host?username=u&sentinelPassword=x#frag")).toBe("redis://host?username=***&sentinelPassword=***#***");
     expect(redactRedisUrl("/run/r.sock?password=hunter2")).toBe("/run/r.sock?password=***");
+    expect(redactRedisUrl("/run/r.sock?db=secret&family=hidden")).toBe("/run/r.sock?db=***&family=***");
     expect(redactRedisUrl("redis://:pw@host?password=a@b")).not.toContain("a@b");
     // An `@` after `?` or `#` is ambiguous, so the whole authority and suffix go.
     expect(redactRedisUrl("redis://host:notaport?password=a@TAIL")).toBe("redis://***");
@@ -299,6 +306,41 @@ describe("library entry points refuse before constructing a client", () => {
 });
 
 describe("Claude hook", () => {
+  it.each([
+    ["redis://host/path@user:1234", "redis://***"],
+    ["redis://host/path@user:secret", "redis://***"],
+    ["//user:secret@host:6379", "***"],
+    ["/run//secret@host?db=bad", "***"],
+    ["//user:secret/path@host:6379?password=hidden#fragment", "***"],
+    ["/user:secret@host?password=x", "***"],
+    ["/secret@host?db=bad", "***"],
+    ["/user:secret?password=x", "***"],
+    ["/run/redis.sock?db=secret@host", "***"],
+    ["unix:///user:secret?password=x", "unix://***"],
+    ["redis:///user:secret?password=x", "redis://***"],
+  ])("masks an ambiguous slash path in stderr and SessionStart for %s", async (REDIS_URL, masked) => {
+    expect(checkRedisUrl(REDIS_URL).ok).toBe(false);
+    const writes: string[] = [];
+    const original = process.stderr.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    let result: Awaited<ReturnType<typeof runClaudeHook>>;
+    try {
+      result = await runClaudeHook(["session-start"], "{}", "/nonexistent", { REDIS_URL, HOME: "/nonexistent" });
+    } finally {
+      process.stderr.write = original;
+    }
+    expect(result.exitCode).toBe(0);
+    const diagnostics = writes.map((line) => JSON.parse(line) as { event: string; message: string });
+    expect(diagnostics).toEqual([{
+      event: "redis_url_invalid",
+      message: expect.stringContaining(`Invalid Redis URL from REDIS_URL: "${masked}" (`),
+    }]);
+    expect(JSON.parse(result.stdout ?? "{}")).toEqual({
+      systemMessage: `gptqueue: inbox checks are off for this session. ${diagnostics[0]?.message}`,
+    });
+    expect(writes.join("")).not.toMatch(/secret|hidden|password=/u);
+  });
+
   it("degrades to a logged no-op on a malformed REDIS_URL instead of failing the turn", async () => {
     const writes: string[] = [];
     const original = process.stderr.write.bind(process.stderr);

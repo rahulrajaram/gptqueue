@@ -161,7 +161,9 @@ const redactQuery = (value: string): string => {
   if (mark === -1) return body + fragment;
   const pairs = body.slice(mark + 1).split("&").map((pair) => {
     const eq = pair.indexOf("=");
-    return eq === -1 || SHOWN_QUERY_KEYS.has(pair.slice(0, eq).toLowerCase()) ? pair : `${pair.slice(0, eq)}=***`;
+    if (eq === -1) return pair;
+    const key = pair.slice(0, eq);
+    return SHOWN_QUERY_KEYS.has(key.toLowerCase()) && /^[0-9]+$/u.test(pair.slice(eq + 1)) ? pair : `${key}=***`;
   });
   return `${body.slice(0, mark + 1)}${pairs.join("&")}${fragment}`;
 };
@@ -182,8 +184,8 @@ const plainAuthority = (value: string): boolean => {
  * The value with any credentials replaced by `***`, for error messages and
  * logs. Everything between the scheme and the last `@` before any `?` or `#`
  * is treated as userinfo (a password may itself contain `@`, `/` or `:`), so no
- * part of it survives; query values other than db and family, and any
- * fragment, are masked too.
+ * part of it survives. Only numeric db and family query values remain
+ * visible, and fragments are masked.
  *
  * An `@` anywhere after the first `?` or `#` is ambiguous: it may end a
  * password that itself contains a raw `?` or `#` (redis://u:pw?x@host), so
@@ -197,11 +199,26 @@ const plainAuthority = (value: string): boolean => {
  * Such a value is reduced to its scheme plus `***` too; host:port stays shown.
  */
 export const redactRedisUrl = (value: string): string => {
-  if (value.startsWith("/")) return redactQuery(value);
   const scheme = /^(?:rediss?|unix):\/{0,2}/iu.exec(value)?.[0] ?? "";
   const end = value.search(/[?#]/u);
   if (end !== -1 && value.includes("@", end)) return `${scheme}***`;
-  const at = (end === -1 ? value : value.slice(0, end)).lastIndexOf("@");
+  const body = end === -1 ? value : value.slice(0, end);
+  const prefix = AUTHORITY_PREFIX.exec(body)?.[0];
+  if (prefix !== undefined && body.slice(prefix.length).startsWith("/")) return `${scheme}***`;
+  if (value.startsWith("/")) {
+    if (body.includes("//") || body.includes(":") || /^\/[^/]*@/u.test(body)) return "***";
+    return redactQuery(value);
+  }
+  const at = body.lastIndexOf("@");
+  if (at !== -1 && body.slice(prefix?.length ?? 0, at).includes("/")) return scheme + "***";
+  const target = body.slice(at === -1 ? (prefix?.length ?? 0) : at + 1);
+  // An @ in a malformed path can precede more userinfo. Only display a
+  // recognizable endpoint after it, never arbitrary rejected text.
+  if (at !== -1 && target !== "" && !/^(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:\/[0-9]*)?$/iu.test(target)) {
+    return scheme + "***";
+  }
+  const slash = scheme.endsWith(":/") && at === -1 ? 0 : target.indexOf("/");
+  if (slash !== -1 && target.includes(":", slash)) return `${scheme}***`;
   if (at === -1) return plainAuthority(value) ? redactQuery(value) : `${scheme}***`;
   return `${scheme}***${redactQuery(value.slice(at))}`;
 };

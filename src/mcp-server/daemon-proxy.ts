@@ -746,10 +746,8 @@ export async function startStdioServerInDaemonMode(
     // direct mode returns.
     const signal = chainSignals(callerSignal, shutdownController.signal);
     const _meta = runtimeIdentityMeta(name, runtime);
-    if (_meta && args.runtime_identity !== undefined) {
-      // As in direct mode: the host identity wins over a model-supplied one.
-      logDaemonEvent("runtime_identity_ignored", { reason: "host_declared" });
-    }
+    // The daemon owns channel_declared logging; forward the original args
+    // unchanged so that it remains the single emitter.
     try {
       const result = isUnboundedWait(name, args)
         // timeout: 0 -- no deadline. Ends on arrival, caller abort, shutdown, or

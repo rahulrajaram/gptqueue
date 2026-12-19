@@ -402,7 +402,7 @@ export const runAgyHook = async (
 
       if (event === "pre-invocation") {
         if (liveRecord !== null && conversationId !== null && !timedOut) {
-          const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL", commandTimeoutMs: Math.min(1_500, deadlineMs) });
+          const redis = probeClient(redisUrl.url, { source: "REDIS_URL", commandTimeoutMs: Math.min(1_500, deadlineMs) });
           activeRedis = redis;
           try {
             await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "running", startedAtIso);
@@ -422,7 +422,7 @@ export const runAgyHook = async (
 
       let probe: AgyProbeOutcome | null = null;
       if (liveRecord !== null && !timedOut) {
-        const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL", commandTimeoutMs: Math.max(250, deadlineMs - 400) });
+        const redis = probeClient(redisUrl.url, { source: "REDIS_URL", commandTimeoutMs: Math.max(250, deadlineMs - 400) });
         activeRedis = redis;
         try {
           probe = await probeAgyInbox(redis, liveRecord.mailbox, liveRecord.session_id);
@@ -458,7 +458,7 @@ export const runAgyHook = async (
             writeDeliveryJournal(runtimeDir, decision.nextJournal);
           }
           if (decision.recordIdle && liveRecord !== null && conversationId !== null && !timedOut) {
-            const redis = probeClient(env.REDIS_URL, { source: "REDIS_URL", commandTimeoutMs: 1_000 });
+            const redis = probeClient(redisUrl.url, { source: "REDIS_URL", commandTimeoutMs: 1_000 });
             activeRedis = redis;
             try {
               await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "idle", new Date().toISOString());
