@@ -25,6 +25,7 @@ Init ==
     /\ id \in [Callers -> Ids]
     /\ job = [c \in Callers |-> [phase |-> "idle", leader |-> 0,
                                epoch |-> 0, staged |-> FALSE, attempt |-> 0,
+                               unsafe |-> FALSE, displaced |-> FALSE,
                                reads |-> 0, result |-> "none"]]
     /\ micro = <<>>
     /\ sameTurn = FALSE
@@ -92,9 +93,14 @@ Reply(c) ==
     /\ job[c].phase \in {"session", "retirement", "proof", "heartbeat", "cached"}
     /\ LET next == ResumeAfterReply(c)
            publishes == job[c].phase = "heartbeat" /\ next.result = "ok"
-       IN /\ job' = [job EXCEPT ![c] = next]
+           displaced == c = 1 /\ pending = 2 /\ job[2].phase = "proof"
+                        /\ job[c].staged /\ next.result = "changed"
+                        /\ generation = 0 /\ id[1] # id[2] /\ retired = {}
+           unsafe == publishes /\ (pending \notin {0, c} \/ job[c].epoch # generation)
+       IN /\ job' = [job EXCEPT ![c] = [next EXCEPT !.unsafe = unsafe,
+                                                   !.displaced = displaced]]
           /\ micro' = IF next.phase = "cleanup" THEN <<c>> ELSE <<>>
-          /\ pending' = IF job[c].phase = "retirement" /\ IsCurrent(c)
+          /\ pending' = IF publishes THEN 0 ELSE IF job[c].phase = "retirement" /\ IsCurrent(c)
                            /\ next.phase = "proof" THEN c ELSE pending
           /\ held' = IF publishes THEN id[c] ELSE held
           /\ generation' = IF publishes THEN generation + 1 ELSE generation
@@ -148,16 +154,14 @@ RecoveryAfterLaterRefusal ==
     ELSE (Settled(recover) /\ id[recover] \notin retired) =>
          (job[recover].result = "ok" /\ held = id[recover])
 
-\* A publishing reply enters cleanup before another reply can change pending.
-NoSupersededPublication ==
-    \A c \in Callers :
-        (job[c].phase = "cleanup" /\ job[c].result = "ok" /\ job[c].attempt = 0)
-        => pending \in {0, c}
+\* Check the slot and generation before the borrow transition clears pending.
+NoSupersededPublication == \A c \in Callers : ~job[c].unsafe
 
+\* The displacement marker survives cleanup so the same trace must also
+\* include the replacement's successful publication after the refusal.
 DiagnosticNoSupersession ==
-    ~(Settled(1) /\ pending = 2 /\ job[1].staged /\ job[1].result = "changed"
-      /\ job[2].phase = "proof" /\ generation = 0
-      /\ job[1].epoch = 0 /\ id[1] # id[2] /\ retired = {})
+    ~(Settled(1) /\ Settled(2) /\ job[1].displaced /\ job[2].result = "ok"
+      /\ held = id[2] /\ generation = 1 /\ retired = {})
 
 DiagnosticNoSharedSuccess ==
     ~(sameTurn /\ id[1] = id[2] /\ Settled(1) /\ Settled(2)

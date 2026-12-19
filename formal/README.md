@@ -82,7 +82,7 @@ expected actions. Seven properties must hold on `dd3aec5` and three on
 `c606011`. The final checks require exhaustive completion with an empty queue.
 Five separate coverage runs must reach completed registration and reconnect,
 reversed registration commits, successful same-session sharing, supersession
-while a replacement is pending, and recovery after refusal. A tool crash,
+with successful replacement, and recovery after refusal. A tool crash,
 invalid specification or unexpectedly passing negative control fails the run.
 
 | Model at `bdaec76` | Safety properties | Distinct states | Boundary |
@@ -91,7 +91,7 @@ invalid specification or unexpectedly passing negative control fails the run.
 | [BindingLifecycle](BindingLifecycle.tla) | 8 | 19,963 | One client, two sessions, one resume in flight, at most one close, adoption and release. |
 | [RuntimePublication](RuntimePublication.tla) | 3 | 57 | One same-session reconnect and one replacement registration, equal declaration rank and successful Redis operations. |
 | [RegistrationOrder](RegistrationOrder.tla) | 4 | 3,114 | Two overlapping successful registrations with distinct names and sessions on one client. |
-| [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,644 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
+| [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,720 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
 
 These are separate state spaces. The counts do not describe one combined system.
 Quiescent states are expected, so the runner disables deadlock checks. There is
