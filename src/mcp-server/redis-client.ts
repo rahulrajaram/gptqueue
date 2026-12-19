@@ -198,8 +198,8 @@ export class RedisClient {
   private runtimeContinuity: RuntimeContinuityIdentity | null = null;
   /** Who declared runtimeContinuity; precedence host > channel > registration (RUNTIME_SOURCE_RANK). */
   private runtimeContinuitySource: RuntimeIdentitySource | null = null;
-  private nextRuntimeDeclaration = 0;
-  private adoptedRuntimeDeclaration = 0;
+  private nextRuntimeCommit = 0;
+  private adoptedRuntimeCommit = 0;
   private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
@@ -295,11 +295,12 @@ export class RedisClient {
       process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: `${current}_declared`, client: declared.identity.client })}\n`);
       return;
     }
-    // Replies can arrive out of order. Within a source, the newer declaration wins.
-    if (current === declared.source && order < this.adoptedRuntimeDeclaration) return;
+    // Concurrent registrations can publish out of order. Stamp order at the
+    // binding commit so, within a source, the newest committed registration wins.
+    if (current === declared.source && order < this.adoptedRuntimeCommit) return;
     this.runtimeContinuity = Object.freeze({ ...declared.identity });
     this.runtimeContinuitySource = declared.source;
-    this.adoptedRuntimeDeclaration = order;
+    this.adoptedRuntimeCommit = order;
   }
 
   /** True when the identity this client already holds outranks `declared` (RUNTIME_SOURCE_RANK). */
@@ -777,7 +778,6 @@ export class RedisClient {
       readonly runtimeIdentity?: RegistrationRuntimeIdentity;
     } = {}
   ): Promise<{ name: string; session_id: string }> {
-    const declarationOrder = ++this.nextRuntimeDeclaration;
     // Names are exclusive unless this registrant opts into sharing,
     // explicitly or through GPTQ_AGENT_SHARED=1 for processes that cannot
     // pass the flag.
@@ -937,6 +937,7 @@ export class RedisClient {
       && previousOwned.name === oldName && previousOwned.sessionId === oldSessionId;
 
     this.transition({ type: "register", registration: { name, sessionId: session.session_id } });
+    const runtimeCommitOrder = ++this.nextRuntimeCommit;
     const generation = this.binding.generation;
     const continuityFence = this.continuityFence;
 
@@ -966,7 +967,7 @@ export class RedisClient {
     // fails this publish (an unusable audit key records an audit gap).
     await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity, attempt);
     const previousIdentity = this.runtimeContinuity;
-    this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity, declarationOrder);
+    this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity, runtimeCommitOrder);
     const mapping = this.verifiedRuntimeMapping;
     if (continuityFence === this.continuityFence && this.runtimeContinuity && this.runtimeContinuity !== previousIdentity
       && mapping?.key.startsWith("gptq:runtime-continuity:")) {

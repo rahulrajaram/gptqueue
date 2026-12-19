@@ -606,6 +606,89 @@ describe("session cleanup ownership", () => {
     }
   });
 
+  it.each([
+    ["A then B", "A then B"],
+    ["A then B", "B then A"],
+    ["B then A", "A then B"],
+    ["B then A", "B then A"],
+  ] as const)(
+    "keeps runtime identity aligned with the held registration when commits run %s and publications %s",
+    async (commitOrder, publishOrder) => {
+      const owner = client();
+      const nameA = "runtime-order-a";
+      const nameB = "runtime-order-b";
+      const identityA = { client: "opencode", runtimeId: "runtime-order-A", workingDirectory: "/test" };
+      const identityB = { client: "opencode", runtimeId: "runtime-order-B", workingDirectory: "/test" };
+      const gates = { A: { create: pauseOnce(), publish: pauseOnce() }, B: { create: pauseOnce(), publish: pauseOnce() } };
+      const create = owner.sessions.createSession.bind(owner.sessions);
+      const createSpy = vi.spyOn(owner.sessions, "createSession").mockImplementation(async (name, ...rest) => {
+        await gates[name === nameA ? "A" : "B"].create.pause();
+        return create(name, ...rest);
+      });
+      const publish = owner.sessions.publishRegistration.bind(owner.sessions);
+      const publishSpy = vi.spyOn(owner.sessions, "publishRegistration").mockImplementation(async (name, ...rest) => {
+        await gates[name === nameA ? "A" : "B"].publish.pause();
+        return publish(name, ...rest);
+      });
+      const committing = {
+        A: owner.register("both", nameA, undefined, undefined, {
+          runtimeIdentity: { identity: identityA, source: "registration" },
+        }),
+        B: owner.register("both", nameB, undefined, undefined, {
+          runtimeIdentity: { identity: identityB, source: "registration" },
+        }),
+      };
+      let after: Promise<{ name: string; session_id: string }> | undefined;
+      try {
+        await gates.A.create.waitFor(committing.A);
+        await gates.B.create.waitFor(committing.B);
+        const firstCommit = commitOrder === "A then B" ? "A" as const : "B" as const;
+        const secondCommit = firstCommit === "A" ? "B" as const : "A" as const;
+        gates[firstCommit].create.release();
+        await gates[firstCommit].publish.waitFor(committing[firstCommit]);
+        gates[secondCommit].create.release();
+        await gates[secondCommit].publish.waitFor(committing[secondCommit]);
+
+        const firstPublish = publishOrder === "A then B" ? "A" as const : "B" as const;
+        const secondPublish = firstPublish === "A" ? "B" as const : "A" as const;
+        gates[firstPublish].publish.release();
+        await withinDeadline(committing[firstPublish]);
+        gates[secondPublish].publish.release();
+        const [resultA, resultB] = await withinDeadline(Promise.all([committing.A, committing.B]));
+
+        const results = { A: resultA, B: resultB };
+        const heldName = secondCommit === "A" ? nameA : nameB;
+        const heldIdentity = secondCommit === "A" ? identityA : identityB;
+        expect(owner.agentName).toBe(heldName);
+        expect(owner.sessionId).toBe(results[secondCommit].session_id);
+        expect(owner.ownsRegistration).toBe(true);
+        for (const label of ["A", "B"] as const) {
+          const name = label === "A" ? nameA : nameB;
+          const identity = label === "A" ? identityA : identityB;
+          const proof = JSON.parse((await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(name)))) ?? "null");
+          expect(proof).toMatchObject({
+            ...continuityRecord(identity, name),
+            registration: await withinDeadline(redis.hget(SESSION_KEYS.registry, name)),
+          });
+        }
+        after = owner.register("both", "runtime-order-after");
+        const afterRegistration = await withinDeadline(after);
+        const afterProof = JSON.parse(
+          (await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(afterRegistration.name)))) ?? "null",
+        );
+        expect(afterProof).toMatchObject(continuityRecord(heldIdentity, afterRegistration.name));
+      } finally {
+        gates.A.create.release();
+        gates.B.create.release();
+        gates.A.publish.release();
+        gates.B.publish.release();
+        createSpy.mockRestore();
+        publishSpy.mockRestore();
+        await withinDeadline(Promise.allSettled([committing.A, committing.B, ...(after ? [after] : [])])).catch(() => {});
+      }
+    },
+  );
+
   it.each(["before publication", "after publication", "during proof lookup", "before the refresh reply"] as const)(
     "inherits a declared runtime proof after reconnecting during registration (%s)", async (timing) => {
       const owner = client();
