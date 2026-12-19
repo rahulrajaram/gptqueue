@@ -720,7 +720,9 @@ export class RedisClient {
         if (!recovery.ok) throw new Error(recovery.error.message);
         // FIX5: the old name's DLQ, including any task that recovery just
         // quarantined, moves with the mailbox so the new name can requeue it.
-        await this.mailbox.migrateMessages(oldName!, name, CLAIM_KEYS.index(oldName!), DLQ_PROVISIONAL.DLQ_MAX_LENGTH);
+        // Fenced atomically on the old name's retirement: one that landed after
+        // the prologue's check moves nothing and rolls this rename back.
+        await this.mailbox.migrateMessages(oldName!, name, CLAIM_KEYS.index(oldName!), DLQ_PROVISIONAL.DLQ_MAX_LENGTH, true);
       } catch (error) {
         // The transfer is all-or-nothing: every message is still under the
         // old name. Roll the new session back so the visible state is
@@ -754,12 +756,23 @@ export class RedisClient {
       // R4a: migration committed; notification failure cannot roll it back.
       await tryNotifyDeadLetters(this.redis, name);
 
-      // Messages are safe under the new name; retire the old identity.
+      // Messages are safe under the new name; retire the old identity. Each
+      // step is fenced atomically on exact retirement (closeSession keeps a
+      // retired name's record and membership), so a retirement landing at any
+      // point keeps every record its undo snapshot covers.
       await this.sessionStore.closeSession(oldSessionId!).catch(() => {});
-      await this.redis.hdel(SESSION_KEYS.registry, oldName!).catch(() => {});
-      await this.redis
-        .del(SESSION_KEYS.mailboxMeta(oldName!), SESSION_KEYS.heartbeat(oldName!))
-        .catch(() => {});
+      await this.redis.eval(
+        "if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end\n" +
+          "redis.call('HDEL', KEYS[1], ARGV[1])\n" +
+          "redis.call('DEL', KEYS[2], KEYS[3])\n" +
+          "return 1",
+        4,
+        SESSION_KEYS.registry,
+        SESSION_KEYS.mailboxMeta(oldName!),
+        SESSION_KEYS.heartbeat(oldName!),
+        SESSION_KEYS.retired(oldName!),
+        oldName!
+      ).catch(() => {});
     }
 
     // A registration this connection owned BEFORE this call must not be dropped

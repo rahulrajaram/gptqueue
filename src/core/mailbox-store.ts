@@ -580,23 +580,35 @@ export class MailboxStore {
    * transfer is refused while that index holds any claim; callers recover
    * expired claims first. With `deadLetterBound`, the source's dead-letter
    * queue moves too, in the same step, to the head of the destination's,
-   * which is then trimmed to that bound (FIX5).
+   * which is then trimmed to that bound (FIX5). With `fenceRetiredSource`,
+   * the transfer is refused atomically (AGENT_NAME_RETIRED, nothing moved)
+   * while the source name is explicitly retired.
    */
   async migrateMessages(
     fromAgent: string,
     toAgent: string,
     sourceClaimsIndex?: string,
-    deadLetterBound?: number
+    deadLetterBound?: number,
+    fenceRetiredSource = false
   ): Promise<number> {
     const keys = [SESSION_KEYS.queue(fromAgent), SESSION_KEYS.queue(toAgent)];
     if (sourceClaimsIndex) keys.push(sourceClaimsIndex);
-    const args: number[] = [];
+    const args: string[] = [];
     if (deadLetterBound !== undefined) {
       keys.push(DLQ_KEYS.list(fromAgent), DLQ_KEYS.list(toAgent));
-      args.push(deadLetterBound);
+      args.push(String(deadLetterBound));
+    }
+    if (fenceRetiredSource) {
+      keys.push(SESSION_KEYS.retired(fromAgent));
+      args[0] ??= "";
+      args.push("retired_fence");
     }
     const raw = await this.redis.eval(this.migrateMessagesScript, keys.length, ...keys, ...args);
     const count = typeof raw === "number" ? raw : parseInt(String(raw), 10);
+    if (count === -2) {
+      throw new GptQueueError("AGENT_NAME_RETIRED",
+        `Agent name '${fromAgent}' is explicitly retired; its mailbox was not moved.`, { name: fromAgent });
+    }
     if (count === -1) {
       throw new Error(
         `cannot move '${fromAgent}' to '${toAgent}' while it has unexpired claimed tasks; acknowledge them, or wait for their claims to expire, first`

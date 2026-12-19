@@ -163,6 +163,83 @@ describe("a retired name cannot be resumed", () => {
     expect(await undoExactRetirement(redis, plan)).toBe("restored");
   });
 
+  it("a stalled holder cannot re-register its retired name (same-name control)", async () => {
+    const name = `retired-same-${Date.now()}`;
+    const holder = client();
+    const { sid, plan } = await stalledThenRetired(holder, name);
+    const before = await liveness(name, sid);
+    await expect(holder.register("both", name)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await undoExactRetirement(redis, plan)).toBe("restored");
+  });
+
+  /** Retire `name` exactly, now; returns the applied plan. */
+  const retireNow = async (name: string): Promise<ExactRetirementPlan> => {
+    const plan = (await planExactRetirement(redis, name))!;
+    const ready = await preflightExactRetirement(redis, plan);
+    expect(ready).toMatch(/^ready:/u);
+    const readyPlan = { ...plan, state: ready.slice(6) };
+    expect(await applyExactRetirement(redis, readyPlan)).toBe("applied");
+    return readyPlan;
+  };
+
+  /** A holder of `name` whose liveness lapsed, so the name is retirable mid-rename. */
+  const lapsedHolder = async (name: string) => {
+    const holder = client();
+    const { session_id: sid } = await holder.register("both", name);
+    holder.stopBackgroundRefresh();
+    await settle();
+    await redis.del(SESSION_KEYS.lease(sid), SESSION_KEYS.heartbeat(name));
+    return { holder, sid, store: holder["sessionStore"] };
+  };
+
+  it("a retirement between the rename check and the migration refuses the rename and preserves undo", async () => {
+    const name = `retired-mid-rename-${Date.now()}`;
+    const { holder, sid, store } = await lapsedHolder(name);
+    const live = store.liveSessionsExcept.bind(store);
+    let plan: ExactRetirementPlan | undefined;
+    let before: Awaited<ReturnType<typeof liveness>> | undefined;
+    let meta: Buffer | null = null;
+    store.liveSessionsExcept = async (...args) => {
+      plan = await retireNow(name);
+      before = await liveness(name, sid);
+      meta = await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name));
+      return live(...args);
+    };
+    await expect(holder.register("both", `${name}-new`)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED", details: { name } });
+    expect(await redis.hexists(SESSION_KEYS.registry, `${name}-new`)).toBe(0);
+    expect(await redis.scard(SESSION_KEYS.agentSessions(`${name}-new`))).toBe(0);
+    await settle();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name))).toEqual(meta);
+    expect(await undoExactRetirement(redis, plan!)).toBe("restored");
+  });
+
+  it("a retirement between the migration and the old-name cleanup keeps every snapshot record", async () => {
+    const name = `retired-cleanup-${Date.now()}`;
+    const { holder, sid, store } = await lapsedHolder(name);
+    const close = store.closeSession.bind(store);
+    let plan: ExactRetirementPlan | undefined;
+    let before: Awaited<ReturnType<typeof liveness>> | undefined;
+    let meta: Buffer | null = null;
+    store.closeSession = async (target) => {
+      if (target === sid && plan === undefined) {
+        plan = await retireNow(name);
+        before = await liveness(name, sid);
+        meta = await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name));
+      }
+      return close(target);
+    };
+    // The mailbox already moved, so the rename itself completes.
+    await expect(holder.register("both", `${name}-new`)).resolves.toMatchObject({ name: `${name}-new` });
+    expect(plan).toBeDefined();
+    expect(await liveness(name, sid)).toEqual(before);
+    expect(meta).not.toBeNull();
+    expect(await redis.dumpBuffer(SESSION_KEYS.mailboxMeta(name))).toEqual(meta);
+    expect(await undoExactRetirement(redis, plan!)).toBe("restored");
+    expect(await redis.hget(SESSION_KEYS.session(sid), "agent_name")).toBe(name);
+  });
+
   it("refuses a registered-shell runtime binding, and a lapsed one is not re-acquired", async () => {
     const { name, sid, plan } = await retiredName("binding");
     const before = await liveness(name, sid);
