@@ -20,8 +20,10 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
+import { bindSession } from "../src/mcp-server/tools/session-binding.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { SessionStore } from "../src/core/session-store.js";
+import { MailboxStore } from "../src/core/mailbox-store.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
 import { continuityRecord } from "../src/core/runtime-continuity.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
@@ -38,8 +40,8 @@ afterEach(async () => {
 });
 
 const clients: RedisClient[] = [];
-function client(): RedisClient {
-  const c = new RedisClient(null, TEST_REDIS_URL);
+function client(options?: { readonly backgroundRefresh?: boolean }): RedisClient {
+  const c = new RedisClient(null, TEST_REDIS_URL, options);
   clients.push(c);
   return c;
 }
@@ -52,6 +54,51 @@ const heartbeatAlive = async (name: string) => (await redis.exists(SESSION_KEYS.
 const sessionExists = async (id: string) => (await redis.exists(SESSION_KEYS.session(id))) === 1;
 const mailboxExists = async (name: string) =>
   (await redis.exists(SESSION_KEYS.mailboxMeta(name))) === 1 || (await redis.exists(SESSION_KEYS.queue(name))) === 1;
+
+async function withinDeadline<T>(pending: Promise<T>): Promise<T> {
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error("Session fixture exceeded its deadline")), 3_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(watchdog);
+  }
+}
+
+function pauseOnce() {
+  let signal!: () => void;
+  let release!: () => void;
+  const reached = new Promise<void>((resolve) => { signal = resolve; });
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  return {
+    pause: () => { signal(); return gate; },
+    release,
+    waitFor: (pending: Promise<unknown>) => withinDeadline(Promise.race([
+      reached,
+      pending.then(() => { throw new Error("Operation finished before reaching the fixture gate"); }),
+    ])),
+  };
+}
+
+function pauseRuntimeProof(reader: RedisClient, gates: ReadonlyMap<string, ReturnType<typeof pauseOnce>>) {
+  const connection = reader.adapterConnection;
+  const get = connection.get.bind(connection);
+  const seen = new Set<string>();
+  return vi.spyOn(connection, "get").mockImplementation(async (key) => {
+    const value = await get(key);
+    if (typeof key !== "string") return value;
+    const gate = gates.get(key);
+    if (gate && !seen.has(key)) {
+      seen.add(key);
+      await gate.pause();
+    }
+    return value;
+  });
+}
 
 describe("session cleanup ownership", () => {
   it("OWNED: a registration this connection created is reported owned and is released on teardown", async () => {
@@ -87,6 +134,160 @@ describe("session cleanup ownership", () => {
     // The real owner can still close its own registration.
     expect(await holder.releaseOwnedRegistration()).toBe("borrow-a");
     expect(await heartbeatAlive("borrow-a")).toBe(false);
+  });
+
+  it("commits a rename after reconnecting to its source before mailbox migration", async () => {
+    const owner = client();
+    const original = await owner.register("both", "rename-source");
+    const observer = vi.fn();
+    owner.onIdentityChange(observer);
+
+    let signalMigrationStarted!: () => void;
+    let releaseMigration!: () => void;
+    const migrationStarted = new Promise<void>((resolve) => { signalMigrationStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseMigration = resolve; });
+    const migrateMessages = MailboxStore.prototype.migrateMessages;
+    const migration = vi.spyOn(MailboxStore.prototype, "migrateMessages").mockImplementationOnce(
+      async function (this: MailboxStore, ...args) {
+        signalMigrationStarted();
+        await gate;
+        return migrateMessages.apply(this, args);
+      },
+    );
+
+    const renaming = owner.register("both", "rename-target");
+    try {
+      await Promise.race([
+        migrationStarted,
+        renaming.then(() => { throw new Error("Rename finished before the gated migration"); }),
+      ]);
+      expect(await owner.reconnectSession(original.session_id)).toBe(original.name);
+      expect(observer).toHaveBeenLastCalledWith(original.name, original.session_id);
+      releaseMigration();
+
+      const renamed = await renaming;
+      expect(renamed.name).toBe("rename-target");
+      expect(owner.agentName).toBe(renamed.name);
+      expect(owner.sessionId).toBe(renamed.session_id);
+      expect(owner.ownsRegistration).toBe(true);
+      expect(observer).toHaveBeenLastCalledWith(renamed.name, renamed.session_id);
+      expect(await sessionExists(original.session_id)).toBe(false);
+      expect(await sessionExists(renamed.session_id)).toBe(true);
+    } finally {
+      releaseMigration();
+      await renaming.catch(() => {});
+      migration.mockRestore();
+    }
+  });
+
+  it("keeps the reconnected heartbeat live when a paused rename fails", async () => {
+    const owner = client();
+    const original = await owner.register("both", "rename-source");
+    const target = await client().register("both", "rename-target");
+    const gate = pauseOnce();
+    const liveSessionsExcept = owner.sessions.liveSessionsExcept.bind(owner.sessions);
+    const coHolders = vi.spyOn(owner.sessions, "liveSessionsExcept").mockImplementationOnce(async (...args) => {
+      const holders = await liveSessionsExcept(...args);
+      await gate.pause();
+      return holders;
+    });
+    const intervals = vi.spyOn(globalThis, "setInterval");
+    const clear = vi.spyOn(globalThis, "clearInterval");
+
+    const renaming = owner.register("both", target.name);
+    try {
+      await gate.waitFor(renaming);
+      await withinDeadline(owner.reconnectSession(original.session_id));
+      const timer = owner["heartbeatTimer"];
+      const heartbeat = intervals.mock.results.findIndex(({ value }) => value === timer);
+      expect(heartbeat).toBeGreaterThanOrEqual(0);
+      gate.release();
+
+      await expect(withinDeadline(renaming)).rejects.toMatchObject({ code: "AGENT_NAME_HELD" });
+      expect(clear).not.toHaveBeenCalledWith(timer);
+      await withinDeadline(redis.del(SESSION_KEYS.heartbeat(original.name)));
+      const tick = intervals.mock.calls[heartbeat]![0] as () => Promise<void>;
+      await withinDeadline(tick());
+      expect(await withinDeadline(heartbeatAlive(original.name))).toBe(true);
+    } finally {
+      gate.release();
+      try {
+        await withinDeadline(renaming.catch(() => {}));
+      } finally {
+        clear.mockRestore();
+        intervals.mockRestore();
+        coHolders.mockRestore();
+      }
+    }
+  });
+
+  it("restores a paused heartbeat after reconnecting without background refresh and failing the rename", async () => {
+    const owner = client({ backgroundRefresh: false });
+    const original = await owner.register("both", "rename-source");
+    const target = await client().register("both", "rename-target");
+    const gate = pauseOnce();
+    const createSession = owner.sessions.createSession.bind(owner.sessions);
+    const creation = vi.spyOn(owner.sessions, "createSession").mockImplementationOnce(async (...args) => {
+      await gate.pause();
+      return createSession(...args);
+    });
+    const intervals = vi.spyOn(globalThis, "setInterval");
+
+    const renaming = owner.register("both", target.name, undefined, undefined, { shared: false });
+    try {
+      await gate.waitFor(renaming);
+      expect(owner["heartbeatTimer"]).toBeNull();
+      expect(await withinDeadline(owner.reconnectSession(original.session_id))).toBe(original.name);
+      expect(owner["heartbeatTimer"]).toBeNull();
+      gate.release();
+
+      await expect(withinDeadline(renaming)).rejects.toMatchObject({ code: "AGENT_NAME_HELD" });
+      const heartbeat = intervals.mock.results.findIndex(({ value }) => value === owner["heartbeatTimer"]);
+      expect(heartbeat).toBeGreaterThanOrEqual(0);
+      await withinDeadline(redis.del(SESSION_KEYS.heartbeat(original.name)));
+      const tick = intervals.mock.calls[heartbeat]![0] as () => Promise<void>;
+      await withinDeadline(tick());
+      expect(await withinDeadline(heartbeatAlive(original.name))).toBe(true);
+    } finally {
+      gate.release();
+      try {
+        await withinDeadline(renaming.catch(() => {}));
+      } finally {
+        intervals.mockRestore();
+        creation.mockRestore();
+      }
+    }
+  });
+
+  it("shares the reads and publication for simultaneous reconnects to the same session", async () => {
+    const session = await withinDeadline(client().register("both", "simultaneous-resume"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const gate = pauseOnce();
+    const getSession = borrower.sessions.getSession.bind(borrower.sessions);
+    const sessionRead = vi.spyOn(borrower.sessions, "getSession").mockImplementationOnce(async (id) => {
+      await gate.pause();
+      return getSession(id);
+    });
+    const retirementRead = vi.spyOn(borrower.sessions, "isRetired");
+
+    const first = borrower.reconnectSession(session.session_id);
+    const second = borrower.reconnectSession(session.session_id);
+    const both = Promise.all([first, second]);
+    try {
+      await gate.waitFor(both);
+      gate.release();
+      await expect(withinDeadline(both)).resolves.toEqual([session.name, session.name]);
+      expect(sessionRead.mock.calls).toEqual([[session.session_id]]);
+      expect(retirementRead.mock.calls).toEqual([[session.name]]);
+      expect(observer.mock.calls).toEqual([[session.name, session.session_id]]);
+    } finally {
+      gate.release();
+      await withinDeadline(Promise.allSettled([first, second])).catch(() => {});
+      sessionRead.mockRestore();
+      retirementRead.mockRestore();
+    }
   });
 
   it.each([
@@ -267,6 +468,559 @@ describe("session cleanup ownership", () => {
       read.mockRestore();
     }
   });
+
+  it("finishes registration refresh and notification after a concurrent reconnect is refused", async () => {
+    const candidate = await client().register("both", "refused-during-register");
+    const owner = client();
+    const observer = vi.fn();
+    owner.onIdentityChange(observer);
+    const mailboxGate = pauseOnce();
+    const proofGate = pauseOnce();
+    const ensureMailbox = MailboxStore.prototype.ensureMailbox;
+    const mailbox = vi.spyOn(MailboxStore.prototype, "ensureMailbox").mockImplementationOnce(
+      async function (this: MailboxStore, ...args) {
+        await mailboxGate.pause();
+        return ensureMailbox.apply(this, args);
+      },
+    );
+    const proof = pauseRuntimeProof(owner, new Map([[SESSION_KEYS.runtimeProof(candidate.name), proofGate]]));
+    const lease = vi.spyOn(owner.sessions, "startLeaseRefresh");
+    const intervals = vi.spyOn(globalThis, "setInterval");
+
+    const registering = owner.register("both", "registration-in-progress");
+    try {
+      await mailboxGate.waitFor(registering);
+      const reconnecting = owner.reconnectSession(candidate.session_id);
+      await proofGate.waitFor(reconnecting);
+      await redis.set(SESSION_KEYS.retired(candidate.name), "1");
+      proofGate.release();
+      await expect(withinDeadline(reconnecting)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+      mailboxGate.release();
+
+      const { name, session_id } = await withinDeadline(registering);
+      expect(owner.agentName).toBe(name);
+      expect(owner.sessionId).toBe(session_id);
+      expect(owner.ownsRegistration).toBe(true);
+      expect(lease).toHaveBeenCalledWith(session_id);
+      expect(observer.mock.calls).toEqual([[name, session_id]]);
+      const heartbeatTimer = (owner as unknown as { heartbeatTimer: unknown }).heartbeatTimer;
+      const heartbeat = intervals.mock.results.findIndex(({ value }) => value === heartbeatTimer);
+      expect(heartbeat).toBeGreaterThanOrEqual(0);
+      await owner.adapterConnection.ping();
+      await redis.del(SESSION_KEYS.heartbeat(name));
+      const tick = intervals.mock.calls[heartbeat]![0] as () => Promise<void>;
+      await tick();
+      expect(await heartbeatAlive(name)).toBe(true);
+    } finally {
+      proofGate.release();
+      mailboxGate.release();
+      intervals.mockRestore();
+      lease.mockRestore();
+      proof.mockRestore();
+      mailbox.mockRestore();
+    }
+  });
+
+  it("starts both registration timers after a same-session reconnect with background refresh disabled", async () => {
+    const owner = client({ backgroundRefresh: false });
+    const gate = pauseOnce();
+    const mailbox = owner["mailbox"];
+    const ensureMailbox = mailbox.ensureMailbox.bind(mailbox);
+    const paused = vi.spyOn(mailbox, "ensureMailbox").mockImplementationOnce(async (name) => {
+      await gate.pause();
+      return ensureMailbox(name);
+    });
+    const registering = owner.register("both", "registration-timers");
+    let reconnecting: Promise<string> | undefined;
+    try {
+      await gate.waitFor(registering);
+      const sessionId = owner.sessionId!;
+      reconnecting = owner.reconnectSession(sessionId);
+      await expect(withinDeadline(reconnecting)).resolves.toBe("registration-timers");
+      expect(owner.sessions).toHaveProperty("refreshTimer", null);
+      expect(owner).toHaveProperty("heartbeatTimer", null);
+      gate.release();
+      await expect(withinDeadline(registering)).resolves.toEqual({ name: "registration-timers", session_id: sessionId });
+      expect(owner.sessions).toHaveProperty("refreshSessionId", sessionId);
+      expect(owner.sessions).toHaveProperty("refreshTimer", expect.anything());
+      expect(owner).toHaveProperty("heartbeatTimer", expect.anything());
+    } finally {
+      gate.release();
+      await withinDeadline(Promise.allSettled([registering, reconnecting])).catch(() => {});
+      paused.mockRestore();
+    }
+  });
+
+  it.each(["A", "B"] as const)("keeps the new runtime proof when runtime %s replies first", async (first) => {
+    const owner = client();
+    const name = "runtime-replacement";
+    const identity = (runtimeId: string) => ({ client: "opencode", runtimeId, workingDirectory: "/test" });
+    const register = (runtimeId: string) => owner.register("both", name, undefined, undefined, {
+      runtimeIdentity: { identity: identity(runtimeId), source: "registration" },
+    });
+    const original = await withinDeadline(register("A"));
+    owner.stopBackgroundRefresh();
+    const publication = pauseOnce();
+    const publish = owner.sessions.publishRegistration.bind(owner.sessions);
+    const paused = vi.spyOn(owner.sessions, "publishRegistration").mockImplementationOnce(async (...args) => {
+      await publication.pause();
+      return publish(...args);
+    });
+    const mappings = { A: continuityRecord(identity("A"), name), B: continuityRecord(identity("B"), name) };
+    const gates = { A: pauseOnce(), B: pauseOnce() };
+    const connection = owner.adapterConnection;
+    const evaluate = connection.eval.bind(connection);
+    const replies = vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+      // Complete each Redis write before withholding its reply from the client.
+      const reply = await evaluate(...args);
+      const runtime = args[2] === mappings.A.key ? "A" : args[2] === mappings.B.key ? "B" : undefined;
+      if (runtime && args[7] === SESSION_KEYS.runtimeProof(name)) {
+        expect(reply).toBe(1);
+        await gates[runtime].pause();
+      }
+      return reply;
+    });
+    const registering = register("B");
+    let reconnecting: Promise<string> | undefined;
+    try {
+      await publication.waitFor(registering);
+      const sessionId = owner.sessionId!;
+      expect(sessionId).not.toBe(original.session_id);
+      reconnecting = owner.reconnectSession(sessionId);
+      await gates.A.waitFor(reconnecting);
+      publication.release();
+      await gates.B.waitFor(registering);
+      gates[first].release();
+      await withinDeadline<unknown>(first === "A" ? reconnecting : registering);
+      gates[first === "A" ? "B" : "A"].release();
+      await expect(withinDeadline(reconnecting)).resolves.toBe(name);
+      await expect(withinDeadline(registering)).resolves.toEqual({ name, session_id: sessionId });
+      expect(owner).toHaveProperty("verifiedRuntimeMapping", { agent: name, ...mappings.B });
+    } finally {
+      publication.release();
+      gates.A.release();
+      gates.B.release();
+      await withinDeadline(Promise.allSettled([registering, reconnecting])).catch(() => {});
+      replies.mockRestore();
+      paused.mockRestore();
+    }
+  });
+
+  it.each([
+    ["A then B", "A then B"],
+    ["A then B", "B then A"],
+    ["B then A", "A then B"],
+    ["B then A", "B then A"],
+  ] as const)(
+    "keeps runtime identity aligned with the held registration when commits run %s and publications %s",
+    async (commitOrder, publishOrder) => {
+      const owner = client();
+      const nameA = "runtime-order-a";
+      const nameB = "runtime-order-b";
+      const identityA = { client: "opencode", runtimeId: "runtime-order-A", workingDirectory: "/test" };
+      const identityB = { client: "opencode", runtimeId: "runtime-order-B", workingDirectory: "/test" };
+      const gates = { A: { create: pauseOnce(), publish: pauseOnce() }, B: { create: pauseOnce(), publish: pauseOnce() } };
+      const create = owner.sessions.createSession.bind(owner.sessions);
+      const createSpy = vi.spyOn(owner.sessions, "createSession").mockImplementation(async (name, ...rest) => {
+        await gates[name === nameA ? "A" : "B"].create.pause();
+        return create(name, ...rest);
+      });
+      const publish = owner.sessions.publishRegistration.bind(owner.sessions);
+      const publishSpy = vi.spyOn(owner.sessions, "publishRegistration").mockImplementation(async (name, ...rest) => {
+        await gates[name === nameA ? "A" : "B"].publish.pause();
+        return publish(name, ...rest);
+      });
+      const committing = {
+        A: owner.register("both", nameA, undefined, undefined, {
+          runtimeIdentity: { identity: identityA, source: "registration" },
+        }),
+        B: owner.register("both", nameB, undefined, undefined, {
+          runtimeIdentity: { identity: identityB, source: "registration" },
+        }),
+      };
+      let after: Promise<{ name: string; session_id: string }> | undefined;
+      try {
+        await gates.A.create.waitFor(committing.A);
+        await gates.B.create.waitFor(committing.B);
+        const firstCommit = commitOrder === "A then B" ? "A" as const : "B" as const;
+        const secondCommit = firstCommit === "A" ? "B" as const : "A" as const;
+        gates[firstCommit].create.release();
+        await gates[firstCommit].publish.waitFor(committing[firstCommit]);
+        gates[secondCommit].create.release();
+        await gates[secondCommit].publish.waitFor(committing[secondCommit]);
+
+        const firstPublish = publishOrder === "A then B" ? "A" as const : "B" as const;
+        const secondPublish = firstPublish === "A" ? "B" as const : "A" as const;
+        gates[firstPublish].publish.release();
+        await withinDeadline(committing[firstPublish]);
+        gates[secondPublish].publish.release();
+        const [resultA, resultB] = await withinDeadline(Promise.all([committing.A, committing.B]));
+
+        const results = { A: resultA, B: resultB };
+        const heldName = secondCommit === "A" ? nameA : nameB;
+        const heldIdentity = secondCommit === "A" ? identityA : identityB;
+        expect(owner.agentName).toBe(heldName);
+        expect(owner.sessionId).toBe(results[secondCommit].session_id);
+        expect(owner.ownsRegistration).toBe(true);
+        for (const label of ["A", "B"] as const) {
+          const name = label === "A" ? nameA : nameB;
+          const identity = label === "A" ? identityA : identityB;
+          const proof = JSON.parse((await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(name)))) ?? "null");
+          expect(proof).toMatchObject({
+            ...continuityRecord(identity, name),
+            registration: await withinDeadline(redis.hget(SESSION_KEYS.registry, name)),
+          });
+        }
+        after = owner.register("both", "runtime-order-after");
+        const afterRegistration = await withinDeadline(after);
+        const afterProof = JSON.parse(
+          (await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(afterRegistration.name)))) ?? "null",
+        );
+        expect(afterProof).toMatchObject(continuityRecord(heldIdentity, afterRegistration.name));
+      } finally {
+        gates.A.create.release();
+        gates.B.create.release();
+        gates.A.publish.release();
+        gates.B.publish.release();
+        createSpy.mockRestore();
+        publishSpy.mockRestore();
+        await withinDeadline(Promise.allSettled([committing.A, committing.B, ...(after ? [after] : [])])).catch(() => {});
+      }
+    },
+  );
+
+  it.each(["before publication", "after publication", "during proof lookup", "before the refresh reply"] as const)(
+    "inherits a declared runtime proof after reconnecting during registration (%s)", async (timing) => {
+      const owner = client();
+      const identity = { client: "opencode", runtimeId: "register-reconnect", workingDirectory: "/test" };
+      const registeredName = "runtime-before-reconnect";
+      const gate = pauseOnce();
+      const mailbox = owner["mailbox"];
+      const ensureMailbox = mailbox.ensureMailbox.bind(mailbox);
+      const publishRegistration = owner.sessions.publishRegistration.bind(owner.sessions);
+      const paused = timing === "after publication"
+        ? vi.spyOn(mailbox, "ensureMailbox").mockImplementationOnce(async (name) => {
+          await gate.pause();
+          return ensureMailbox(name);
+        })
+        : vi.spyOn(owner.sessions, "publishRegistration").mockImplementationOnce(async (...args) => {
+          await gate.pause();
+          return publishRegistration(...args);
+        });
+      const proofGate = pauseOnce();
+      const delayRefresh = timing === "before the refresh reply";
+      const proofRead = timing === "during proof lookup" || delayRefresh
+        ? pauseRuntimeProof(owner, new Map([[SESSION_KEYS.runtimeProof(registeredName), proofGate]]))
+        : undefined;
+      const refreshGate = pauseOnce();
+      const connection = owner.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const runtimeMapping = continuityRecord(identity, registeredName);
+      const refreshReply = delayRefresh
+        ? vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+          const reply = await evalScript(...args);
+          if (args[2] === runtimeMapping.key) {
+            expect(reply).toBe(1);
+            await refreshGate.pause();
+          }
+          return reply;
+        })
+        : undefined;
+      const registering = owner.register("both", registeredName, undefined, undefined, {
+        runtimeIdentity: { identity, source: "registration" },
+      });
+      let reconnecting: Promise<string> | undefined;
+      try {
+        await gate.waitFor(registering);
+        const sessionId = owner.sessionId!;
+        reconnecting = owner.reconnectSession(sessionId);
+        if (proofRead) {
+          await proofGate.waitFor(reconnecting);
+          if (delayRefresh) expect(await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(registeredName)))).toBeNull();
+        } else {
+          await expect(withinDeadline(reconnecting)).resolves.toBe(registeredName);
+          expect(owner.ownsRegistration).toBe(false);
+        }
+        gate.release();
+        if (delayRefresh) {
+          await refreshGate.waitFor(registering);
+          proofGate.release();
+          await expect(withinDeadline(reconnecting)).resolves.toBe(registeredName);
+          expect(owner).toHaveProperty("verifiedRuntimeMapping", null);
+          refreshGate.release();
+        }
+        await expect(withinDeadline(registering)).resolves.toEqual({ name: registeredName, session_id: sessionId });
+        proofGate.release();
+        await expect(withinDeadline(reconnecting)).resolves.toBe(registeredName);
+        expect(owner.ownsRegistration).toBe(false);
+        expect(owner).toHaveProperty("verifiedRuntimeMapping", { agent: registeredName, ...runtimeMapping });
+
+        const { name } = await withinDeadline(owner.register("both", "runtime-after-reconnect"));
+        const proof = await withinDeadline(redis.get(SESSION_KEYS.runtimeProof(name)));
+        expect(JSON.parse(proof ?? "null")).toMatchObject(continuityRecord(identity, name));
+      } finally {
+        gate.release();
+        proofGate.release();
+        refreshGate.release();
+        await withinDeadline(Promise.allSettled([registering, reconnecting])).catch(() => {});
+        refreshReply?.mockRestore();
+        proofRead?.mockRestore();
+        paused.mockRestore();
+      }
+    },
+  );
+
+  it("does not restart refresh or notify when reconnect validation succeeds after shutdown", async () => {
+    const { session_id } = await withinDeadline(client().register("both", "shutdown-during-reconnect"));
+    const borrower = client({ backgroundRefresh: true });
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const gate = pauseOnce();
+    const connection = borrower.adapterConnection;
+    const evalScript = connection.eval.bind(connection);
+    const paused = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+      const reply = await evalScript(...args);
+      expect(reply).toBe(1);
+      await gate.pause();
+      return reply;
+    });
+    const reconnecting = borrower.reconnectSession(session_id);
+    const settled = reconnecting.catch(() => {});
+    try {
+      await gate.waitFor(reconnecting);
+      await withinDeadline(borrower.shutdown(500));
+      gate.release();
+      await withinDeadline(settled);
+      expect(borrower).toHaveProperty("heartbeatTimer", null);
+      expect(borrower.sessions).toHaveProperty("refreshTimer", null);
+      expect(observer).not.toHaveBeenCalled();
+    } finally {
+      gate.release();
+      await withinDeadline(settled).catch(() => {});
+      paused.mockRestore();
+      borrower.forceDisconnect();
+    }
+  });
+
+  it("refuses to reconnect to the held session after its name membership is removed", async () => {
+    const owner = client();
+    const refresh = vi.spyOn(owner.sessions, "refreshLease");
+    try {
+      const { name, session_id } = await owner.register("both", "missing-membership");
+      owner.sessions.stopLeaseRefresh();
+      await refresh.mock.results[0]!.value;
+      expect(await redis.srem(SESSION_KEYS.agentSessions(name), session_id)).toBe(1);
+      expect(await redis.hget(SESSION_KEYS.session(session_id), "agent_name")).toBe(name);
+      expect(await redis.sismember(SESSION_KEYS.agentSessions(name), session_id)).toBe(0);
+
+      await expect(withinDeadline(owner.reconnectSession(session_id))).rejects.toMatchObject({
+        code: "SESSION_UNAVAILABLE",
+      });
+    } finally {
+      refresh.mockRestore();
+    }
+  });
+
+  it("binds an explicit session while another reconnect is paused at continuity lookup", async () => {
+    const owner = client({ backgroundRefresh: false });
+    const a = await owner.register("both", "bind-a");
+    const b = await client({ backgroundRefresh: false }).register("both", "bind-b");
+    const gate = pauseOnce();
+    const proof = pauseRuntimeProof(owner, new Map([[SESSION_KEYS.runtimeProof(b.name), gate]]));
+    const reconnecting = owner.reconnectSession(b.session_id);
+    try {
+      await gate.waitFor(reconnecting);
+      expect(await withinDeadline(bindSession(owner, a.session_id))).toEqual({
+        agent: a.name,
+        sessionId: a.session_id,
+      });
+      gate.release();
+      await expect(withinDeadline(reconnecting)).resolves.toBe(b.name);
+    } finally {
+      gate.release();
+      proof.mockRestore();
+      await withinDeadline(reconnecting).catch(() => {});
+    }
+  });
+
+  it.each([
+    ["closeCurrentSession", "same"],
+    ["closeCurrentSession", "different"],
+    ["unregister", "same"],
+    ["unregister", "different"],
+  ] as const)("%s preserves only a different session reconnected before deletion (%s session)", async (end, target) => {
+    const holder = client({ backgroundRefresh: false });
+    const original = await holder.register("both", "ending-a");
+    const sameSession = target === "same";
+    const resumed = sameSession
+      ? original
+      : await client({ backgroundRefresh: false }).register("both", "ending-b");
+    const reader = client();
+    await withinDeadline(reader.reconnectSession(original.session_id));
+
+    // Pause before close removes membership or unregister deletes the record.
+    const gate = pauseOnce();
+    const connection = reader.adapterConnection;
+    const evalScript = connection.eval.bind(connection);
+    const deletionKey = end === "unregister"
+      ? SESSION_KEYS.session(original.session_id)
+      : SESSION_KEYS.agentSessions(original.name);
+    const deletion = vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+      if (args[1] === (end === "unregister" ? 13 : 3) && args[2] === deletionKey) await gate.pause();
+      return evalScript(...args);
+    });
+    const ending = reader[end]();
+    try {
+      await gate.waitFor(ending);
+      await expect(withinDeadline(reader.reconnectSession(resumed.session_id))).resolves.toBe(resumed.name);
+      const heartbeatTimer = reader["heartbeatTimer"];
+      const leaseTimer = reader.sessions["refreshTimer"];
+      expect(heartbeatTimer).toBeTruthy();
+      expect(leaseTimer).toBeTruthy();
+
+      gate.release();
+      await expect(withinDeadline<string | void>(ending)).resolves.toBe(end === "unregister" ? undefined : original.name);
+      expect(await withinDeadline(sessionExists(original.session_id))).toBe(false);
+      expect(reader.agentName).toBe(sameSession ? null : resumed.name);
+      expect(reader.sessionId).toBe(sameSession ? null : resumed.session_id);
+      expect(reader["heartbeatTimer"]).toBe(sameSession ? null : heartbeatTimer);
+      expect(reader.sessions["refreshTimer"]).toBe(sameSession ? null : leaseTimer);
+      if (!sameSession) expect(await withinDeadline(sessionExists(resumed.session_id))).toBe(true);
+    } finally {
+      gate.release();
+      deletion.mockRestore();
+      await withinDeadline<string | void>(ending).catch(() => {});
+    }
+  });
+
+  it("preserves the published registration when two overlapping reconnects are refused", async () => {
+    const b = await client().register("both", "overlap-b");
+    const c = await client().register("both", "overlap-c");
+    const owner = client();
+    const a = await owner.register("both", "overlap-a");
+    const observer = vi.fn();
+    owner.onIdentityChange(observer);
+    const bGate = pauseOnce();
+    const cGate = pauseOnce();
+    const proof = pauseRuntimeProof(owner, new Map([
+      [SESSION_KEYS.runtimeProof(b.name), bGate],
+      [SESSION_KEYS.runtimeProof(c.name), cGate],
+    ]));
+    const allowedFailure = { code: expect.stringMatching(/^(AGENT_NAME_RETIRED|SESSION_UNAVAILABLE)$/) };
+
+    const reconnectingB = owner.reconnectSession(b.session_id);
+    try {
+      await bGate.waitFor(reconnectingB);
+      const reconnectingC = owner.reconnectSession(c.session_id);
+      await cGate.waitFor(reconnectingC);
+      await redis.set(SESSION_KEYS.retired(c.name), "1");
+      cGate.release();
+      await expect(withinDeadline(reconnectingC)).rejects.toMatchObject(allowedFailure);
+
+      await redis.set(SESSION_KEYS.retired(b.name), "1");
+      bGate.release();
+      await expect(withinDeadline(reconnectingB)).rejects.toMatchObject(allowedFailure);
+      expect(owner.agentName).toBe(a.name);
+      expect(owner.sessionId).toBe(a.session_id);
+      expect(owner.ownsRegistration).toBe(true);
+      expect(observer).not.toHaveBeenCalled();
+    } finally {
+      cGate.release();
+      bGate.release();
+      proof.mockRestore();
+    }
+  });
+
+  it("rejects a superseded fresh reconnect so the newer valid candidate can publish", async () => {
+    const b = await withinDeadline(client().register("both", "fresh-superseded-b"));
+    const c = await withinDeadline(client().register("both", "fresh-superseded-c"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const bGate = pauseOnce();
+    const cGate = pauseOnce();
+    const proof = pauseRuntimeProof(borrower, new Map([
+      [SESSION_KEYS.runtimeProof(b.name), bGate],
+      [SESSION_KEYS.runtimeProof(c.name), cGate],
+    ]));
+
+    const reconnectingB = borrower.reconnectSession(b.session_id);
+    let reconnectingC: Promise<string> | undefined;
+    try {
+      await bGate.waitFor(reconnectingB);
+      reconnectingC = borrower.reconnectSession(c.session_id);
+      await cGate.waitFor(reconnectingC);
+      // Both sessions remain valid; releasing the superseded B first must not
+      // let it publish ahead of the still-pending newer candidate C.
+      bGate.release();
+      await expect(withinDeadline(reconnectingB)).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+      expect(observer).not.toHaveBeenCalled();
+      cGate.release();
+      await expect(withinDeadline(reconnectingC)).resolves.toBe(c.name);
+      expect(borrower.agentName).toBe(c.name);
+      expect(borrower.sessionId).toBe(c.session_id);
+      expect(borrower.ownsRegistration).toBe(false);
+      expect(observer.mock.calls).toEqual([[c.name, c.session_id]]);
+    } finally {
+      cGate.release();
+      bGate.release();
+      await withinDeadline(Promise.allSettled([reconnectingB, reconnectingC])).catch(() => {});
+      proof.mockRestore();
+    }
+  });
+
+  it("publishes a fresh reconnect after a later candidate fails retirement validation", async () => {
+    const b = await withinDeadline(client().register("both", "fresh-overlap-b"));
+    const c = await withinDeadline(client().register("both", "fresh-overlap-c"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const bGate = pauseOnce();
+    const cGate = pauseOnce();
+    const proof = pauseRuntimeProof(borrower, new Map([
+      [SESSION_KEYS.runtimeProof(b.name), bGate],
+      [SESSION_KEYS.runtimeProof(c.name), cGate],
+    ]));
+
+    const reconnectingB = borrower.reconnectSession(b.session_id);
+    let reconnectingC: Promise<string> | undefined;
+    try {
+      await bGate.waitFor(reconnectingB);
+      reconnectingC = borrower.reconnectSession(c.session_id);
+      await cGate.waitFor(reconnectingC);
+      await withinDeadline(redis.set(SESSION_KEYS.retired(c.name), "1"));
+      cGate.release();
+      await expect(withinDeadline(reconnectingC)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+      bGate.release();
+      await expect(withinDeadline(reconnectingB)).resolves.toBe(b.name);
+      expect(borrower.agentName).toBe(b.name);
+      expect(borrower.sessionId).toBe(b.session_id);
+      expect(borrower.ownsRegistration).toBe(false);
+      expect(observer.mock.calls).toEqual([[b.name, b.session_id]]);
+    } finally {
+      cGate.release();
+      bGate.release();
+      await withinDeadline(Promise.allSettled([reconnectingB, reconnectingC])).catch(() => {});
+      proof.mockRestore();
+    }
+  });
+
+  it.each(["shutdown", "forceDisconnect"] as const)(
+    "publishes a null identity when releasing a borrowed session after %s", async (close) => {
+      const session = await withinDeadline(client().register("both", "release-after-close"));
+      const borrower = client();
+      await withinDeadline(borrower.reconnectSession(session.session_id));
+      const observer = vi.fn();
+      borrower.onIdentityChange(observer);
+
+      await withinDeadline(Promise.resolve(borrower[close]()));
+      await expect(withinDeadline(borrower.releaseOwnedRegistration())).resolves.toBeNull();
+      expect(observer.mock.calls).toEqual([[null, null]]);
+      expect(borrower.agentName).toBeNull();
+      expect(borrower.sessionId).toBeNull();
+      expect(await withinDeadline(sessionExists(session.session_id))).toBe(true);
+    },
+  );
 
   it("OWNED A then BORROWED B: teardown releases A (no leak) and leaves B alone", async () => {
     const holderB = client();
@@ -577,6 +1331,146 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       return fixture;
     }
 
+    it("completes both callers when another client adopts during a joined reconnect", async () => {
+      const owner = client();
+      const reader = client();
+      const { sessionId, adopt } = await borrowProvisional(owner, owner);
+      const proofGate = pauseOnce();
+      const proof = pauseRuntimeProof(reader, new Map([
+        [SESSION_KEYS.runtimeProof("adopt-provisional"), proofGate],
+      ]));
+      const observer = vi.fn();
+      reader.onIdentityChange(observer);
+
+      const reconnecting = reader.reconnectSession(sessionId);
+      try {
+        await proofGate.waitFor(reconnecting);
+        const settled = vi.fn();
+        const ensuring = reader.ensureSession(sessionId);
+        void ensuring.then(settled, settled);
+        // Drain cached Redis reads before adopting while continuity is paused.
+        await reader.adapterConnection.ping();
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+        expect(settled).not.toHaveBeenCalled();
+
+        await adopt();
+        expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+        proofGate.release();
+
+        await expect(withinDeadline(Promise.all([reconnecting, ensuring])))
+          .resolves.toEqual(["adopt-target", undefined]);
+        expect(reader.agentName).toBe("adopt-target");
+        expect(reader.sessionId).toBe(sessionId);
+        expect(reader.ownsRegistration).toBe(false);
+        expect(observer).toHaveBeenCalledWith("adopt-target", sessionId);
+        expect(observer.mock.calls.every(([name]) => name === "adopt-target")).toBe(true);
+      } finally {
+        proofGate.release();
+        proof.mockRestore();
+      }
+    });
+
+    it.each(["before reconnect", "during retirement check", "during continuity", "with refresh disabled"] as const)(
+      "publishes the adopted name after cross-transport adoption %s",
+      async (timing) => {
+        const backgroundRefresh = timing !== "with refresh disabled";
+        const owner = client({ backgroundRefresh });
+        const reader = client({ backgroundRefresh });
+        const { sessionId, adopt } = await borrowProvisional(owner, owner);
+        if (!backgroundRefresh) owner.stopBackgroundRefresh();
+        const observed: (string | null)[] = [];
+        reader.onIdentityChange((name) => observed.push(name));
+        const isRetired = reader.sessions.isRetired.bind(reader.sessions);
+        const connection = reader.adapterConnection;
+        const get = connection.get.bind(connection);
+        const retirement = vi.spyOn(reader.sessions, "isRetired");
+        const proofRead = vi.spyOn(connection, "get");
+        try {
+          if (timing === "before reconnect") await adopt();
+          if (timing === "during retirement check") {
+            retirement.mockImplementationOnce(async (name) => {
+              expect(name).toBe("adopt-provisional");
+              await adopt();
+              expect(await heartbeatAlive("adopt-provisional")).toBe(false);
+              return isRetired(name);
+            });
+          }
+          if (timing === "during continuity" || !backgroundRefresh) {
+            proofRead.mockImplementationOnce(async (key) => {
+              expect(key).toBe(SESSION_KEYS.runtimeProof("adopt-provisional"));
+              await adopt();
+              if (!backgroundRefresh) {
+                owner.stopBackgroundRefresh();
+                await owner.adapterConnection.ping();
+                await redis.del(SESSION_KEYS.heartbeat("adopt-target"), SESSION_KEYS.lease(sessionId));
+              }
+              return get(key);
+            });
+          }
+          expect(await reader.reconnectSession(sessionId)).toBe("adopt-target");
+          expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+          expect(reader.agentName).toBe("adopt-target");
+          expect(reader.ownsRegistration).toBe(false);
+          expect(observed).toEqual(["adopt-target"]);
+          await connection.ping();
+          expect(await heartbeatAlive("adopt-provisional")).toBe(false);
+          if (!backgroundRefresh) {
+            expect(await heartbeatAlive("adopt-target")).toBe(false);
+            expect(await redis.exists(SESSION_KEYS.lease(sessionId))).toBe(0);
+            expect(reader.sessions).toHaveProperty("refreshTimer", null);
+            expect(reader).toHaveProperty("heartbeatTimer", null);
+          }
+        } finally {
+          retirement.mockRestore();
+          proofRead.mockRestore();
+        }
+      },
+    );
+
+    it("renews a current heartbeat and refuses the same tick after cross-transport adoption", async () => {
+      const owner = client();
+      const reader = client();
+      const { sessionId, adopt } = await borrowProvisional(owner, owner);
+      const interval = vi.spyOn(globalThis, "setInterval");
+      let tick: () => unknown;
+      try {
+        expect(await reader.reconnectSession(sessionId)).toBe("adopt-provisional");
+        const heartbeat = interval.mock.results.findIndex(({ value }) =>
+          value === (reader as unknown as { heartbeatTimer: unknown }).heartbeatTimer);
+        expect(heartbeat).toBeGreaterThanOrEqual(0);
+        tick = interval.mock.calls[heartbeat]![0] as () => unknown;
+      } finally {
+        interval.mockRestore();
+      }
+      await redis.del(SESSION_KEYS.heartbeat("adopt-provisional"));
+      await tick();
+      expect(await heartbeatAlive("adopt-provisional")).toBe(true);
+
+      const observed: (string | null)[] = [];
+      reader.onIdentityChange((name) => observed.push(name));
+      const connection = reader.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const cachedRead = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+        const name = "adopt-provisional";
+        expect(args.slice(-3)).toEqual(["", name, sessionId]);
+        await adopt();
+        expect(await heartbeatAlive(name)).toBe(false);
+        await tick();
+        expect(await heartbeatAlive(name)).toBe(false);
+        const result = await evalScript(...args);
+        expect(result).toBe(0);
+        return result;
+      });
+      try {
+        await reader.ensureSession(sessionId);
+        expect(observed).toEqual(["adopt-target"]);
+        expect(reader.agentName).toBe("adopt-target");
+        expect(reader.ownsRegistration).toBe(false);
+      } finally {
+        cachedRead.mockRestore();
+      }
+    });
+
     it("keeps the adopted session lease refreshing when reconnect is paused during continuity", async () => {
       const c = client();
       const { sessionId, adopt } = await prepareProvisional(c, client());
@@ -684,6 +1578,60 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       }
     });
 
+    it("shuts down refresh timers while release waits for a stalled adoption reply", async () => {
+      const c = client();
+      const { sessionId, adopt } = await borrowProvisional(c, c);
+      const heartbeatTimer = c["heartbeatTimer"];
+      const leaseTimer = c.sessions["refreshTimer"];
+      expect(heartbeatTimer).toBeTruthy();
+      expect(leaseTimer).toBeTruthy();
+
+      let signalReply!: () => void;
+      const replyReady = new Promise<void>((resolve) => { signalReply = resolve; });
+      // Redis commits the adoption, but the client never receives the reply.
+      const stalledReply = new Promise<never>(() => {});
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const evalSpy = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+        expect(await evalScript(...args)).toBe(1);
+        signalReply();
+        return stalledReply;
+      });
+      const clear = vi.spyOn(globalThis, "clearInterval");
+      const releaseSettled = vi.fn();
+      let watchdog!: ReturnType<typeof setTimeout>;
+      const deadline = new Promise<never>((_, reject) => {
+        watchdog = setTimeout(() => reject(new Error("Stalled adoption test exceeded its deadline")), 3_000);
+      });
+      try {
+        const adopting = adopt();
+        await Promise.race([
+          replyReady,
+          adopting.then(() => { throw new Error("Adoption settled before the reply stalled"); }),
+          deadline,
+        ]);
+        void c.releaseOwnedRegistration().then(releaseSettled, releaseSettled);
+        await connection.ping();
+        expect(releaseSettled).not.toHaveBeenCalled();
+        expect(clear).not.toHaveBeenCalledWith(heartbeatTimer);
+        expect(clear).not.toHaveBeenCalledWith(leaseTimer);
+
+        await Promise.race([c.shutdown(500), deadline]);
+        expect(clear).toHaveBeenCalledWith(heartbeatTimer);
+        expect(clear).toHaveBeenCalledWith(leaseTimer);
+        expect(c.sessions).toHaveProperty("refreshTimer", null);
+        expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-target"), sessionId)).toBe(1);
+        expect(await redis.exists(SESSION_KEYS.lease(sessionId))).toBe(1);
+        expect(releaseSettled).not.toHaveBeenCalled();
+      } finally {
+        clearTimeout(watchdog);
+        clear.mockRestore();
+        evalSpy.mockRestore();
+        c.forceDisconnect();
+      }
+    });
+
     it("releases a registration this connection already owned, so nothing is orphaned", async () => {
       const c = client();
       const owned = await c.register("both", "adopt-owned");
@@ -701,22 +1649,23 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       expect(await registryEntry("adopt-owned"), "non-destructive: the mailbox outlives the session").toBeTruthy();
     });
 
-    it("retains ownership when a session name read overlaps local adoption", async () => {
+    it("retains ownership when cached validation overlaps local adoption", async () => {
       const c = client();
       const { sessionId, adopt } = await borrowProvisional(c);
-      const connection = (c as unknown as { redis: Redis }).redis;
-      const hget = connection.hget.bind(connection);
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
       let readStarted!: () => void;
       let releaseRead!: () => void;
       const started = new Promise<void>((resolve) => { readStarted = resolve; });
       const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
-      const nameRead = vi.spyOn(connection, "hget").mockImplementationOnce(async (key, field) => {
-        expect([key, field]).toEqual([SESSION_KEYS.session(sessionId), "agent_name"]);
+      const cachedRead = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+        expect(args.slice(-3)).toEqual(["", "adopt-provisional", sessionId]);
         readStarted();
         await gate;
-        const name = await hget(key, field);
-        expect(name).toBe("adopt-target");
-        return name;
+        const result = await evalScript(...args);
+        expect(result).toBe(0);
+        expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+        return result;
       });
 
       const ensuring = c.ensureSession(sessionId);
@@ -732,7 +1681,7 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       } finally {
         releaseRead();
         await ensuring.catch(() => {});
-        nameRead.mockRestore();
+        cachedRead.mockRestore();
       }
     });
 
@@ -750,12 +1699,25 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
         const started = new Promise<void>((resolve) => { readStarted = resolve; });
         const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
         const isRetired = c.sessions.isRetired.bind(c.sessions);
-        const retirement = vi.spyOn(c.sessions, "isRetired");
-        const cachedName = resume === "ensureSession" && window === "reconnect retirement read"
-          ? vi.spyOn((c as unknown as { redis: Redis }).redis, "hget").mockResolvedValueOnce(null)
+        const connection = c.adapterConnection;
+        const evalScript = connection.eval.bind(connection);
+        const cachedRead = resume === "ensureSession" ? vi.spyOn(connection, "eval") : undefined;
+        const retirement = window === "reconnect retirement read"
+          ? vi.spyOn(c.sessions, "isRetired")
           : undefined;
-        if (cachedName) retirement.mockImplementationOnce(isRetired);
-        retirement.mockImplementationOnce(async (name) => {
+        if (window === "cached read") {
+          cachedRead?.mockImplementationOnce(async (...args) => {
+            expect(args.slice(-3)).toEqual(["", "adopt-provisional", sessionId]);
+            const result = await evalScript(...args);
+            expect(result).toBe(1);
+            readStarted();
+            await gate;
+            return result;
+          });
+        } else {
+          cachedRead?.mockResolvedValueOnce(0);
+        }
+        retirement?.mockImplementationOnce(async (name) => {
           const retired = await isRetired(name);
           readStarted();
           await gate;
@@ -778,8 +1740,8 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
         } finally {
           releaseRead();
           await pending;
-          retirement.mockRestore();
-          cachedName?.mockRestore();
+          retirement?.mockRestore();
+          cachedRead?.mockRestore();
         }
       },
     );
