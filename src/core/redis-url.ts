@@ -58,6 +58,15 @@ const parseSocket = (socketPart: string): Parsed => {
   }
 };
 
+const decodes = (value: string): boolean => {
+  try {
+    decodeURIComponent(value);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 const parseTcp = (url: string): Parsed => {
   if (!TCP_SCHEME.test(url)) return refused("no host after the scheme");
   let parsed: URL;
@@ -68,6 +77,8 @@ const parseTcp = (url: string): Parsed => {
   }
   if (!parsed.hostname) return refused("no host after the scheme");
   if (parsed.hostname.includes("%")) return refused("the host contains percent-encoding, which ioredis does not decode the same way");
+  // WHATWG URL keeps userinfo escapes as written; ioredis's url.parse decodes them and throws on a bad one.
+  if (!decodes(parsed.username) || !decodes(parsed.password)) return refused("the username or password has a malformed percent-escape (encode a literal % as %25)");
   if (parsed.port === "0") return refused("port 0 is not a Redis port");
   if (!/^(?:\/(?:[0-9]+)?)?$/u.test(parsed.pathname)) return refused("the database must be a number, as in redis://host:6379/0");
   const overriding = [...parsed.searchParams.keys()].find((key) => TARGET_QUERY_KEYS.has(key.toLowerCase()));
@@ -123,9 +134,18 @@ const describeTarget = (t: RedisTarget): string =>
 export const checkRedisUrl = (value: unknown): RedisUrlCheck => {
   const parsed = parseRedisTarget(value);
   if (!parsed.ok) return bad(parsed.reason);
-  const actual = ioredisTarget(value as string);
-  return sameTarget(parsed.target, actual)
-    ? ok(value as string)
+  let actual: RedisTarget;
+  try {
+    actual = ioredisTarget(value as string);
+  } catch {
+    // Fixed wording: ioredis's own error text may echo the value.
+    return bad("ioredis cannot parse it");
+  }
+  if (sameTarget(parsed.target, actual)) return ok(value as string);
+  // With any `@`, either parser's host may be text the redaction treats as
+  // userinfo, so naming the targets could echo a credential.
+  return (value as string).includes("@")
+    ? bad("ioredis would connect to a different host, port, socket or database than the URL names")
     : bad(`ioredis would connect to ${describeTarget(actual)}, not ${describeTarget(parsed.target)}`);
 };
 
@@ -148,14 +168,24 @@ const redactQuery = (value: string): string => {
 
 /**
  * The value with any credentials replaced by `***`, for error messages and
- * logs. Everything between the scheme and the last `@` is treated as userinfo
- * (a password may itself contain `@`, `/` or `:`), so no part of it survives;
- * query values other than db and family, and any fragment, are masked too.
+ * logs. Everything between the scheme and the last `@` before any `?` or `#`
+ * is treated as userinfo (a password may itself contain `@`, `/` or `:`), so no
+ * part of it survives; query values other than db and family, and any
+ * fragment, are masked too.
+ *
+ * An `@` anywhere after the first `?` or `#` is ambiguous: it may end a
+ * password that itself contains a raw `?` or `#` (redis://u:pw?x@host), so
+ * neither the text before nor after that mark can be shown. Such a value is
+ * reduced to its scheme plus `***`. Only a redis, rediss or unix scheme is
+ * kept, so a scheme-less `user:pw@host` never shows `user:`.
  */
 export const redactRedisUrl = (value: string): string => {
-  const at = value.startsWith("/") ? -1 : value.lastIndexOf("@");
+  if (value.startsWith("/")) return redactQuery(value);
+  const scheme = /^(?:rediss?|unix):\/{0,2}/iu.exec(value)?.[0] ?? "";
+  const end = value.search(/[?#]/u);
+  if (end !== -1 && value.includes("@", end)) return `${scheme}***`;
+  const at = (end === -1 ? value : value.slice(0, end)).lastIndexOf("@");
   if (at === -1) return redactQuery(value);
-  const scheme = /^[A-Za-z][A-Za-z0-9+.-]*:\/{0,2}/u.exec(value)?.[0] ?? "";
   return `${scheme}***${redactQuery(value.slice(at))}`;
 };
 

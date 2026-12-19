@@ -82,6 +82,9 @@ const INVALID = [
   "/run/redis.sock?family=6",
   "redis://u:pass word@host",
   "/run/my redis.sock",
+  // ioredis's url.parse throws on a malformed userinfo escape.
+  "redis://user:%ZZ@host",
+  "redis://%E0%A4%A@host",
 ];
 
 describe("checkRedisUrl", () => {
@@ -107,6 +110,13 @@ describe("checkRedisUrl", () => {
     const checked = checkRedisUrl(value);
     expect(checked.ok).toBe(false);
     expect(() => requireRedisUrl(value, "REDIS_URL")).toThrow(InvalidRedisUrlError);
+  });
+
+  it("refuses malformed userinfo escapes that would make ioredis throw", () => {
+    expect(() => ioredisTarget("redis://user:%ZZ@host")).toThrow(URIError);
+    expect(checkRedisUrl("redis://user:%ZZ@host")).toMatchObject({ ok: false, reason: expect.stringContaining("malformed percent-escape") });
+    expect(checkRedisUrl("redis://us%ZZer@host")).toMatchObject({ ok: false, reason: expect.stringContaining("malformed percent-escape") });
+    expect(checkRedisUrl("redis://user:p%25ss@host")).toEqual({ ok: true, url: "redis://user:p%25ss@host" });
   });
 
   it("refuses non-strings without throwing", () => {
@@ -152,10 +162,57 @@ describe("error messages", () => {
     expect(redactRedisUrl("redis://host?username=u&sentinelPassword=x#frag")).toBe("redis://host?username=***&sentinelPassword=***#***");
     expect(redactRedisUrl("/run/r.sock?password=hunter2")).toBe("/run/r.sock?password=***");
     expect(redactRedisUrl("redis://:pw@host?password=a@b")).not.toContain("a@b");
+    // An `@` after `?` or `#` is ambiguous, so the whole authority and suffix go.
+    expect(redactRedisUrl("redis://host:notaport?password=a@TAIL")).toBe("redis://***");
+    expect(redactRedisUrl("redis://host#a@TAIL")).toBe("redis://***");
+    expect(redactRedisUrl("redis://u:p@ss@host?x=a@TAIL#b@TAIL")).toBe("redis://***");
     let message = "";
     try { requireRedisUrl("redis://host:notaport?password=hunter2", "REDIS_URL"); } catch (error) { message = (error as Error).message; }
     expect(message).toContain("password=***");
     expect(message).not.toContain("hunter2");
+  });
+
+  // A raw `?` or `#` inside the password, before the last `@`, must not split the userinfo.
+  const AMBIGUOUS = [
+    ["redis://SYNTHUSER:SECRETPREFIX?TAIL@host:3", "redis://***"],
+    ["redis://SYNTHUSER:SECRETPREFIX#TAIL@host:3", "redis://***"],
+    ["rediss://SYNTHUSER:SECRETPREFIX?TAIL@host:3/0?db=1", "rediss://***"],
+    ["REDIS://SYNTHUSER:SECRETPREFIX?TAIL#MORE@host:3", "REDIS://***"],
+    ["redis://SYNTHUSER:SEC@RETPREFIX?TAIL@host:3", "redis://***"],
+    ["unix://SYNTHUSER:SECRETPREFIX?TAIL@host", "unix://***"],
+    ["SYNTHUSER:SECRETPREFIX?TAIL@host:3", "***"],
+    ["SYNTHUSER:SECRETPREFIX#TAIL@host:3", "***"],
+  ] as const;
+  const SYNTHETIC = ["SYNTHUSER", "SECRETPREFIX", "SEC@RET", "RETPREFIX", "TAIL", "MORE"];
+
+  it.each(AMBIGUOUS)("redact everything after the scheme for ambiguous %s", (value, expected) => {
+    expect(redactRedisUrl(value)).toBe(expected);
+  });
+
+  it("redact ambiguous userinfo with several @ up to the last one", () => {
+    expect(redactRedisUrl("redis://SYNTHUSER:SEC@RET@host:3")).toBe("redis://***@host:3");
+    expect(redactRedisUrl("redis://SYNTHUSER@SECRETPREFIX:TAIL@host:3/0")).toBe("redis://***@host:3/0");
+    expect(redactRedisUrl("SYNTHUSER:SEC@RET@host:3")).toBe("***@host:3");
+    expect(redactRedisUrl("SYNTHUSER:SECRETPREFIX@host:3")).toBe("***@host:3");
+  });
+
+  it.each([
+    // Both parsers accept redis://SYNTHUSER:SEC@RETPREFIX?TAIL@host:3 (host RETPREFIX), so it has no refusal.
+    ...AMBIGUOUS.map(([value]) => value).filter((value) => !value.includes("SEC@RET")),
+    "redis://SYNTHUSER:SEC@RETPREFIX@host:notaport",
+    "redis://SYNTHUSER:SECRETPREFIX/TAIL@host:3",
+  ])("never echo synthetic credentials in the refusal for %s", (value) => {
+    const checked = checkRedisUrl(value);
+    expect(checked.ok).toBe(false);
+    let message = "";
+    try { requireRedisUrl(value, "REDIS_URL"); } catch (error) { message = (error as Error).message; }
+    expect(message).toContain("Invalid Redis URL from REDIS_URL");
+    const resolved = checkResolvedRedisUrl(undefined, { REDIS_URL: value }, "redis://c/3");
+    expect(resolved.ok).toBe(false);
+    const reason = resolved.ok ? "" : resolved.reason;
+    for (const text of [checked.ok ? "" : checked.reason, message, reason]) {
+      for (const synthetic of SYNTHETIC) expect(text).not.toContain(synthetic);
+    }
   });
 
   it("report a bad port", () => {
@@ -216,6 +273,48 @@ describe("Claude hook", () => {
     expect(events.map((e) => e.event)).toEqual(["redis_url_invalid", "redis_url_invalid", "redis_url_invalid"]);
     expect(writes.join("")).not.toContain("hunter2");
   });
+
+  it.each([
+    ["redis://user:%ZZ@host", "malformed percent-escape"],
+    ["redis://host:notaport?password=a@TAIL", "port"],
+  ])("fails open with no credential tail for %s", async (REDIS_URL, reason) => {
+    const writes: string[] = [];
+    const original = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; }) as typeof process.stderr.write;
+    let result: Awaited<ReturnType<typeof runClaudeHook>>;
+    try {
+      result = await runClaudeHook(["session-start"], "{}", "/nonexistent", { REDIS_URL, HOME: "/nonexistent" });
+    } finally {
+      process.stderr.write = original;
+    }
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).not.toContain("TAIL");
+    expect(JSON.parse(result.stdout ?? "{}").systemMessage).toContain(reason);
+    expect(writes.map((line) => (JSON.parse(line) as { event: string }).event)).toEqual(["redis_url_invalid"]);
+    expect(writes.join("")).not.toContain("TAIL");
+  });
+
+  it.each(["redis://SYNTHUSER:SECRETPREFIX?TAIL@host:3", "redis://SYNTHUSER:SECRETPREFIX#TAIL@host:3"])(
+    "fails open without echoing a password split by a raw ? or # for %s",
+    async (REDIS_URL) => {
+      const writes: string[] = [];
+      const original = process.stderr.write.bind(process.stderr);
+      process.stderr.write = ((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; }) as typeof process.stderr.write;
+      let result: Awaited<ReturnType<typeof runClaudeHook>>;
+      try {
+        result = await runClaudeHook(["session-start"], "{}", "/nonexistent", { REDIS_URL, HOME: "/nonexistent" });
+      } finally {
+        process.stderr.write = original;
+      }
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout ?? "{}").systemMessage).toContain('"redis://***"');
+      expect(writes.map((line) => (JSON.parse(line) as { event: string }).event)).toEqual(["redis_url_invalid"]);
+      for (const synthetic of ["SYNTHUSER", "SECRETPREFIX", "TAIL"]) {
+        expect(result.stdout).not.toContain(synthetic);
+        expect(writes.join("")).not.toContain(synthetic);
+      }
+    },
+  );
 });
 
 describe("gptqueue-server startup", () => {
