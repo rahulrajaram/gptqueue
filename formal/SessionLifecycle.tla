@@ -2,10 +2,10 @@
 EXTENDS Sequences
 
 CONSTANT Revision
-ASSUME Revision \in {"41b1fcf", "dd3aec5", "c606011"}
+ASSUME Revision \in {"41b1fcf", "dd3aec5", "bdaec76"}
 
 Legacy == Revision = "41b1fcf"
-Current == Revision = "c606011"
+Current == Revision = "bdaec76"
 Clients == {"owner", "peer"}
 Peer == "peer"
 Source == "source"
@@ -139,7 +139,7 @@ ResumeChanged ==
                ELSE ResumeDone
   /\ UNCHANGED <<db, clients, move, release, staleReconnect>>
 
-\* c606011 validates and renews in Redis before publishing the binding.
+\* bdaec76 validates and renews in Redis before publishing the binding.
 \* Record stale use here if Redis accepts the old address. The reply is a snapshot: the other transport can move the session
 \* after validation, before the local generation check and publication.
 ValidateResume ==

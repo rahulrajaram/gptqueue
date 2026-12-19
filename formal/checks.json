@@ -44,5 +44,23 @@
         "PublishedProof": ["Publish", "RecordReconnect"]
       }
     }
+  },
+  "RegistrationOrder": {
+    "c606011": {
+      "clean": ["BindingTracksLatestCommit", "SourcePrecedence"],
+      "violations": {
+        "LatestCommitWinsWithinSource": ["Start", "Commit", "PublishReply"],
+        "SettledIdentityMatchesBinding": ["Commit", "PublishReply", "Reply"]
+      }
+    }
+  },
+  "ConcurrentResumes": {
+    "c606011": {
+      "clean": ["NoSupersededPublication"],
+      "violations": {
+        "SimultaneousShare": ["InvokeTogether", "Drain"],
+        "RecoveryAfterLaterRefusal": ["Retire", "Reply", "Drain"]
+      }
+    }
   }
 }

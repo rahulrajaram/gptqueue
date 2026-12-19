@@ -60,4 +60,4 @@ jobs:
             export GPTQ_TEST_REDIS_SERVER="$redis_dir/usr/bin/redis-server"
             export LD_LIBRARY_PATH="$redis_dir/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           fi
-          npm test -- daemon-session-ownership session-binding-state retired-reconnect exact-retirement
+          npm test -- daemon-session-ownership session-binding-state retired-reconnect exact-retirement unregister-atomicity

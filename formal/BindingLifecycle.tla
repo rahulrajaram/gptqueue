@@ -1,11 +1,11 @@
 -------------------------- MODULE BindingLifecycle --------------------------
 CONSTANT Revision
-ASSUME Revision \in {"41b1fcf", "dd3aec5", "c606011"}
+ASSUME Revision \in {"41b1fcf", "dd3aec5", "bdaec76"}
 
 VARIABLE lifecycle
 
 Legacy == Revision = "41b1fcf"
-Current == Revision = "c606011"
+Current == Revision = "bdaec76"
 Sessions == {"A", "B"}
 Empty == "-"
 NoAddress == <<Empty, Empty>>
@@ -77,7 +77,7 @@ ValidateResume ==
                                                   THEN "validated" ELSE "rejected"]
 
 \* The legacy path publishes the read result directly. dd3aec5 checks the
-\* binding generation around reads. c606011 checks it again at validation
+\* binding generation around reads. bdaec76 checks it again at validation
 \* reply delivery. This models the full-read path of a same-session retry.
 FinishResume ==
     /\ s.resume.phase \in {"reply", "validated", "rejected"}
@@ -236,7 +236,7 @@ Next ==
     \/ FinishRelease
 
 ClosePreservesOtherIdentity == "close clobber" \notin s.violations
-\* For c606011, ResumeCommitsLiveAddress refers to linearization at successful
+\* For bdaec76, ResumeCommitsLiveAddress refers to linearization at successful
 \* Redis validation. Return-time freshness is outside this invariant.
 ResumeCommitsLiveAddress == "stale resume" \notin s.violations
 ResumePreservesNewBinding == "resume clobber" \notin s.violations

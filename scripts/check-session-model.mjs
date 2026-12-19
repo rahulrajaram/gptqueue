@@ -6,14 +6,22 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const formal = fileURLToPath(new URL("../formal/", import.meta.url));
-const finalRevision = "c606011";
-const invariantCounts = { SessionLifecycle: 6, BindingLifecycle: 8, RuntimePublication: 3 };
+const finalRevision = "bdaec76";
+const invariantCounts = {
+  SessionLifecycle: 6,
+  BindingLifecycle: 8,
+  RuntimePublication: 3,
+  RegistrationOrder: 4,
+  ConcurrentResumes: 3,
+};
 
 // Each pair gives the required numbers of clean invariants and counterexamples.
 const historicalCoverage = {
   SessionLifecycle: { "41b1fcf": [0, 3], dd3aec5: [3, 3] },
   BindingLifecycle: { "41b1fcf": [0, 3], dd3aec5: [4, 2] },
   RuntimePublication: { dd3aec5: [0, 2] },
+  RegistrationOrder: { c606011: [2, 2] },
+  ConcurrentResumes: { c606011: [1, 2] },
 };
 
 function requireKeys(record, keys, label) {
@@ -74,9 +82,14 @@ function readChecks() {
       ];
     });
     const checks = [...historical, { module, revision: finalRevision, invariants }];
-    if (module === "RuntimePublication") {
+    if (["RuntimePublication", "RegistrationOrder", "ConcurrentResumes"].includes(module)) {
       const violation = "DiagnosticNeverSettled";
       checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
+    }
+    if (module === "ConcurrentResumes") {
+      for (const violation of ["DiagnosticNoSupersession", "DiagnosticNoSharedSuccess"]) {
+        checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
+      }
     }
     return checks;
   });
@@ -122,7 +135,7 @@ function runCheck({ module, revision, invariants, violation, requiredActions = [
       const actionNames = new Set(actions.map((action) => /^<([A-Za-z][A-Za-z0-9_]*)(?=[(>])/.exec(action)?.[1]));
       const missing = requiredActions.filter((action) => !actionNames.has(action));
       if (missing.length) fail(`counterexample missing required actions: ${missing.join(", ")}`);
-      const result = coverage ? "coverage reached both completed operations" : `${violation} violated`;
+      const result = coverage ? "coverage witness reached" : `${violation} violated`;
       console.log(`${label}: ${result} (${actions.join(" -> ")})`);
       if (fullTrace) console.log(trace.trimEnd());
       return;

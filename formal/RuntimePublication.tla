@@ -2,9 +2,9 @@
 EXTENDS Naturals
 
 CONSTANT Revision
-ASSUME Revision \in {"dd3aec5", "c606011"}
+ASSUME Revision \in {"dd3aec5", "bdaec76"}
 
-Fixed == Revision = "c606011"
+Fixed == Revision = "bdaec76"
 Old == "old"
 New == "replacement"
 NoMapping == "none"

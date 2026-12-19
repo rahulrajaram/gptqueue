@@ -1,9 +1,9 @@
 # Model checking the GPTQueue session lifecycle
 
-**One safety property still fails at `c606011`.** Closing a session while its
+**One safety property still fails at `bdaec76`.** Closing a session while its
 name changes through adoption can leave the client claiming an owned session
 that Redis has deleted. See [the two reproductions](#open-finding).
-The regular checks cover 17 other properties.
+The regular checks cover 24 other properties.
 
 ## Running the checks
 
@@ -24,7 +24,7 @@ From the project root with project dependencies and redis-server available,
 exercise the TypeScript and embedded Lua against Vitest's private Redis socket.
 
 ```sh
-npm test -- daemon-session-ownership session-binding-state retired-reconnect exact-retirement
+npm test -- daemon-session-ownership session-binding-state retired-reconnect exact-retirement unregister-atomicity
 ```
 
 ## Historical comparison
@@ -55,21 +55,43 @@ and bugs confined to intermediate review patches are outside this inventory.
 | `dd3aec5` | Late reply restarts timers after shutdown | Commit adoption, shut down, then deliver the successful reply. |
 | `dd3aec5` | Reconnect replaces a published runtime proof | Publish the replacement and let a reconnect record the previous runtime. A delayed reply can also replace the local mapping. |
 
-The [matrix](checks.json) checks 13 historical violations individually so the
+### Changes during PR #9 review
+
+Two additional models compare `c606011` with the merge at `bdaec76`.
+These targeted checks are separate from the eight-family experiment.
+
+- RegistrationOrder models two calls to RedisClient.register. Starting A
+  before B but committing B first used to pair A's held binding with B's
+  runtime identity. The merged code stamps declarations at binding commit.
+  The model also checks source precedence independently of commit order.
+- ConcurrentResumes models reconnectSession on a fresh client. A map shares
+  same-turn starts before validation. An earlier candidate must yield while a
+  later candidate holds the pending slot, but can still publish after the
+  later candidate fails retirement validation and clears the slot.
+
+Replaying the seven corresponding ownership cases on `c606011` produced four
+failures. Both reversed-commit cases failed, as did same-session sharing and
+recovery after refusal. All seven passed on the merged implementation.
+
+### What CI checks
+
+The [matrix](checks.json) checks 17 historical violations individually so the
 first violation cannot hide the next one. A historical failure requires TLC
 exit 12, the exact named invariant and a multistate trace containing the
-expected actions. The intermediate
-`dd3aec5` checks require seven earlier properties to hold. The final checks
-require exhaustive completion with an empty exploration queue. A separate
-coverage run must reach a state with registration and reconnect both finished.
-A tool crash,
+expected actions. Seven properties must hold on `dd3aec5` and three on
+`c606011`. The final checks require exhaustive completion with an empty queue.
+Five separate coverage runs must reach completed registration and reconnect,
+reversed registration commits, successful same-session sharing, supersession
+while a replacement is pending, and recovery after refusal. A tool crash,
 invalid specification or unexpectedly passing negative control fails the run.
 
-| Model at `c606011` | Safety properties | Distinct states | Boundary |
+| Model at `bdaec76` | Safety properties | Distinct states | Boundary |
 |---|---:|---:|---|
 | [SessionLifecycle](SessionLifecycle.tla) | 6 | 13,151 | Two transports, one session, two names, one adoption, one peer reconnect with one retry, one release and one shutdown. |
 | [BindingLifecycle](BindingLifecycle.tla) | 8 | 19,963 | One client, two sessions, one resume in flight, at most one close, adoption and release. |
 | [RuntimePublication](RuntimePublication.tla) | 3 | 57 | One same-session reconnect and one replacement registration, equal declaration rank and successful Redis operations. |
+| [RegistrationOrder](RegistrationOrder.tla) | 4 | 3,114 | Two overlapping successful registrations with distinct names and sessions on one client. |
+| [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,644 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
 
 These are separate state spaces. The counts do not describe one combined system.
 Quiescent states are expected, so the runner disables deadlock checks. There is
@@ -95,7 +117,7 @@ no proof of progress, timeout bounds, or correctness for arbitrary client counts
 - The [ownership tests](../tests/daemon-session-ownership.test.ts) exercise
   concrete interleavings. Replaying the shutdown trace against `dd3aec5`
   observed a call to startLeaseRefresh after shutdown. The same test on
-  `c606011` observed no restart or identity notification. These tests check
+  `bdaec76` observed no restart or identity notification. These tests check
   correspondence at specific points. A code change requires reviewing the
   models too.
 
@@ -103,7 +125,7 @@ no proof of progress, timeout bounds, or correctness for arbitrary client counts
 
 The regular close invariant checks preservation of a different **local**
 binding. A stronger invariant also checks the durable record. Both of the
-following diagnostics fail on `c606011` and are separate from the passing CI
+following diagnostics fail on `bdaec76` and are separate from the passing CI
 checks. The first command should report TLC exit 12. Run each from the project root.
 
 ```sh
