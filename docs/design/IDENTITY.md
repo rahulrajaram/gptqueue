@@ -189,6 +189,21 @@ These apply to loopback under S1, independent of LAN credentials.
   only), which wins over a model-supplied argument. Precedence: in-process
   host, then that channel, then the argument. A stale continuity
   record never fails the ID-2 sender proof.
+  Pending (provisional) registrations: between a declared registration's
+  provisional registry write and its audited publication, its runtime
+  evidence lives only in `gptq:runtime-proof-pending:<agent>`, tagged with a
+  unique per-attempt nonce (`RedisClient.register` generates it with
+  `randomUUID` and passes it to both steps). A task admitted in that window
+  ledgers the pending runtime plus `to_runtime_attempt`; pending evidence
+  without a nonce is never ledgered. The attempt's audited publication sets
+  `gptq:runtime-attempt-published:<nonce>` (expiring with the 7-day ledger
+  lifetime) in the same script. Such a ledger's runtime is enforced only while
+  that marker exists, so a published attempt stays strictly enforced across
+  later restarts and re-registrations, while a rolled-back attempt (restoring
+  a previous owner or freeing the name) leaves the task with the generic
+  unverified semantics in both push scripts and `replierContinuity`, and
+  never serves as late-reply proof. Ledgers without `to_runtime_attempt` are
+  unchanged.
   The identifiers are not secrets, so this prevents accidental cross-runtime
   replies, not deliberate impersonation under the loopback trust model.
 

@@ -80,7 +80,8 @@ const recipientRegistrationChanged = (message: QueueMessage): GptQueueError =>
  * decide atomically; this only explains an outcome):
  * - "unchanged": not the task's recipient, no ledger, or same registration;
  * - "proved": re-registered, but presents the ledgered runtime with a current proof;
- * - "unverified": re-registered, and the task ledgered no runtime (accepted, logged);
+ * - "unverified": re-registered, and the task ledgered no runtime, or one from
+ *   a provisional attempt that never published (accepted, logged);
  * - "refused": re-registered, the task ledgered a runtime this sender does not prove.
  */
 export type ReplierContinuity = "unchanged" | "proved" | "unverified" | "refused";
@@ -96,6 +97,10 @@ export const replierContinuity = async (
   const registration = await redis.hget(SESSION_KEYS.registry, message.from);
   if (registration === task.to_registration_value) return "unchanged";
   if (typeof task.to_runtime_mapping_key !== "string") return "unverified";
+  // A runtime ledgered from provisional evidence binds only once that attempt published.
+  const attempt = task.to_runtime_attempt;
+  if (attempt !== undefined && (typeof attempt !== "string" || attempt === ""
+    || await redis.exists(SESSION_KEYS.runtimeAttemptPublished(attempt)) !== 1)) return "unverified";
   if (!mapping || mapping.key !== task.to_runtime_mapping_key || mapping.value !== task.to_runtime_mapping_value) return "refused";
   let proof: Record<string, unknown> | null = null;
   try { proof = JSON.parse(await redis.get(SESSION_KEYS.runtimeProof(message.from)) ?? "null") as Record<string, unknown> | null; } catch { return "refused"; }

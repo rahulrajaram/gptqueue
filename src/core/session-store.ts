@@ -15,10 +15,18 @@ import { GptQueueError } from "../mcp-server/errors.js";
 import { sessionTag } from "./session-tag.js";
 import { auditFieldList, auditOrGapLua, REGISTRATION_AUDIT_MAXLEN, type RegistrationAuditEvent } from "./registration-audit.js";
 import { continuityLua, RUNTIME_CONTINUITY_TTL_SECONDS, type ContinuityRecord } from "./runtime-continuity.js";
+import { TASK_LEDGER_TTL_SECONDS } from "./task-ledger.js";
 
-/** ARGV tail carrying an ID-5 continuity record (or none) into the provisional write. */
-const pendingProofArgs = (continuity?: ContinuityRecord): Array<string | number> =>
-  [continuity?.key ?? "", continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS];
+/**
+ * ARGV tail carrying an ID-5 continuity record (or none) and its registration
+ * attempt nonce into the provisional write. Evidence without a nonce is never
+ * recorded: a ledger built from it could not tell a published attempt from a
+ * rolled-back one.
+ */
+const pendingProofArgs = (continuity?: ContinuityRecord, attempt?: string): Array<string | number> =>
+  continuity && attempt
+    ? [continuity.key, continuity.value, RUNTIME_CONTINUITY_TTL_SECONDS, attempt]
+    : ["", "", RUNTIME_CONTINUITY_TTL_SECONDS, ""];
 
 /** KEYS order shared by the registry rollback scripts below. */
 const REGISTRY_ROLLBACK_KEYS = [
@@ -164,6 +172,11 @@ export interface ClaimOptions {
   readonly provisional?: boolean;
   /** ID-5: the registrant's continuity record, published atomically with the provisional value. */
   readonly continuity?: ContinuityRecord;
+  /**
+   * ID-5: this registration attempt's unique nonce, recorded in the pending
+   * evidence and passed again to publishRegistration, which marks it published.
+   */
+  readonly attempt?: string;
 }
 
 /*
@@ -186,9 +199,11 @@ export interface ClaimOptions {
  *
  * ID-5: KEYS[6] is the name's pending runtime proof
  * (SESSION_KEYS.runtimeProofPending). An identity-bearing registrant passes
- * ARGV[3] continuity key, ARGV[4] its value, ARGV[5] ttl, recorded there as
- * {key, value, registration = ARGV[2]} in this same step, so the provisional
- * value is never visible without its runtime evidence. Any other registrant
+ * ARGV[3] continuity key, ARGV[4] its value, ARGV[5] ttl, ARGV[6] its attempt
+ * nonce, recorded there as {key, value, registration = ARGV[2], attempt} in
+ * this same step, so the provisional value is never visible without its
+ * runtime evidence. A task ledgering that evidence carries the nonce, and is
+ * enforced only once the attempt's publication marks it. Any other registrant
  * (ARGV[3] empty) clears it, so a generic registration never inherits stale
  * pending evidence. The completed runtime proof and the continuity key are
  * never written here: only an audited publication records them, so a failed
@@ -202,7 +217,7 @@ local carried = redis.call('HGET', KEYS[3], ARGV[1])
 local restore = prev
 if prev and prev == pend then restore = carried end
 local evidence = nil
-if ARGV[3] ~= '' then evidence = cjson.encode({key = ARGV[3], value = ARGV[4], registration = ARGV[2]}) end
+if ARGV[3] ~= '' and (ARGV[6] or '') ~= '' then evidence = cjson.encode({key = ARGV[3], value = ARGV[4], registration = ARGV[2], attempt = ARGV[6]}) end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
 if restore then
@@ -275,13 +290,15 @@ return 1
  * The audit never fails it: audit_or_gap appends the event, or, when the
  * audit key is unusable, records an audit gap and the publish still commits.
  * KEYS[4] audit stream, KEYS[5] gap marker; ARGV 3 MAXLEN, 4 continuity
- * value, 5 continuity ttl, then the event's field/value pairs. Returns 1
- * audited, 0 published with an audit gap.
+ * value, 5 continuity ttl, 6 attempt nonce or '', 7 attempt marker ttl, then
+ * the event's field/value pairs. Returns 1 audited, 0 published with an audit gap.
  * KEYS[7] is the name's pending runtime proof, cleared here: a published value
  * is never provisional. ID-5: an identity-bearing registrant passes KEYS[8],
  * its continuity key; the new value's runtime proof and continuity value are
  * then recorded in this same step (best effort); neither key is written by
- * any earlier registration step.
+ * any earlier registration step. With them, the attempt's publication marker
+ * (SESSION_KEYS.runtimeAttemptPublished) is set, so tasks that ledgered this
+ * attempt's pending evidence are enforced from now on, across restarts.
  */
 const PUBLISH_REGISTRATION_AUDITED_SCRIPT = `
 ${auditOrGapLua}
@@ -292,7 +309,7 @@ for i = 1, 3 do
   if t ~= 'hash' and t ~= 'none' then return redis.error_reply('WRONGTYPE registration key ' .. KEYS[i] .. ' is ' .. t) end
 end
 local fields = {}
-for i = 6, #ARGV do fields[#fields + 1] = ARGV[i] end
+for i = 8, #ARGV do fields[#fields + 1] = ARGV[i] end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
@@ -300,7 +317,10 @@ redis.call('DEL', KEYS[7])
 -- A new session must re-establish its trusted native mapping. This prevents
 -- an exact-byte registration replay from inheriting the prior holder's proof.
 redis.call('DEL', 'gptq:runtime-proof:' .. ARGV[1])
-if KEYS[8] then record_continuity('gptq:runtime-proof:' .. ARGV[1], KEYS[8], ARGV[4], ARGV[2], tonumber(ARGV[5])) end
+if KEYS[8] then
+  record_continuity('gptq:runtime-proof:' .. ARGV[1], KEYS[8], ARGV[4], ARGV[2], tonumber(ARGV[5]))
+  if ARGV[6] ~= '' then redis.call('SET', 'gptq:runtime-attempt-published:' .. ARGV[6], '1', 'EX', tonumber(ARGV[7])) end
+end
 return audit_or_gap(KEYS[4], KEYS[5], ARGV[3], fields)
 `;
 
@@ -444,7 +464,7 @@ export class SessionStore {
         SESSION_KEYS.runtimeProofPending(agentName),
         agentName,
         written,
-        ...pendingProofArgs(options.continuity)
+        ...pendingProofArgs(options.continuity, options.attempt)
       );
       if (published !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
     } catch (error) {
@@ -474,7 +494,7 @@ export class SessionStore {
    * rollback bookkeeping in one step. Every writer of a completed value goes
    * through this, so a failed attempt's undo can never overwrite it.
    */
-  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent, continuity?: ContinuityRecord): Promise<void> {
+  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent, continuity?: ContinuityRecord, attempt?: string): Promise<void> {
     if (audit === undefined) {
       // A metadata republish of an already-audited session.
       const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 5, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName),
@@ -487,7 +507,8 @@ export class SessionStore {
       SESSION_KEYS.registrationAudit, SESSION_KEYS.registrationAuditGap, SESSION_KEYS.retired(agentName),
       SESSION_KEYS.runtimeProofPending(agentName),
       ...(continuity ? [continuity.key] : []),
-      agentName, value, REGISTRATION_AUDIT_MAXLEN, continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS, ...auditFieldList(audit));
+      agentName, value, REGISTRATION_AUDIT_MAXLEN, continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS,
+      continuity ? attempt ?? "" : "", TASK_LEDGER_TTL_SECONDS, ...auditFieldList(audit));
     if (result === -1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
   }
 

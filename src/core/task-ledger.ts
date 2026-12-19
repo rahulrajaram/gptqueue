@@ -28,6 +28,12 @@ export interface TaskLedgerEntry {
   readonly from_registration_value?: string;
   readonly to_runtime_mapping_key?: string;
   readonly to_runtime_mapping_value?: string;
+  /**
+   * ID-5: the provisional registration attempt whose pending evidence supplied
+   * the to_runtime mapping. It binds only while
+   * SESSION_KEYS.runtimeAttemptPublished(attempt) exists.
+   */
+  readonly to_runtime_attempt?: string;
   /** Exact mapping key/value checked by Redis at admission; absent for unbound transports. */
   readonly from_runtime_mapping_key?: string;
   readonly from_runtime_mapping_value?: string;
@@ -49,6 +55,7 @@ export const admitTaskLedgerEntry = (raw: string | null): TaskLedgerEntry | null
           ...(typeof v.from_registration_value === "string" ? { from_registration_value: v.from_registration_value } : {}),
           ...(typeof v.to_runtime_mapping_key === "string" && typeof v.to_runtime_mapping_value === "string"
             ? { to_runtime_mapping_key: v.to_runtime_mapping_key, to_runtime_mapping_value: v.to_runtime_mapping_value } : {}),
+          ...(typeof v.to_runtime_attempt === "string" ? { to_runtime_attempt: v.to_runtime_attempt } : {}),
           ...(typeof v.to_registration_value === "string" ? { to_registration_value: v.to_registration_value } : {}),
           ...(typeof v.from_runtime_mapping_key === "string" && typeof v.from_runtime_mapping_value === "string"
             ? { from_runtime_mapping_key: v.from_runtime_mapping_key, from_runtime_mapping_value: v.from_runtime_mapping_value } : {}) })

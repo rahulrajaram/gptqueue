@@ -18,6 +18,10 @@ if not ok or type(task) ~= 'table' or task.task_id ~= ARGV[4]
     or type(task.to_runtime_mapping_key) ~= 'string'
     or task.to_runtime_mapping_key ~= ARGV[6]
     or task.to_runtime_mapping_value ~= ARGV[7] then return {-2, ''} end
+-- ID-5: a runtime ledgered from provisional evidence is proof only once that
+-- registration attempt published (see bounded-push.lua enforced_runtime).
+if task.to_runtime_attempt ~= nil and (type(task.to_runtime_attempt) ~= 'string' or task.to_runtime_attempt == ''
+    or redis.call('EXISTS', 'gptq:runtime-attempt-published:' .. task.to_runtime_attempt) ~= 1) then return {-2, ''} end
 -- The actor answering now is the current holder of the same native mapping.
 if redis.call('HGET', 'gptq:session:' .. ARGV[5], 'agent_name') ~= ARGV[2]
     or redis.call('EXISTS', 'gptq:lease:' .. ARGV[5]) ~= 1

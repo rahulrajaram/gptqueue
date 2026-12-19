@@ -26,7 +26,8 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
-import { MailboxStore } from "../src/core/mailbox-store.js";
+import { MailboxStore, replierContinuity } from "../src/core/mailbox-store.js";
+import type { QueueMessage } from "../src/mcp-server/types.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { AgentDiagnostics } from "../src/core/agent-diagnostics.js";
 import { listAgents } from "../src/mcp-server/tools/list-agents.js";
@@ -422,6 +423,94 @@ describe("registry rollback bookkeeping (R2)", () => {
       }));
       return JSON.parse((await redis.get(SESSION_KEYS.taskLedger(sent.structuredContent.message_id as string)))!) as Record<string, unknown>;
     };
+
+    /** `replier` answers task `taskId` from "pending-requester" with a result. */
+    const reply = (replier: RedisClient, taskId: string, idempotent: boolean) =>
+      sendMessage(replier, sendMessageSchema.parse({
+        to: "pending-requester", type: "result", content: "done", in_reply_to: taskId,
+        ...(idempotent ? { idempotency_key: `pending-reply-${randomUUID()}` } : {}),
+      }));
+
+    /** The result for `taskId` was delivered to the requester's queue. */
+    const delivered = async (taskId: string) =>
+      (await redis.lrange(SESSION_KEYS.queue("pending-requester"), 0, -1))
+        .some((raw) => (JSON.parse(raw) as QueueMessage).payload.in_reply_to === taskId);
+
+    const resultFrom = (from: string, taskId: string): QueueMessage =>
+      ({ id: randomUUID(), from, to: "pending-requester", type: "result", timestamp: new Date().toISOString(),
+        payload: { content: "done", in_reply_to: taskId } }) as QueueMessage;
+
+    it.each([false, true])("a task sent during a declared rename that rolls back stays answerable by the restored owner (idempotent %s)", async (idempotent) => {
+      await declaredOwner();
+      const owner = live[live.length - 1]!;
+      const requester = tracked();
+      await requester.register("both", "pending-requester");
+      const a = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      const ga = await gatedRename(a, "old-a");
+      const aa = await ga.start();
+      const ledger = await taskLedger(requester, idempotent);
+      expect(ledger).toMatchObject({ to_runtime_mapping_key: continuityRecord(at("/attempt-a"), N).key });
+      expect(typeof ledger.to_runtime_attempt).toBe("string");
+
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      // The attempt never published: no marker, so its pending proof binds nothing.
+      expect(await redis.exists(SESSION_KEYS.runtimeAttemptPublished(ledger.to_runtime_attempt as string))).toBe(0);
+      expect(await replierContinuity(redis, resultFrom(N, ledger.task_id as string))).toBe("unverified");
+
+      // The restored owner is a different runtime, yet answers with generic unverified semantics.
+      await expect(reply(owner, ledger.task_id as string, idempotent)).resolves.toBeDefined();
+      expect(await delivered(ledger.task_id as string)).toBe(true);
+    });
+
+    it.each([false, true])("a task sent during a declared registration of a free name that rolls back stays answerable by a later holder (idempotent %s)", async (idempotent) => {
+      const requester = tracked();
+      await requester.register("both", "pending-requester");
+      const a = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      const ga = await gatedRename(a, "old-a");
+      const aa = await ga.start();
+      const ledger = await taskLedger(requester, idempotent);
+      expect(typeof ledger.to_runtime_attempt).toBe("string");
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      expect(await redis.hget(SESSION_KEYS.registry, N)).toBeNull();
+
+      const later = tracked();
+      later.setRuntimeContinuity({ client: "opencode", runtimeId: "later-holder", workingDirectory: "/later" });
+      await later.register("both", N, "later holder", undefined, { shared: true });
+      expect(await replierContinuity(redis, resultFrom(N, ledger.task_id as string))).toBe("unverified");
+      await expect(reply(later, ledger.task_id as string, idempotent)).resolves.toBeDefined();
+      expect(await delivered(ledger.task_id as string)).toBe(true);
+    });
+
+    it.each([false, true])("a task sent during a declared rename that publishes stays strictly enforced after its holder restarts (idempotent %s)", async (idempotent) => {
+      const requester = tracked();
+      await requester.register("both", "pending-requester");
+      const w = tracked();
+      w.setRuntimeContinuity(at("/winner"));
+      const gw = await gatedRename(w, "old-w", "succeed");
+      const ww = await gw.start();
+      const ledger = await taskLedger(requester, idempotent);
+      const attempt = ledger.to_runtime_attempt as string;
+      expect(typeof attempt).toBe("string");
+      expect(await redis.exists(SESSION_KEYS.runtimeAttemptPublished(attempt))).toBe(0);
+
+      gw.release(); await expect(ww.attempt).resolves.toMatchObject({ name: N });
+      // Marked atomically with publication, bounded by the ledger lifetime.
+      const ttl = await redis.ttl(SESSION_KEYS.runtimeAttemptPublished(attempt));
+      expect(ttl).toBeGreaterThan(0);
+      expect(ttl).toBeLessThanOrEqual(604800);
+
+      // The winner's process goes away; a different runtime then holds N.
+      await w.shutdown();
+      const other = tracked();
+      other.setRuntimeContinuity({ client: "opencode", runtimeId: "after-restart", workingDirectory: "/other" });
+      await other.register("both", N, "other holder", undefined, { shared: true });
+      expect(await redis.exists(SESSION_KEYS.runtimeAttemptPublished(attempt))).toBe(1);
+      expect(await replierContinuity(redis, resultFrom(N, ledger.task_id as string))).toBe("refused");
+      await expect(reply(other, ledger.task_id as string, idempotent)).rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
+      expect(await delivered(ledger.task_id as string)).toBe(false);
+    });
 
     it.each([true, false])("failed overlapping attempts restore completed proof, second declared %s", async (secondDeclares) => {
       const { before, key, value } = await declaredOwner();
