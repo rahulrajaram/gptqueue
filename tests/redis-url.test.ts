@@ -303,6 +303,23 @@ describe("library entry points refuse before constructing a client", () => {
     expect(parseRegistrationsArgs(["--json", "--since", "2026-01-01T00:00:00Z", "--until", "2026-01-02T00:00:00Z", "--redis-url", "unix:"], {}))
       .toEqual(expect.stringContaining("Invalid Redis URL"));
   });
+
+  it("CLI parsers reject empty Redis URL arguments and use REDIS_URL when omitted", () => {
+    const env = { REDIS_URL: "unix:///tmp/gptqueue-parser-test.sock" };
+    const turn = ["--name", "worker", "--source", "probe", "--clear-busy"];
+    const watchdog = ["--status"];
+    const registrations = ["--json", "--since", "2026-01-01T00:00:00Z", "--until", "2026-01-02T00:00:00Z"];
+    const reason = expect.stringContaining("--redis-url needs a non-empty value");
+
+    expect(parseTurnStateArgs([...turn, "--redis-url", ""], env)).toMatchObject({ ok: false, reason });
+    expect(parseTurnStateArgs([...turn, "--redis-url="], env)).toMatchObject({ ok: false, reason });
+    expect(parseWatchdogArgs([...watchdog, "--redis-url", ""], env)).toMatchObject({ ok: false, reason });
+    expect(parseRegistrationsArgs([...registrations, "--redis-url", ""], env)).toEqual(reason);
+
+    expect(parseTurnStateArgs(turn, env)).toMatchObject({ ok: true, command: { redisUrl: env.REDIS_URL } });
+    expect(parseWatchdogArgs(watchdog, env)).toMatchObject({ ok: true, args: { redisUrl: env.REDIS_URL } });
+    expect(parseRegistrationsArgs(registrations, env)).toMatchObject({ redisUrl: env.REDIS_URL });
+  });
 });
 
 describe("Claude hook", () => {

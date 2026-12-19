@@ -248,8 +248,9 @@ because a supplied identity matched is logged as `reply_continuity_supplied`.
 
 The identity persists for the connection's MCP session: later
 `register_agent` calls on the same connection without `runtime_identity` keep
-it, and one with a different value replaces it. A supplied identity is
-namespaced, so it can never match a runtime that a host declared itself
+it, and one with a different value replaces it. Only the `register_agent`
+`runtime_identity` argument uses the supplied namespace, so it can never
+match a runtime that a host declared itself
 (OpenCode, the Claude Code server, the agy sentinel), even when it copies that
 runtime's identifiers; where a host declared one, a supplied identity is
 ignored (`runtime_identity_ignored`).
@@ -281,8 +282,11 @@ falls back to a direct Redis connection. Liveness is the client's standing
 stream: a lost stream expires the session after a grace period, while a quiet
 client keeps it. Under Claude Code the thin client sends the Claude session
 (or process) with every `register_agent` call, out of band in the request's
-`_meta` (not a tool argument), so a restarted daemon-mode Claude can still
-answer tasks it received before the restart. **Upgrade the daemon and its thin
+`_meta`, so a restarted daemon-mode Claude can still answer tasks it received
+before the restart. Under the S1 loopback trust model, the daemon trusts this
+caller-controlled declaration from the local client. A caller can deliberately
+impersonate another Claude runtime, so `_meta` provides no authentication.
+**Upgrade the daemon and its thin
 clients together:** the `register_agent` schema gained `runtime_identity`, and
 the catalog check refuses a mismatch in either direction (a new thin client
 with an old daemon, or an old thin client with a new daemon). See

@@ -343,6 +343,7 @@ export const parseRegistrationsArgs = (args: readonly string[], env: NodeJS.Proc
     if (!VALUE_OPTIONS.has(arg)) return `Unknown option ${arg}`;
     const value = args[i + 1];
     if (value === undefined || options.has(arg)) return "Expected unique option/value pairs";
+    if (arg === "--redis-url" && value === "") return "--redis-url needs a non-empty value";
     options.set(arg, value);
     i += 1;
   }

@@ -179,14 +179,16 @@ These apply to loopback under S1, independent of LAN credentials.
   clients, including HTTP clients and the agy MCP's `register_agent`, supply
   an identity as an optional `register_agent` argument, `runtime_identity`
   (`client`, `runtime_id`, optional `working_directory`; approved by the
-  operator 2026-12-12). A supplied identity is namespaced in the continuity
-  key and value, so it never matches a host-declared runtime whose public
+  operator 2026-12-12). Only this argument uses the supplied namespace in the
+  continuity key and value, so it never matches a host-declared runtime whose public
   identifiers it copies; it is validated for length and charset only, adopted
   only after the registration succeeds, logged `reply_continuity_supplied`
   when it lets a reply through, and never sender proof. The daemon-mode thin
-  client is host-declared: it sends the Claude identity direct mode declares
-  in the register_agent request's `_meta` (accepted for `client: "claude"`
-  only), which wins over a model-supplied argument. Precedence: in-process
+  client sends the Claude identity that direct mode declares in the
+  `register_agent` request's `_meta` (accepted for `client: "claude"` only).
+  Under S1, the loopback daemon trusts this caller-controlled local client
+  declaration. A caller can deliberately impersonate another Claude runtime,
+  so `_meta` provides no authentication. Precedence: in-process
   host, then that channel, then the argument. A stale continuity
   record never fails the ID-2 sender proof.
   Pending (provisional) registrations: between a declared registration's

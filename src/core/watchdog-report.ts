@@ -32,6 +32,7 @@ export const parseWatchdogArgs = (argv: readonly string[], env: NodeJS.ProcessEn
       case "--redis-url": {
         const value = argv[i + 1];
         if (value === undefined || value.startsWith("--")) return { ok: false, reason: `${arg} needs a value` };
+        if (arg === "--redis-url" && value === "") return { ok: false, reason: "--redis-url needs a non-empty value" };
         if (arg === "--config") configPath = value; else explicitUrl = value;
         i += 1;
         break;

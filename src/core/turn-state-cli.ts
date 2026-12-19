@@ -60,13 +60,17 @@ const iso = (s: string): string => new Date(Date.parse(s)).toISOString();
 export const parseTurnStateArgs = (argv: readonly string[], env: NodeJS.ProcessEnv): Parse => {
   let values: Record<string, string | boolean | undefined>;
   try {
-    ({ values } = parseArgs({
-      args: [...argv], strict: true, allowPositionals: false,
+    const parsed = parseArgs({
+      args: [...argv], strict: true, allowPositionals: false, tokens: true,
       options: {
         name: { type: "string" }, state: { type: "string" }, runtime: { type: "string" }, source: { type: "string" }, ttl: { type: "string" },
         since: { type: "string" }, "busy-until": { type: "string" }, reason: { type: "string" }, "clear-busy": { type: "boolean" }, "redis-url": { type: "string" },
       },
-    }) as { values: Record<string, string | boolean | undefined> });
+    });
+    if (parsed.tokens.some((token) => token.kind === "option" && token.name === "redis-url" && token.value === "")) {
+      return fail("--redis-url needs a non-empty value");
+    }
+    values = parsed.values;
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
