@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Redis } from "ioredis";
 import {
-  checkRedisUrl, checkResolvedRedisUrl, InvalidRedisUrlError, ioredisTarget, parseRedisTarget, redactRedisUrl, requireRedisUrl, resolveRedisUrl,
+  checkRedisUrl, checkResolvedRedisUrl, InvalidRedisUrlError, ioredisTarget, parseRedisTarget, redactRedisUrl, REDIS_URL_EXPECTED, requireRedisUrl, resolveRedisUrl,
 } from "../src/core/redis-url.js";
 import { runClaudeHook } from "../src/claude/hook.js";
 import { parseTurnStateArgs } from "../src/core/turn-state-cli.js";
@@ -264,6 +264,38 @@ describe("error messages", () => {
     expect(redactRedisUrl("redis:/x")).toBe("redis:/x");
     expect(redactRedisUrl("unix://relative.sock")).toBe("unix://relative.sock");
     expect(redactRedisUrl("redis://")).toBe("redis://");
+  });
+
+  it.each([
+    ["redis://host?SYNTHSECRET&db=3&family=6", "redis://host?***&db=3&family=6"],
+    ["redis://host?password:SYNTHSECRET=x&db%3DSYNTHSECRET=x", "redis://host?***&***"],
+    ["redis://host?db?SYNTHSECRET=4&family=6#SYNTHFRAGMENT", "redis://host?***&family=6#***"],
+    ["redis://[deadbeef]:6379", "redis://***"],
+    ["redis://host%40SYNTHSECRET:6379", "redis://***"],
+    ["redis://host\\SYNTHSECRET@tail", "redis://***"],
+    ["redis://host/0/SYNTHSECRET@tail", "redis://***"],
+    ["redis://host?db=3#SYNTHSECRET@tail", "redis://***"],
+    ["unix:///run/a@b/redis.sock?db=3&SYNTHSECRET", "unix://***"],
+  ])("shows only allowlisted diagnostic fields for %s", (value, expected) => {
+    expect(redactRedisUrl(value)).toBe(expected);
+  });
+
+  it("masks the ambiguous path in a refused Unix URL", () => {
+    const value = "unix:///SYNTH/PASSWORD@host?db=bad";
+    expect(() => requireRedisUrl(value, "REDIS_URL")).toThrow(
+      /^(?![\s\S]*(?:SYNTH|PASSWORD))Invalid Redis URL from REDIS_URL: "unix:\/\/\*\*\*" \(/u,
+    );
+  });
+
+  it.each([
+    ["redis:/default:12345", "redis:/***", "no host after the scheme"],
+    ["rediss:/default:12345/0?db=3", "rediss:/***", "no host after the scheme"],
+    ["unix:/default:12345", "unix:/***", "unsupported scheme"],
+  ])("masks an ambiguous colon in the single-slash refusal for %s", (value, masked, reason) => {
+    const message = `Invalid Redis URL from REDIS_URL: "${masked}" (${reason}; ${REDIS_URL_EXPECTED})`;
+    expect(redactRedisUrl(value)).toBe(masked);
+    expect(() => requireRedisUrl(value, "REDIS_URL")).toThrow(new InvalidRedisUrlError(message));
+    expect(checkResolvedRedisUrl(undefined, { REDIS_URL: value }, "redis://c/3")).toEqual({ ok: false, reason: message });
   });
 
   it("report a bad port", () => {

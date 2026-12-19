@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { Redis } from "ioredis";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -73,12 +74,13 @@ interface Spawned {
  * (`--port 0`); the bound port is read from its startup line.
  */
 async function spawnHttpServer(
-  env: Record<string, string>
+  env: Record<string, string>,
+  nodeArgs: string[] = []
 ): Promise<Spawned> {
   await ensureBuilt();
   const child = spawn(
     process.execPath,
-    ["dist/transports/http.js", "--port", "0"],
+    [...nodeArgs, "dist/transports/http.js", "--port", "0"],
     {
       cwd: ROOT,
       env: privateRedisEnv({ ...process.env, ...env }, TEST_REDIS_URL),
@@ -736,6 +738,55 @@ describe("HTTP signal shutdown releases owned registrations", () => {
       await redis.quit().catch(() => {});
     }
   }, 60_000); // spawns the HTTP server process; slow under full-suite load
+
+  it("SIGTERM logs a teardown timeout and exits with a pending adoption", async () => {
+    const marker = "test: injected pending adoption";
+    const redisModule = new URL("../dist/mcp-server/redis-client.js", import.meta.url).href;
+    const preload = `
+      import { RedisClient } from ${JSON.stringify(redisModule)};
+      const release = RedisClient.prototype.releaseOwnedRegistration;
+      RedisClient.prototype.releaseOwnedRegistration = function () {
+        this.pendingAdoptions.add(new Promise(() => {}));
+        process.stderr.write(${JSON.stringify(marker + "\n")});
+        return release.call(this);
+      };
+    `;
+    const s = await spawnHttpServer({}, [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+    ]);
+
+    try {
+      await waitHealthy(s);
+      const init = await fetch(`${s.url}/mcp`, {
+        method: "POST",
+        headers: JSON_HEADERS,
+        body: INIT_BODY,
+        signal: AbortSignal.timeout(10_000),
+      });
+      await init.text();
+      expect(init.ok).toBe(true);
+      expect(init.headers.get("mcp-session-id")).toBeTruthy();
+
+      // Wait for close so the child's stderr has drained before checking the logs.
+      const closed = once(s.child, "close", { signal: AbortSignal.timeout(15_000) });
+      s.child.kill("SIGTERM");
+      expect(await closed).toEqual([0, null]);
+      const lines = s.stderr.split(/\r?\n/u);
+      expect(lines).toContain(marker);
+      const timeout = lines.find((line) => line.startsWith('{"event":"shutdown_teardown_timeout"'));
+      expect(timeout).toBeDefined();
+      const event = JSON.parse(timeout!);
+      expect(event.deadline_ms).toBe(5000);
+      expect(event.pending).toBeGreaterThanOrEqual(1);
+    } finally {
+      if (s.child.exitCode === null && s.child.signalCode === null) {
+        const closed = once(s.child, "close", { signal: AbortSignal.timeout(5_000) });
+        s.child.kill("SIGKILL");
+        await closed;
+      }
+    }
+  }, 60_000);
 });
 
 describe("HTTP transport argv parsing (pure parser)", () => {

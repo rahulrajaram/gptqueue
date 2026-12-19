@@ -17,6 +17,7 @@
  * Query options may not name `host`, `port` or `path` on a TCP URL,
  * since ioredis would let them override the visible target.
  */
+import { isIPv6 } from "node:net";
 import { Redis } from "ioredis";
 import { parseRedisSocketUrl } from "./redis-socket-url.js";
 
@@ -149,78 +150,50 @@ export const checkRedisUrl = (value: unknown): RedisUrlCheck => {
     : bad(`ioredis would connect to ${describeTarget(actual)}, not ${describeTarget(parsed.target)}`);
 };
 
-// Query values worth showing in an error; every other value may be a credential
-// (ioredis copies any query option, e.g. password=, into its connection options).
-const SHOWN_QUERY_KEYS = new Set(["db", "family"]);
-
-const redactQuery = (value: string): string => {
-  const hash = value.indexOf("#");
-  const body = hash === -1 ? value : value.slice(0, hash);
-  const fragment = hash === -1 ? "" : "#***";
-  const mark = body.indexOf("?");
-  if (mark === -1) return body + fragment;
-  const pairs = body.slice(mark + 1).split("&").map((pair) => {
-    const eq = pair.indexOf("=");
-    if (eq === -1) return pair;
-    const key = pair.slice(0, eq);
-    return SHOWN_QUERY_KEYS.has(key.toLowerCase()) && /^[0-9]+$/u.test(pair.slice(eq + 1)) ? pair : `${key}=***`;
-  });
-  return `${body.slice(0, mark + 1)}${pairs.join("&")}${fragment}`;
+// Only these literal query names are useful in diagnostics. A bare field or
+// an unrecognized name may itself contain a credential.
+const redactQueryField = (field: string): string => {
+  if (/^(?:db|family)=[0-9]+$/iu.test(field)) return field;
+  const name = /^(db|family|password|username|sentinelPassword)=/iu.exec(field)?.[1];
+  return name === undefined ? "***" : `${name}=***`;
 };
 
-// Any `scheme://` (or a redis/unix scheme with fewer slashes) precedes the authority.
-const AUTHORITY_PREFIX = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:rediss?|unix):\/{0,2})/iu;
-// A host (or bracketed IPv6 literal) with an optional port of at most five digits, or nothing.
-const PLAIN_AUTHORITY = /^(?:(?:\[[^\]]*\]|[^:\[\]]+)(?::[0-9]{1,5})?)?$/u;
-
-/** Whether an `@`-free value's authority is only a host and port, so showing it cannot echo a password. */
-const plainAuthority = (value: string): boolean => {
-  const rest = value.slice(AUTHORITY_PREFIX.exec(value)?.[0].length ?? 0);
-  const stop = rest.search(/[/?#]/u);
-  return PLAIN_AUTHORITY.test(stop === -1 ? rest : rest.slice(0, stop));
+const redactSuffix = (suffix: string): string => {
+  const query = suffix.replace(/#.*$/su, "");
+  const fragment = query === suffix ? "" : "#***";
+  if (query === "") return fragment;
+  return `?${query.slice(1).split("&").map(redactQueryField).join("&")}${fragment}`;
 };
 
-/**
- * The value with any credentials replaced by `***`, for error messages and
- * logs. Everything between the scheme and the last `@` before any `?` or `#`
- * is treated as userinfo (a password may itself contain `@`, `/` or `:`), so no
- * part of it survives. Only numeric db and family query values remain
- * visible, and fragments are masked.
- *
- * An `@` anywhere after the first `?` or `#` is ambiguous: it may end a
- * password that itself contains a raw `?` or `#` (redis://u:pw?x@host), so
- * neither the text before nor after that mark can be shown. Such a value is
- * reduced to its scheme plus `***`. Only a redis, rediss or unix scheme is
- * kept, so a scheme-less `user:pw@host` never shows `user:`.
- *
- * Without any `@`, an authority whose text after `:` is not a plain port
- * (redis://:pw, redis://user:pw, redis://user:) may be a credential whose `@`
- * and host were left off, and the password may run on past a `/`, `?` or `#`.
- * Such a value is reduced to its scheme plus `***` too; host:port stays shown.
- */
+const AUTHORITY_PREFIX = /^(?:((?:rediss?|unix):\/{0,2})|[a-z][a-z0-9+.-]*:\/\/)/iu;
+const DISPLAY_ENDPOINT = /^(?:(?:[a-z0-9._-]+|\[([0-9a-f:.]+)\])(?::[0-9]{1,5})?(\/[a-z0-9._-]*)?)?$/iu;
+// The first socket segment must be free of @ to distinguish it from userinfo.
+const DISPLAY_SOCKET = /^\/[a-z0-9._~+,=-]+(?:\/[a-z0-9._~@+,=-]+)*$/iu;
+
+/** Show recognizable endpoint fields and mask potentially credential-bearing text. */
 export const redactRedisUrl = (value: string): string => {
-  const scheme = /^(?:rediss?|unix):\/{0,2}/iu.exec(value)?.[0] ?? "";
-  const end = value.search(/[?#]/u);
-  if (end !== -1 && value.includes("@", end)) return `${scheme}***`;
-  const body = end === -1 ? value : value.slice(0, end);
-  const prefix = AUTHORITY_PREFIX.exec(body)?.[0];
-  if (prefix !== undefined && body.slice(prefix.length).startsWith("/")) return `${scheme}***`;
-  if (value.startsWith("/")) {
-    if (body.includes("//") || body.includes(":") || /^\/[^/]*@/u.test(body)) return "***";
-    return redactQuery(value);
+  const body = value.split(/[?#]/u, 1)[0] ?? "";
+  const suffix = value.slice(body.length);
+  const prefix = AUTHORITY_PREFIX.exec(body);
+  const masked = `${prefix?.[1] ?? ""}***`;
+  // A raw ? or # in a password can put its closing @ in the suffix.
+  if (suffix.includes("@")) return masked;
+
+  const rest = body.slice(prefix?.[0].length ?? 0);
+  if (prefix !== null && rest.startsWith("/")) return masked;
+  if (prefix === null && DISPLAY_SOCKET.test(rest)) {
+    return body + redactSuffix(suffix);
   }
-  const at = body.lastIndexOf("@");
-  if (at !== -1 && body.slice(prefix?.length ?? 0, at).includes("/")) return scheme + "***";
-  const target = body.slice(at === -1 ? (prefix?.length ?? 0) : at + 1);
-  // An @ in a malformed path can precede more userinfo. Only display a
-  // recognizable endpoint after it, never arbitrary rejected text.
-  if (at !== -1 && target !== "" && !/^(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])(?::[0-9]{1,5})?(?:\/[0-9]*)?$/iu.test(target)) {
-    return scheme + "***";
-  }
-  const slash = scheme.endsWith(":/") && at === -1 ? 0 : target.indexOf("/");
-  if (slash !== -1 && target.includes(":", slash)) return `${scheme}***`;
-  if (at === -1) return plainAuthority(value) ? redactQuery(value) : `${scheme}***`;
-  return `${scheme}***${redactQuery(value.slice(at))}`;
+
+  const at = rest.lastIndexOf("@");
+  // A single slash starts a path, so a colon there is ambiguous even before digits.
+  if (at === -1 && prefix?.[1]?.endsWith(":/") && rest.includes(":")) return masked;
+  const endpoint = DISPLAY_ENDPOINT.exec(rest.slice(at + 1));
+  if (!endpoint || (endpoint[1] !== undefined && !isIPv6(endpoint[1]))) return masked;
+  if (at === -1) return body + redactSuffix(suffix);
+  // Slashes before @ blur the authority boundary. After @, show only a numeric db.
+  if (/[/\\]/u.test(rest.slice(0, at)) || !/^(?:\/[0-9]*)?$/u.test(endpoint[2] ?? "")) return masked;
+  return `${masked}@${endpoint[0]}${redactSuffix(suffix)}`;
 };
 
 /** The error message for a refused value: names the source and the redacted value. */
