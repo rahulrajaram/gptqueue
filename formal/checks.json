@@ -1,0 +1,48 @@
+{
+  "SessionLifecycle": {
+    "41b1fcf": {
+      "violations": {
+        "NoRetiredHeartbeat": ["Retire", "CommitBeat"],
+        "NoRetiredLease": ["Retire", "RefreshLease"],
+        "RetiredSessionPreserved": ["Retire", "ReleaseHeartbeat"]
+      }
+    },
+    "dd3aec5": {
+      "clean": ["NoRetiredHeartbeat", "NoRetiredLease", "RetiredSessionPreserved"],
+      "violations": {
+        "NoSourceHeartbeatAfterMove": ["CommitAdoption", "CommitBeat"],
+        "NoTimerAfterShutdown": ["Shutdown", "ReplyAdoption"],
+        "PeerAddressValidAtFinalCheck": ["CommitAdoption", "PublishResume"]
+      }
+    }
+  },
+  "BindingLifecycle": {
+    "41b1fcf": {
+      "violations": {
+        "AdoptionBindsTransferredSession": ["MoveRecord", "FinishAdoption"],
+        "ResumePreservesNewBinding": ["FinishRelease", "FinishResume"],
+        "StaleAdoptionPreservesBindingAndRetainsRegistration": ["MoveRecord", "FinishRelease", "FinishAdoption"]
+      }
+    },
+    "dd3aec5": {
+      "clean": [
+        "AdoptionBindsTransferredSession",
+        "ReleaseClosesOnlyOwnedSessions",
+        "ResumePreservesNewBinding",
+        "StaleAdoptionPreservesBindingAndRetainsRegistration"
+      ],
+      "violations": {
+        "ClosePreservesOtherIdentity": ["FinishResume", "FinishClose"],
+        "ResumeCommitsLiveAddress": ["CloseRecord", "FinishResume"]
+      }
+    }
+  },
+  "RuntimePublication": {
+    "dd3aec5": {
+      "violations": {
+        "SettledPublication": ["FinishRefresh", "FinishReconnect"],
+        "PublishedProof": ["Publish", "RecordReconnect"]
+      }
+    }
+  }
+}

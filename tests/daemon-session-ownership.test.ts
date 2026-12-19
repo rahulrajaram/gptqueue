@@ -1427,6 +1427,72 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       }
     });
 
+    it("does not restart refresh or notify when a committed adoption reply arrives after shutdown", async () => {
+      const owner = client({ backgroundRefresh: true });
+      const { adopt } = await borrowProvisional(owner, owner);
+      const observer = vi.fn();
+      owner.onIdentityChange(observer);
+      const gate = pauseOnce();
+      const connection = owner.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const paused = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+        const reply = await evalScript(...args);
+        expect(reply).toBe(1);
+        await gate.pause();
+        return reply;
+      });
+      const lease = vi.spyOn(owner.sessions, "startLeaseRefresh");
+      const adopting = adopt();
+      try {
+        await gate.waitFor(adopting);
+        await withinDeadline(owner.shutdown(500));
+        gate.release();
+        await withinDeadline(adopting);
+        expect(lease).not.toHaveBeenCalled();
+        expect(owner["heartbeatTimer"]).toBeNull();
+        expect(observer).not.toHaveBeenCalled();
+      } finally {
+        gate.release();
+        await withinDeadline(adopting).catch(() => {});
+        lease.mockRestore();
+        paused.mockRestore();
+        owner.forceDisconnect();
+      }
+    });
+
+    it.runIf(process.env.GPTQ_CHECK_CLOSE_ADOPTION === "1")(
+      "checks the local binding after an overlapping close and adoption",
+      async () => {
+        const c = client();
+        const { sessionId, adopt } = await withinDeadline(borrowProvisional(c, c));
+        await withinDeadline(c.adapterConnection.ping());
+        const blocked = pauseOnce();
+        const connection = c.adapterConnection;
+        const evalScript = connection.eval.bind(connection);
+        const paused = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+          expect(args[2]).toBe(SESSION_KEYS.agentSessions("adopt-provisional"));
+          await blocked.pause();
+          return evalScript(...args);
+        });
+        const close = c.closeCurrentSession();
+        try {
+          await blocked.waitFor(close);
+          await withinDeadline(adopt());
+          expect(c.agentName).toBe("adopt-target");
+          blocked.release();
+          await withinDeadline(close);
+
+          const record = await withinDeadline(c.sessions.getSession(sessionId));
+          if (c.sessionId === sessionId) expect(record?.agent_name).toBe(c.agentName);
+        } finally {
+          blocked.release();
+          await withinDeadline(close).catch(() => {});
+          paused.mockRestore();
+          c.forceDisconnect();
+        }
+      },
+    );
+
     it("releases a registration this connection already owned, so nothing is orphaned", async () => {
       const c = client();
       const owned = await c.register("both", "adopt-owned");
