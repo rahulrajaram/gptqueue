@@ -1182,6 +1182,8 @@ export class RedisClient {
   /**
    * Automatic-teardown release: close only a registration THIS connection owns.
    * A borrowed registration is left as its owner had it (only our refresh stops).
+   * Returns the primary owned registration's name, or null when there is no
+   * primary. Retained registrations are cleaned up without contributing a name.
    */
   async releaseOwnedRegistration(): Promise<string | null> {
     // Redis may have transferred ownership before the adoption reply updates our records.

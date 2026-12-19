@@ -132,8 +132,9 @@ export const SESSION_KEYS = {
    * ID-5 publication marker of one provisional registration attempt (string
    * "1", EX TASK_LEDGER_TTL_SECONDS). Set only by the audited publication of
    * that attempt, in the same script. A ledger carrying `to_runtime_attempt`
-   * enforces its runtime only while this marker exists; otherwise (the attempt
-   * rolled back or never published) the reply gets generic unverified handling.
+   * enforces its runtime only while this marker exists. Without it, ordinary
+   * replies get generic unverified handling, and the ledger cannot authorize
+   * forwarding to an adopted requester.
    */
   runtimeAttemptPublished: (attempt: string) => `gptq:runtime-attempt-published:${attempt}`,
   /** Adoption of a specific live session, keyed by its non-bearer tag. */

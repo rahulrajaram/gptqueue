@@ -130,7 +130,10 @@ sequence explicitly with correlation ids in payloads.
     HTTP or other MCP clients that declare none (no `runtime_identity` on
     `register_agent`), and every task ledgered before this upgrade. The server logs
     `{"event":"reply_registration_unverified",...}` to stderr for each such
-    reply.
+    reply. This fallback applies only to ordinary replies and also covers
+    runtimes ledgered from unpublished provisional registration attempts.
+    Unverified replies cannot be forwarded to an adopted requester, even if
+    the replier's current runtime proof matches the unpublished evidence.
   Runtimes are recorded by: codex and pi sidecars (runtime-mailbox binding);
   OpenCode (native session id), the Claude Code stdio server (Claude session
   id, else the Claude process) and the agy sentinel (conversation id), through

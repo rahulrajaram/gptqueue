@@ -647,6 +647,9 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       try {
         await Promise.race([replyReady, adopting.then(() => { throw new Error("Adoption finished before the gated reply"); })]);
         expect(await c.reconnectSession(replacement.session_id)).toBe(replacement.name);
+        // The stale adoption reply will not start a target heartbeat. Seed one
+        // to verify that teardown frees the target when it closes the last session.
+        await redis.set(SESSION_KEYS.heartbeat("adopt-target"), "1", "EX", 60);
         const heartbeatTimer = c["heartbeatTimer"];
         if (teardown === "during the delayed reply") {
           releasing = c.releaseOwnedRegistration();
@@ -665,9 +668,12 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
         }
 
         const [, released] = await Promise.all([adopting, releasing]);
+        // The replacement is borrowed and the adopted session is retained for
+        // cleanup, so there is no primary owned registration to return.
         expect(released).toBeNull();
         expect(await sessionExists(sessionId)).toBe(false);
         expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-target"), sessionId)).toBe(0);
+        expect(await heartbeatAlive("adopt-target")).toBe(false);
         expect(await redis.hget(SESSION_KEYS.session(replacement.session_id), "agent_name")).toBe(replacement.name);
         expect(await redis.exists(SESSION_KEYS.lease(replacement.session_id))).toBe(1);
         expect(await heartbeatAlive(replacement.name)).toBe(true);
