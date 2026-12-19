@@ -259,6 +259,37 @@ describe("session cleanup ownership", () => {
     }
   });
 
+  it("shares the reads and publication for simultaneous reconnects to the same session", async () => {
+    const session = await withinDeadline(client().register("both", "simultaneous-resume"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const gate = pauseOnce();
+    const getSession = borrower.sessions.getSession.bind(borrower.sessions);
+    const sessionRead = vi.spyOn(borrower.sessions, "getSession").mockImplementationOnce(async (id) => {
+      await gate.pause();
+      return getSession(id);
+    });
+    const retirementRead = vi.spyOn(borrower.sessions, "isRetired");
+
+    const first = borrower.reconnectSession(session.session_id);
+    const second = borrower.reconnectSession(session.session_id);
+    const both = Promise.all([first, second]);
+    try {
+      await gate.waitFor(both);
+      gate.release();
+      await expect(withinDeadline(both)).resolves.toEqual([session.name, session.name]);
+      expect(sessionRead.mock.calls).toEqual([[session.session_id]]);
+      expect(retirementRead.mock.calls).toEqual([[session.name]]);
+      expect(observer.mock.calls).toEqual([[session.name, session.session_id]]);
+    } finally {
+      gate.release();
+      await withinDeadline(Promise.allSettled([first, second])).catch(() => {});
+      sessionRead.mockRestore();
+      retirementRead.mockRestore();
+    }
+  });
+
   it.each([
     ["ensureSession", "same"],
     ["ensureSession", "unrelated"],
@@ -816,6 +847,97 @@ describe("session cleanup ownership", () => {
       proof.mockRestore();
     }
   });
+
+  it("rejects a superseded fresh reconnect so the newer valid candidate can publish", async () => {
+    const b = await withinDeadline(client().register("both", "fresh-superseded-b"));
+    const c = await withinDeadline(client().register("both", "fresh-superseded-c"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const bGate = pauseOnce();
+    const cGate = pauseOnce();
+    const proof = pauseRuntimeProof(borrower, new Map([
+      [SESSION_KEYS.runtimeProof(b.name), bGate],
+      [SESSION_KEYS.runtimeProof(c.name), cGate],
+    ]));
+
+    const reconnectingB = borrower.reconnectSession(b.session_id);
+    let reconnectingC: Promise<string> | undefined;
+    try {
+      await bGate.waitFor(reconnectingB);
+      reconnectingC = borrower.reconnectSession(c.session_id);
+      await cGate.waitFor(reconnectingC);
+      // Both sessions remain valid; releasing the superseded B first must not
+      // let it publish ahead of the still-pending newer candidate C.
+      bGate.release();
+      await expect(withinDeadline(reconnectingB)).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+      expect(observer).not.toHaveBeenCalled();
+      cGate.release();
+      await expect(withinDeadline(reconnectingC)).resolves.toBe(c.name);
+      expect(borrower.agentName).toBe(c.name);
+      expect(borrower.sessionId).toBe(c.session_id);
+      expect(borrower.ownsRegistration).toBe(false);
+      expect(observer.mock.calls).toEqual([[c.name, c.session_id]]);
+    } finally {
+      cGate.release();
+      bGate.release();
+      await withinDeadline(Promise.allSettled([reconnectingB, reconnectingC])).catch(() => {});
+      proof.mockRestore();
+    }
+  });
+
+  it("publishes a fresh reconnect after a later candidate fails retirement validation", async () => {
+    const b = await withinDeadline(client().register("both", "fresh-overlap-b"));
+    const c = await withinDeadline(client().register("both", "fresh-overlap-c"));
+    const borrower = client();
+    const observer = vi.fn();
+    borrower.onIdentityChange(observer);
+    const bGate = pauseOnce();
+    const cGate = pauseOnce();
+    const proof = pauseRuntimeProof(borrower, new Map([
+      [SESSION_KEYS.runtimeProof(b.name), bGate],
+      [SESSION_KEYS.runtimeProof(c.name), cGate],
+    ]));
+
+    const reconnectingB = borrower.reconnectSession(b.session_id);
+    let reconnectingC: Promise<string> | undefined;
+    try {
+      await bGate.waitFor(reconnectingB);
+      reconnectingC = borrower.reconnectSession(c.session_id);
+      await cGate.waitFor(reconnectingC);
+      await withinDeadline(redis.set(SESSION_KEYS.retired(c.name), "1"));
+      cGate.release();
+      await expect(withinDeadline(reconnectingC)).rejects.toMatchObject({ code: "AGENT_NAME_RETIRED" });
+      bGate.release();
+      await expect(withinDeadline(reconnectingB)).resolves.toBe(b.name);
+      expect(borrower.agentName).toBe(b.name);
+      expect(borrower.sessionId).toBe(b.session_id);
+      expect(borrower.ownsRegistration).toBe(false);
+      expect(observer.mock.calls).toEqual([[b.name, b.session_id]]);
+    } finally {
+      cGate.release();
+      bGate.release();
+      await withinDeadline(Promise.allSettled([reconnectingB, reconnectingC])).catch(() => {});
+      proof.mockRestore();
+    }
+  });
+
+  it.each(["shutdown", "forceDisconnect"] as const)(
+    "publishes a null identity when releasing a borrowed session after %s", async (close) => {
+      const session = await withinDeadline(client().register("both", "release-after-close"));
+      const borrower = client();
+      await withinDeadline(borrower.reconnectSession(session.session_id));
+      const observer = vi.fn();
+      borrower.onIdentityChange(observer);
+
+      await withinDeadline(Promise.resolve(borrower[close]()));
+      await expect(withinDeadline(borrower.releaseOwnedRegistration())).resolves.toBeNull();
+      expect(observer.mock.calls).toEqual([[null, null]]);
+      expect(borrower.agentName).toBeNull();
+      expect(borrower.sessionId).toBeNull();
+      expect(await withinDeadline(sessionExists(session.session_id))).toBe(true);
+    },
+  );
 
   it("OWNED A then BORROWED B: teardown releases A (no leak) and leaves B alone", async () => {
     const holderB = client();

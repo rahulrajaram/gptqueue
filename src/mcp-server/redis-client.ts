@@ -190,6 +190,8 @@ export class RedisClient {
   private get _ownership(): SessionBindingState["ownership"] { return this.binding.ownership; }
   /** Set only after restoreRuntimeMailbox verified the service mapping. Rechecked by admission Lua. */
   private verifiedRuntimeMapping: RuntimeMapping | null = null;
+  // Share queued starts only until the first caller begins validation.
+  private readonly scheduledResumes = new Map<string, Promise<string>>();
   private pendingResume: PendingResume | null = null;
   private readonly pendingAdoptions = new Set<Promise<void>>();
   /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
@@ -220,7 +222,7 @@ export class RedisClient {
 
   private notifyIdentity(): void {
     for (const observer of this.identityObservers) {
-      if (this.closing) return;
+      if (this.closing && (this.binding.name !== null || this.binding.sessionId !== null)) return;
       try { observer(this.binding.name, this.binding.sessionId); } catch { /* observers are advisory */ }
     }
   }
@@ -634,16 +636,23 @@ export class RedisClient {
   private async resume(sessionId: string, useCache: boolean): Promise<string> {
     this.assertConnectionOpen();
     if (this.pendingResume?.sessionId === sessionId) return this.pendingResume.done;
+    const startKey = `${useCache ? "ensure" : "reconnect"}:${sessionId}`;
+    const scheduled = this.scheduledResumes.get(startKey);
+    if (scheduled) return scheduled;
     const pending: PendingResume = {
       sessionId,
       candidate: null,
-      done: Promise.resolve().then(() => this.resumeBinding(pending, useCache)).finally(() => {
+      done: Promise.resolve().then(() => {
+        this.scheduledResumes.delete(startKey);
+        return this.resumeBinding(pending, useCache);
+      }).finally(() => {
         if (this.pendingResume === pending) this.pendingResume = null;
       }).then((name) => {
         this.assertConnectionOpen();
         return name;
       }),
     };
+    this.scheduledResumes.set(startKey, pending.done);
     return pending.done;
   }
 
@@ -659,7 +668,10 @@ export class RedisClient {
       let staged = this.pendingResume === pending;
       const isCurrent = () => {
         this.assertConnectionOpen();
-        if (this.binding.generation === generation && (!staged || this.pendingResume === pending)) return true;
+        // A staged resume is superseded while another candidate still holds
+        // the slot; a cleared slot belongs to a candidate that settled or failed.
+        if (this.binding.generation === generation
+          && (!staged || this.pendingResume === pending || this.pendingResume === null)) return true;
         if (this.binding.sessionId === sessionId) return false;
         throw changed();
       };
