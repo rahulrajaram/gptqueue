@@ -14,6 +14,11 @@ import type { SessionRecord, LeaseState, AgentPresence } from "./types.js";
 import { GptQueueError } from "../mcp-server/errors.js";
 import { sessionTag } from "./session-tag.js";
 import { auditFieldList, auditOrGapLua, REGISTRATION_AUDIT_MAXLEN, type RegistrationAuditEvent } from "./registration-audit.js";
+import { continuityLua, RUNTIME_CONTINUITY_TTL_SECONDS, type ContinuityRecord } from "./runtime-continuity.js";
+
+/** ARGV tail carrying an ID-5 continuity record (or none) into the provisional write. */
+const pendingProofArgs = (continuity?: ContinuityRecord): Array<string | number> =>
+  [continuity?.key ?? "", continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS];
 
 /** KEYS order shared by the registry rollback scripts below. */
 const REGISTRY_ROLLBACK_KEYS = [
@@ -157,6 +162,8 @@ export interface ClaimOptions {
    * any mark, so a sweep can only ever retire a name its holder declared.
    */
   readonly provisional?: boolean;
+  /** ID-5: the registrant's continuity record, published atomically with the provisional value. */
+  readonly continuity?: ContinuityRecord;
 }
 
 /*
@@ -176,6 +183,16 @@ export interface ClaimOptions {
  * it equals the pending one; its restore value is then carried forward.
  * Otherwise the current value (completed, or none) is what to restore. All
  * reads precede the writes. ARGV: 1 name, 2 value.
+ *
+ * ID-5: KEYS[6] is the name's pending runtime proof
+ * (SESSION_KEYS.runtimeProofPending). An identity-bearing registrant passes
+ * ARGV[3] continuity key, ARGV[4] its value, ARGV[5] ttl, recorded there as
+ * {key, value, registration = ARGV[2]} in this same step, so the provisional
+ * value is never visible without its runtime evidence. Any other registrant
+ * (ARGV[3] empty) clears it, so a generic registration never inherits stale
+ * pending evidence. The completed runtime proof and the continuity key are
+ * never written here: only an audited publication records them, so a failed
+ * attempt cannot re-point a completed owner's runtime.
  */
 const WRITE_PROVISIONAL_REGISTRY_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
@@ -184,6 +201,8 @@ local pend = redis.call('HGET', KEYS[2], ARGV[1])
 local carried = redis.call('HGET', KEYS[3], ARGV[1])
 local restore = prev
 if prev and prev == pend then restore = carried end
+local evidence = nil
+if ARGV[3] ~= '' then evidence = cjson.encode({key = ARGV[3], value = ARGV[4], registration = ARGV[2]}) end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
 if restore then
@@ -192,22 +211,32 @@ else
   redis.call('HDEL', KEYS[3], ARGV[1])
 end
 redis.call('DEL', KEYS[5])
+if evidence then redis.call('SET', KEYS[6], evidence, 'EX', tonumber(ARGV[5]))
+else redis.call('DEL', KEYS[6]) end
 return 1
 `;
 
 /**
  * Undo this attempt's provisional value v. When the registry no longer holds
  * v a later write owns the name and nothing is restored, but a pending entry
- * still equal to v is cleared. Otherwise restore the last completed value (or
- * delete the entry over a free name) and clear the bookkeeping.
- * ARGV: 1 name, 2 v. Returns 1 when it undid the write.
+ * or pending runtime proof (KEYS[5]) still for v is cleared. Otherwise
+ * restore the last completed value (or delete the entry over a free name) and
+ * clear the bookkeeping and the pending runtime proof. The completed proof
+ * and continuity keys were never touched, so nothing else is put back. All
+ * reads precede the writes. ARGV: 1 name, 2 v. Returns 1 when it undid the write.
  */
 const UNDO_REGISTRY_WRITE_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then
-  if redis.call('HGET', KEYS[2], ARGV[1]) == ARGV[2] then
-    redis.call('HDEL', KEYS[2], ARGV[1])
-  end
+local current = redis.call('HGET', KEYS[1], ARGV[1])
+local pend = redis.call('HGET', KEYS[2], ARGV[1])
+local ownsEvidence = false
+if redis.call('TYPE', KEYS[5]).ok == 'string' then
+  local ok, evidence = pcall(cjson.decode, redis.call('GET', KEYS[5]))
+  ownsEvidence = ok and type(evidence) == 'table' and evidence.registration == ARGV[2]
+end
+if current ~= ARGV[2] then
+  if pend == ARGV[2] then redis.call('HDEL', KEYS[2], ARGV[1]) end
+  if ownsEvidence then redis.call('DEL', KEYS[5]) end
   return 0
 end
 local restore = redis.call('HGET', KEYS[3], ARGV[1])
@@ -218,15 +247,20 @@ else
 end
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[5])
 return 1
 `;
 
-/** Publish a completed registry value and drop the name's rollback state. ARGV: 1 name, 2 value. */
+/**
+ * Publish a completed registry value and drop the name's rollback state and
+ * pending runtime proof (KEYS[5]). ARGV: 1 name, 2 value.
+ */
 const PUBLISH_REGISTRATION_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[5])
 return 1
 `;
 
@@ -240,24 +274,33 @@ return 1
  * are type-checked before the first write and such a failure changes nothing.
  * The audit never fails it: audit_or_gap appends the event, or, when the
  * audit key is unusable, records an audit gap and the publish still commits.
- * KEYS[4] audit stream, KEYS[5] gap marker; ARGV 3 MAXLEN, then the event's
- * field/value pairs. Returns 1 audited, 0 published with an audit gap.
+ * KEYS[4] audit stream, KEYS[5] gap marker; ARGV 3 MAXLEN, 4 continuity
+ * value, 5 continuity ttl, then the event's field/value pairs. Returns 1
+ * audited, 0 published with an audit gap.
+ * KEYS[7] is the name's pending runtime proof, cleared here: a published value
+ * is never provisional. ID-5: an identity-bearing registrant passes KEYS[8],
+ * its continuity key; the new value's runtime proof and continuity value are
+ * then recorded in this same step (best effort); neither key is written by
+ * any earlier registration step.
  */
 const PUBLISH_REGISTRATION_AUDITED_SCRIPT = `
 ${auditOrGapLua}
+${continuityLua}
 if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
 for i = 1, 3 do
   local t = redis.call('TYPE', KEYS[i]).ok
   if t ~= 'hash' and t ~= 'none' then return redis.error_reply('WRONGTYPE registration key ' .. KEYS[i] .. ' is ' .. t) end
 end
 local fields = {}
-for i = 4, #ARGV do fields[#fields + 1] = ARGV[i] end
+for i = 6, #ARGV do fields[#fields + 1] = ARGV[i] end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[7])
 -- A new session must re-establish its trusted native mapping. This prevents
 -- an exact-byte registration replay from inheriting the prior holder's proof.
 redis.call('DEL', 'gptq:runtime-proof:' .. ARGV[1])
+if KEYS[8] then record_continuity('gptq:runtime-proof:' .. ARGV[1], KEYS[8], ARGV[4], ARGV[2], tonumber(ARGV[5])) end
 return audit_or_gap(KEYS[4], KEYS[5], ARGV[3], fields)
 `;
 
@@ -394,12 +437,14 @@ export class SessionStore {
       // tombstone a retired holder of that name left behind.
       const published = await this.redis.eval(
         WRITE_PROVISIONAL_REGISTRY_SCRIPT,
-        5,
+        6,
         ...REGISTRY_ROLLBACK_KEYS,
         SESSION_KEYS.retired(agentName),
         SESSION_KEYS.forward(agentName),
+        SESSION_KEYS.runtimeProofPending(agentName),
         agentName,
-        written
+        written,
+        ...pendingProofArgs(options.continuity)
       );
       if (published !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
     } catch (error) {
@@ -429,17 +474,20 @@ export class SessionStore {
    * rollback bookkeeping in one step. Every writer of a completed value goes
    * through this, so a failed attempt's undo can never overwrite it.
    */
-  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent): Promise<void> {
+  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent, continuity?: ContinuityRecord): Promise<void> {
     if (audit === undefined) {
       // A metadata republish of an already-audited session.
-      const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 4, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName), agentName, value);
+      const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 5, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName),
+        SESSION_KEYS.runtimeProofPending(agentName), agentName, value);
       if (result !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
       return;
     }
     // Best-effort audit: an unusable audit key records a gap, never a failure.
-    const result = await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, 6, ...REGISTRY_ROLLBACK_KEYS,
+    const result = await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, continuity ? 8 : 7, ...REGISTRY_ROLLBACK_KEYS,
       SESSION_KEYS.registrationAudit, SESSION_KEYS.registrationAuditGap, SESSION_KEYS.retired(agentName),
-      agentName, value, REGISTRATION_AUDIT_MAXLEN, ...auditFieldList(audit));
+      SESSION_KEYS.runtimeProofPending(agentName),
+      ...(continuity ? [continuity.key] : []),
+      agentName, value, REGISTRATION_AUDIT_MAXLEN, continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS, ...auditFieldList(audit));
     if (result === -1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
   }
 
@@ -450,9 +498,10 @@ export class SessionStore {
   async undoRegistryWrite(write: RegistryWrite): Promise<boolean> {
     const undone = await this.redis.eval(
       UNDO_REGISTRY_WRITE_SCRIPT,
-      4,
+      5,
       ...REGISTRY_ROLLBACK_KEYS,
       SESSION_KEYS.retired(write.agent_name),
+      SESSION_KEYS.runtimeProofPending(write.agent_name),
       write.agent_name,
       write.written
     );

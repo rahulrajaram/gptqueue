@@ -16,7 +16,7 @@ import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
-import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { continuityRecord, recordRuntimeContinuity, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
 
 export type RuntimeIdentitySource = "host" | "channel" | "registration";
 const RUNTIME_SOURCE_RANK: Readonly<Record<RuntimeIdentitySource, number>> = Object.freeze({ host: 3, channel: 2, registration: 1 });
@@ -259,12 +259,24 @@ export class RedisClient {
   private adoptRegistrationRuntimeIdentity(declared: RegistrationRuntimeIdentity | undefined): void {
     if (!declared) return;
     const current = this.runtimeContinuitySource;
-    if (current !== null && RUNTIME_SOURCE_RANK[current] > RUNTIME_SOURCE_RANK[declared.source]) {
+    if (this.outranks(declared)) {
       process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: `${current}_declared`, client: declared.identity.client })}\n`);
       return;
     }
     this.runtimeContinuity = Object.freeze({ ...declared.identity });
     this.runtimeContinuitySource = declared.source;
+  }
+
+  /** True when the identity this client already holds outranks `declared` (RUNTIME_SOURCE_RANK). */
+  private outranks(declared: RegistrationRuntimeIdentity): boolean {
+    const current = this.runtimeContinuitySource;
+    return current !== null && RUNTIME_SOURCE_RANK[current] > RUNTIME_SOURCE_RANK[declared.source];
+  }
+
+  /** The identity a registration carrying `declared` would record, without adopting it. */
+  private registrationContinuity(name: string, declared: RegistrationRuntimeIdentity | undefined): ContinuityRecord | undefined {
+    const identity = declared && !this.outranks(declared) ? declared.identity : this.runtimeContinuity;
+    return identity ? continuityRecord(identity, name) : undefined;
   }
 
   /** Record (or refresh) this runtime's continuity for the held name; best effort. */
@@ -632,6 +644,11 @@ export class RedisClient {
     }
 
 
+    // ID-5: the registry value is never visible without its runtime proof, from
+    // the provisional write through publication (a task ledgered in between
+    // would carry no runtime). The identity is adopted only once published.
+    const continuity = this.registrationContinuity(name, options.runtimeIdentity);
+
     // Create a new session
     let session: Awaited<ReturnType<SessionStore["createSession"]>>;
     try {
@@ -640,7 +657,7 @@ export class RedisClient {
         role as "publisher" | "consumer" | "both",
         description,
         undefined,
-        { shared, selfSessionId: this._sessionId, provisional: options.provisional }
+        { shared, selfSessionId: this._sessionId, provisional: options.provisional, continuity }
       );
     } catch (error) {
       // D4: the old identity keeps serving — restore the heartbeat the
@@ -751,10 +768,10 @@ export class RedisClient {
     // bookkeeping, so no failed attempt's undo can overwrite it (R2).
     // The registration audit event rides along; it is best-effort and never
     // fails this publish (an unusable audit key records an audit gap).
-    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata));
+    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity);
     await this.mailbox.ensureMailbox(name);
-    // ID-5: before any task can be ledgered against this registration.
     this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity);
+    // Session-fenced re-record: sets the sender mapping, logs a best-effort failure.
     await this.refreshRuntimeContinuity();
 
     // Start both session lease refresh and legacy heartbeat

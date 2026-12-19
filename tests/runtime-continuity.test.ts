@@ -119,6 +119,34 @@ describe("runtime continuity across a restart (ID-5)", () => {
     }
   });
 
+  it.each(["provisional", "published", "registered"] as const)(
+    "register publishes a name only with usable continuity (task sent once %s)", async (phase) => {
+      const requester = actor(), first = actor(), second = actor();
+      await requester.register("both", "requester");
+      const params = registerAgentSchema.parse({ name: "replier", role: "both", description: "d", runtime_identity: { client: "http", runtime_id: "r" } });
+      const sendTask = async (content: string) => (await send(requester, { to: "replier", type: "task", content })).message_id as string;
+      let taskId = "";
+      // provisional: after createSession's registry write, before publication.
+      const sessions = first.sessions, publish = sessions.publishRegistration.bind(sessions);
+      sessions.publishRegistration = async (...args) => {
+        if (phase === "provisional") taskId = await sendTask("provisional");
+        return publish(...args);
+      };
+      // published: after publication, before the client finishes registering.
+      const box = first["mailbox"], ensure = box.ensureMailbox.bind(box);
+      box.ensureMailbox = async (name: string) => {
+        if (phase === "published") taskId = await sendTask("concurrent");
+        await ensure(name);
+      };
+      await registerAgent(first, params);
+      if (phase === "registered") taskId = await sendTask("after");
+      await first.closeCurrentSession();
+      await tick();
+      await registerAgent(second, { ...params, runtime_identity: { client: "http", runtime_id: "other" } });
+      await expect(send(second, { to: "requester", type: "result", content: "ok", in_reply_to: taskId }))
+        .rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
+    });
+
   it("a stale or missing continuity record never fails the sender proof (ID-2 rests on the session)", async () => {
     const identity: RuntimeContinuityIdentity = { client: "opencode", runtimeId: `ses_${randomUUID()}`, workingDirectory: "/w" };
     const peer = actor();

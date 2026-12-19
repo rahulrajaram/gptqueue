@@ -12,7 +12,11 @@
  *   - `gptq:runtime-proof:<agent>` naming that key, its value and the
  *     agent's current registry value.
  *
- * A task's ledger copies the proof (bounded-push*.lua); a restarted replier
+ * Both are written only when a registration is published. While it is
+ * provisional its evidence lives in `gptq:runtime-proof-pending:<agent>`
+ * (SessionStore), so a failed attempt never touches a completed owner's keys.
+ * A task's ledger copies the proof, or that pending evidence while its
+ * registration is the exact current registry value (bounded-push*.lua); a restarted replier
  * that re-records the same key and value passes the same_runtime check
  * instead of RECIPIENT_REGISTRATION_CHANGED. The identifiers are not secrets
  * (a Claude session id, an OpenCode session id, an agy conversation id, a
@@ -100,39 +104,64 @@ export const isSuppliedContinuityValue = (value: string): boolean => {
 };
 
 /**
+ * The one continuity writer, shared by the refresh below and by the registry
+ * scripts in session-store.ts, so a registration can publish its value and its
+ * runtime proof in one atomic step (a task ledgered in between would carry no
+ * runtime, and a different runtime could then answer it as "unverified").
+ * record_continuity(proof key, continuity key, value, registration, ttl)
+ * returns 1 recorded, 2 a bound runtime-mailbox proof owns the agent (left
+ * untouched), 3 the proof key is unusable (left untouched; continuity is best
+ * effort and never fails the caller's other writes). Only completed
+ * registrations record here; a provisional one keeps its evidence in
+ * SESSION_KEYS.runtimeProofPending until its audited publication.
+ */
+export const continuityLua = `
+local function record_continuity(proof_key, key, value, registration, ttl)
+  local t = redis.call('TYPE', proof_key).ok
+  if t ~= 'string' and t ~= 'none' then return 3 end
+  local existing = redis.call('GET', proof_key)
+  if existing then
+    local ok, proof = pcall(cjson.decode, existing)
+    if ok and type(proof) == 'table' and type(proof.key) == 'string'
+        and string.sub(proof.key, 1, 21) == 'gptq:runtime-mailbox:' then return 2 end
+  end
+  local proof = {key = key, value = value, registration = registration}
+  redis.call('SET', key, value, 'EX', ttl)
+  redis.call('SET', proof_key, cjson.encode(proof), 'EX', ttl)
+  return 1
+end
+`;
+
+/**
  * KEYS: 1 continuity key, 2 session hash, 3 session lease, 4 agent sessions,
  * 5 registry, 6 runtime proof. ARGV: 1 value, 2 agent, 3 session id, 4 ttl.
- * Returns 1 recorded, 0 the session does not hold the agent (nothing written),
- * 2 a bound runtime-mailbox proof owns this agent (left untouched).
+ * Returns record_continuity's reply, or 0 when the session does not hold the
+ * agent (nothing written).
  */
 const RECORD_SCRIPT = `
+${continuityLua}
 if redis.call('HGET', KEYS[2], 'agent_name') ~= ARGV[2]
     or redis.call('EXISTS', KEYS[3]) ~= 1
     or redis.call('SISMEMBER', KEYS[4], ARGV[3]) ~= 1 then return 0 end
 local registration = redis.call('HGET', KEYS[5], ARGV[2])
 if not registration then return 0 end
-local existing = redis.call('GET', KEYS[6])
-if existing then
-  local ok, proof = pcall(cjson.decode, existing)
-  if ok and type(proof) == 'table' and type(proof.key) == 'string'
-      and string.sub(proof.key, 1, 21) == 'gptq:runtime-mailbox:' then return 2 end
-end
-local ttl = tonumber(ARGV[4])
-redis.call('SET', KEYS[1], ARGV[1], 'EX', ttl)
-redis.call('SET', KEYS[6], cjson.encode({key = KEYS[1], value = ARGV[1], registration = registration}), 'EX', ttl)
-return 1
+return record_continuity(KEYS[6], KEYS[1], ARGV[1], registration, tonumber(ARGV[4]))
 `;
 
 export type ContinuityRecord = Readonly<{ key: string; value: string }>;
+
+/** The continuity record `identity` keeps for `agent`. */
+export const continuityRecord = (identity: RuntimeContinuityIdentity, agent: string): ContinuityRecord =>
+  Object.freeze({ key: runtimeContinuityKey(identity, agent), value: runtimeContinuityValue(agent, identity) });
 
 /** Record continuity for `agent` held by `sessionId`; null when nothing was recorded. */
 export const recordRuntimeContinuity = async (
   redis: Redis, identity: RuntimeContinuityIdentity, agent: string, sessionId: string,
 ): Promise<ContinuityRecord | null> => {
-  const key = runtimeContinuityKey(identity, agent);
-  const value = runtimeContinuityValue(agent, identity);
-  const result = await redis.eval(RECORD_SCRIPT, 6, key, SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId),
+  const record = continuityRecord(identity, agent);
+  const result = await redis.eval(RECORD_SCRIPT, 6, record.key, SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId),
     SESSION_KEYS.agentSessions(agent), SESSION_KEYS.registry, SESSION_KEYS.runtimeProof(agent),
-    value, agent, sessionId, RUNTIME_CONTINUITY_TTL_SECONDS);
-  return result === 1 ? Object.freeze({ key, value }) : null;
+    record.value, agent, sessionId, RUNTIME_CONTINUITY_TTL_SECONDS);
+  if (result === 3) throw new Error(`runtime proof key for '${agent}' has the wrong type`);
+  return result === 1 ? record : null;
 };

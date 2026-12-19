@@ -107,6 +107,15 @@ if ARGV[4] == 'task' then
         and type(proof.key) == 'string' and type(proof.value) == 'string'
         and redis.call('GET', proof.key) == proof.value then recipientProof = proof end
   end
+  -- ID-5: a provisional registration's evidence (SessionStore), only while it
+  -- is the exact current registry value. Its continuity key is written only
+  -- when that registration publishes, so it is not required to hold the value yet.
+  local pendingKey = 'gptq:runtime-proof-pending:' .. envelope.to
+  if not recipientProof and recipientRegistration and redis.call('TYPE', pendingKey).ok == 'string' then
+    local ok, proof = pcall(cjson.decode, redis.call('GET', pendingKey))
+    if ok and type(proof) == 'table' and proof.registration == recipientRegistration
+        and type(proof.key) == 'string' and type(proof.value) == 'string' then recipientProof = proof end
+  end
 end
 redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'current_size', current + 1)
