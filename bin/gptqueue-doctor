@@ -15,6 +15,7 @@ import { reservedSenderRegistrations, sweepProvisional } from '../dist/core/prov
 import { reapOfflineIdentities } from '../dist/core/registry-reaper.js';
 import { planExactRetirement, preflightExactRetirement, applyExactRetirement, undoExactRetirement } from '../dist/core/exact-retirement.js';
 import { CodexSocketClient } from '../dist/registered-shell/codex-socket.js';
+import { checkRedisUrl, invalidRedisUrlMessage } from '../dist/core/redis-url.js';
 
 const [command, ...args] = process.argv.slice(2);
 // Read-only registration audit query; its own parser, help and exit codes (0 ok, 2 args, 4 Redis).
@@ -109,7 +110,13 @@ try {
     if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 300) throw new UsageError('--timeout-seconds must be an integer from 1 to 300');
     retirementTimer = setTimeout(() => { console.error(`error: ${command} exceeded --timeout-seconds ${seconds}; server outcome unknown`); process.exit(3); }, seconds * 1000);
   }
-  if (!configOnly) redis = new Redis(required('--redis-url'));
+  if (!configOnly) {
+    // Refuse a malformed URL as an option error: ioredis would silently connect it to localhost:6379.
+    const redisUrl = required('--redis-url');
+    const checked = checkRedisUrl(redisUrl);
+    if (!checked.ok) throw optionError(invalidRedisUrlMessage(redisUrl, checked.reason, '--redis-url'));
+    redis = new Redis(redisUrl);
+  }
   const diagnostics = configOnly ? null : new AgentDiagnostics(redis);
   let result;
   switch (command) {

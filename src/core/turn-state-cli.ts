@@ -30,6 +30,7 @@
  */
 import { Redis } from "ioredis";
 import { parseArgs } from "node:util";
+import { checkResolvedRedisUrl } from "./redis-url.js";
 import {
   BUSY_MAX_SECONDS, BUSY_REASON_MAX, EXTERNAL_LABEL, EXTERNAL_TTL_RANGE_SECONDS, TurnStateStore, type TurnPhase, type TurnRuntime,
 } from "./turn-state.js";
@@ -74,7 +75,9 @@ export const parseTurnStateArgs = (argv: readonly string[], env: NodeJS.ProcessE
   const label = str("source");
   if (name === undefined || !NAME.test(name) || RESERVED_NAMES.has(name)) return fail("--name must be a mailbox name (1-128 characters, no whitespace, not reserved)");
   if (label === undefined || !EXTERNAL_LABEL.test(label)) return fail("--source must be a lowercase label (letters, digits, '-'; up to 32)");
-  const redisUrl = str("redis-url") ?? env.REDIS_URL ?? "redis://127.0.0.1:6379";
+  const resolvedUrl = checkResolvedRedisUrl(str("redis-url"), env, "redis://127.0.0.1:6379");
+  if (!resolvedUrl.ok) return fail(resolvedUrl.reason);
+  const redisUrl = resolvedUrl.url;
   const modes = [str("state") !== undefined, str("busy-until") !== undefined, values["clear-busy"] === true].filter(Boolean).length;
   if (modes !== 1) return fail("pass exactly one of --state, --busy-until or --clear-busy");
 

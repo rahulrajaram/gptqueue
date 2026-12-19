@@ -17,6 +17,7 @@ import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
 import { continuityRecord, recordRuntimeContinuity, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { resolveRedisUrl } from "../core/redis-url.js";
 
 export type RuntimeIdentitySource = "host" | "channel" | "registration";
 const RUNTIME_SOURCE_RANK: Readonly<Record<RuntimeIdentitySource, number>> = Object.freeze({ host: 3, channel: 2, registration: 1 });
@@ -355,7 +356,9 @@ export class RedisClient {
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
       10
     );
-    const url = redisUrl || process.env.REDIS_URL || "redis://127.0.0.1:6379";
+    // Validated before ioredis sees it: ioredis silently falls back to
+    // localhost:6379 for a URL it cannot parse (core/redis-url.ts).
+    const url = resolveRedisUrl(redisUrl, process.env, "redis://127.0.0.1:6379", "the configured Redis URL");
     this.redis = new Redis(url, { maxRetriesPerRequest: 3 });
     this.subscriber = new Redis(url, { maxRetriesPerRequest: 3 });
     this.mailbox = new MailboxStore(this.redis, this.subscriber, this.queueBound);

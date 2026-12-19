@@ -20,6 +20,7 @@
  */
 import type { Redis } from "ioredis";
 import { SESSION_KEYS } from "./keys.js";
+import { checkResolvedRedisUrl } from "./redis-url.js";
 
 export const REGISTRATION_AUDIT_MAXLEN = 10_000;
 export const REGISTRATIONS_MAX_EVENTS = 500;
@@ -351,8 +352,10 @@ export const parseRegistrationsArgs = (args: readonly string[], env: NodeJS.Proc
   const until = parseIso("--until", options.get("--until"));
   if (typeof until === "string") return until;
   if (until < since) return "--until must not be earlier than --since";
+  const resolvedUrl = checkResolvedRedisUrl(options.get("--redis-url"), env, "redis://127.0.0.1:6379/0");
+  if (!resolvedUrl.ok) return resolvedUrl.reason;
   return {
-    redisUrl: options.get("--redis-url") || env.REDIS_URL || "redis://127.0.0.1:6379/0",
+    redisUrl: resolvedUrl.url,
     query: {
       sinceMs: since, untilMs: until,
       ...(options.has("--cwd") ? { cwd: options.get("--cwd")! } : {}),

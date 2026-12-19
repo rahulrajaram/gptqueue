@@ -5,6 +5,7 @@
  * Errors are returned as typed values, never as "0".
  */
 import { Redis } from "ioredis";
+import { resolveRedisUrl } from "../core/redis-url.js";
 import { CLAIM_KEYS, SESSION_KEYS } from "../core/keys.js";
 import { ancestry, findSessionRecord, quoteAgent, readProcess, type ClaudeProcess, type RecordLookup } from "./session-record.js";
 import { findLegacyIdentity, type LegacyLookup } from "./legacy-identity.js";
@@ -88,11 +89,18 @@ export const probeInbox = async (redis: Redis, agent: string, sessionId: string 
 };
 
 /** A short-lived client that fails fast instead of queueing forever. */
-export type ProbeClientOptions = Readonly<{ /** ioredis commandTimeout: a hung server fails the command instead of the caller. */ commandTimeoutMs?: number }>;
+export type ProbeClientOptions = Readonly<{
+  /** ioredis commandTimeout: a hung server fails the command instead of the caller. */ commandTimeoutMs?: number;
+  /** Where `requestedUrl` came from (e.g. "REDIS_URL", "--redis-url"), named in a refusal. */ source?: string;
+  /** Test-only: build the client without connecting. */ lazyConnect?: boolean;
+}>;
 
-export const probeClient = (url = process.env.REDIS_URL || "redis://127.0.0.1:6379/0", options: ProbeClientOptions = {}): Redis => {
+export const probeClient = (requestedUrl?: string, options: ProbeClientOptions = {}): Redis => {
+  // An empty value means unset; a malformed one throws instead of reaching
+  // ioredis, which would silently fall back to localhost:6379.
+  const url = resolveRedisUrl(requestedUrl, process.env, "redis://127.0.0.1:6379/0", options.source ?? "the configured Redis URL");
   const redis = new Redis(url, {
-    maxRetriesPerRequest: 0, enableOfflineQueue: true, connectTimeout: 2000, retryStrategy: () => null, lazyConnect: false,
+    maxRetriesPerRequest: 0, enableOfflineQueue: true, connectTimeout: 2000, retryStrategy: () => null, lazyConnect: options.lazyConnect ?? false,
     ...(options.commandTimeoutMs === undefined ? {} : { commandTimeout: options.commandTimeoutMs }),
   });
   redis.on("error", () => undefined); // surfaced through the awaited command

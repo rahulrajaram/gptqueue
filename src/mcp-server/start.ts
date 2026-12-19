@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RedisClient } from "./redis-client.js";
 import { startStdioServer } from "./stdio.js";
 import { daemonModeFromEnv } from "./daemon-mode.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { startStdioServerInDaemonMode, logDaemonEvent, isUnreachableError } from "./daemon-proxy.js";
 
 /** Registers runtime-specific tools on a direct-Redis server (e.g. Claude peer details). */
@@ -36,6 +37,13 @@ export async function startFromEnv(registerAdapterTools?: AdapterToolRegistrar):
   }
 
   if (mode.kind === "direct") {
+    // A malformed REDIS_URL is a loud startup failure: ioredis would otherwise
+    // silently connect to localhost:6379 (core/redis-url.ts).
+    const redisUrl = checkResolvedRedisUrl(undefined, process.env, "redis://127.0.0.1:6379");
+    if (!redisUrl.ok) {
+      process.stderr.write(`${JSON.stringify({ event: "redis_url_invalid", message: redisUrl.reason })}\n`);
+      process.exit(1);
+    }
     await startStdioServer(registerAdapterTools);
     return;
   }
