@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import * as pty from "node-pty";
+import { InvalidRedisUrlError, resolveRedisUrl } from "../core/redis-url.js";
 import { agentAttributionEnv } from "./attribution.js";
 import { IdleDetector } from "./idle-detector.js";
 import { RedisWatcher } from "./redis-watcher.js";
@@ -33,6 +34,18 @@ function parseArgs(argv: string[]): { agent: string; cmd: string; args: string[]
 
 const { agent, cmd, args } = parseArgs(process.argv);
 
+// Refuse a malformed REDIS_URL before announcing or spawning the wrapped CLI:
+// the watcher would otherwise throw only after the child was already running.
+const redisUrl = ((): string => {
+  try {
+    return resolveRedisUrl(undefined, process.env, "redis://127.0.0.1:6379", "the configured Redis URL");
+  } catch (error) {
+    if (!(error instanceof InvalidRedisUrlError)) throw error;
+    console.error(`[gptqueue-pty] REFUSING TO START: ${error.message}`);
+    return process.exit(1);
+  }
+})();
+
 console.log(`[gptqueue-pty] Starting agent "${agent}" with command: ${cmd} ${args.join(" ")}`);
 
 // Spawn the wrapped CLI in a PTY
@@ -49,7 +62,7 @@ const ptyProcess = pty.spawn(cmd, args, {
 });
 
 const idleDetector = new IdleDetector(2000);
-const watcher = new RedisWatcher(agent);
+const watcher = new RedisWatcher(agent, redisUrl);
 
 const guard = new ScreenGuard(profileFor(cmd));
 

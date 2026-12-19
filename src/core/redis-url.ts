@@ -166,6 +166,18 @@ const redactQuery = (value: string): string => {
   return `${body.slice(0, mark + 1)}${pairs.join("&")}${fragment}`;
 };
 
+// Any `scheme://` (or a redis/unix scheme with fewer slashes) precedes the authority.
+const AUTHORITY_PREFIX = /^(?:[a-z][a-z0-9+.-]*:\/\/|(?:rediss?|unix):\/{0,2})/iu;
+// A host (or bracketed IPv6 literal) with an optional port of at most five digits, or nothing.
+const PLAIN_AUTHORITY = /^(?:(?:\[[^\]]*\]|[^:\[\]]+)(?::[0-9]{1,5})?)?$/u;
+
+/** Whether an `@`-free value's authority is only a host and port, so showing it cannot echo a password. */
+const plainAuthority = (value: string): boolean => {
+  const rest = value.slice(AUTHORITY_PREFIX.exec(value)?.[0].length ?? 0);
+  const stop = rest.search(/[/?#]/u);
+  return PLAIN_AUTHORITY.test(stop === -1 ? rest : rest.slice(0, stop));
+};
+
 /**
  * The value with any credentials replaced by `***`, for error messages and
  * logs. Everything between the scheme and the last `@` before any `?` or `#`
@@ -178,6 +190,11 @@ const redactQuery = (value: string): string => {
  * neither the text before nor after that mark can be shown. Such a value is
  * reduced to its scheme plus `***`. Only a redis, rediss or unix scheme is
  * kept, so a scheme-less `user:pw@host` never shows `user:`.
+ *
+ * Without any `@`, an authority whose text after `:` is not a plain port
+ * (redis://:pw, redis://user:pw, redis://user:) may be a credential whose `@`
+ * and host were left off, and the password may run on past a `/`, `?` or `#`.
+ * Such a value is reduced to its scheme plus `***` too; host:port stays shown.
  */
 export const redactRedisUrl = (value: string): string => {
   if (value.startsWith("/")) return redactQuery(value);
@@ -185,7 +202,7 @@ export const redactRedisUrl = (value: string): string => {
   const end = value.search(/[?#]/u);
   if (end !== -1 && value.includes("@", end)) return `${scheme}***`;
   const at = (end === -1 ? value : value.slice(0, end)).lastIndexOf("@");
-  if (at === -1) return redactQuery(value);
+  if (at === -1) return plainAuthority(value) ? redactQuery(value) : `${scheme}***`;
   return `${scheme}***${redactQuery(value.slice(at))}`;
 };
 

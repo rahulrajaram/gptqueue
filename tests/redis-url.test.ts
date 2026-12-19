@@ -167,7 +167,7 @@ describe("error messages", () => {
     expect(redactRedisUrl("redis://host#a@TAIL")).toBe("redis://***");
     expect(redactRedisUrl("redis://u:p@ss@host?x=a@TAIL#b@TAIL")).toBe("redis://***");
     let message = "";
-    try { requireRedisUrl("redis://host:notaport?password=hunter2", "REDIS_URL"); } catch (error) { message = (error as Error).message; }
+    try { requireRedisUrl("redis://host:6379/abc?password=hunter2", "REDIS_URL"); } catch (error) { message = (error as Error).message; }
     expect(message).toContain("password=***");
     expect(message).not.toContain("hunter2");
   });
@@ -213,6 +213,50 @@ describe("error messages", () => {
     for (const text of [checked.ok ? "" : checked.reason, message, reason]) {
       for (const synthetic of SYNTHETIC) expect(text).not.toContain(synthetic);
     }
+  });
+
+  // No `@` at all: user:pw (or :pw) reads as host:port, and the password may run past / ? #.
+  const NO_AT = [
+    ["redis://:SYNTHPW", "redis://***"],
+    ["redis://default:SYNTHPW", "redis://***"],
+    ["redis://:SYN", "redis://***"],
+    ["redis://default:SYN", "redis://***"],
+    ["redis://:", "redis://***"],
+    ["redis://:SYNTHPW/0", "redis://***"],
+    ["redis://default:SYNTH/PW", "redis://***"],
+    ["redis://default:SYNTH?PW", "redis://***"],
+    ["redis://default:SYNTH#PW", "redis://***"],
+    ["rediss://SYNTHUSER:SYNTHPW", "rediss://***"],
+    ["redis://:12345678", "redis://***"],
+    ["default:SYNTHPW", "***"],
+    ["redis://[::1", "redis://***"],
+  ] as const;
+
+  it.each(NO_AT)("redact an @-less malformed credential %s", (value, expected) => {
+    expect(redactRedisUrl(value)).toBe(expected);
+    const checked = checkRedisUrl(value);
+    expect(checked.ok).toBe(false);
+    const resolved = checkResolvedRedisUrl(undefined, { REDIS_URL: value }, "redis://c/3");
+    let message = "";
+    try { requireRedisUrl(value, "REDIS_URL"); } catch (error) { message = (error as Error).message; }
+    expect(message).toContain(`Invalid Redis URL from REDIS_URL: "${expected}"`);
+    for (const text of [checked.ok ? "" : checked.reason, message, resolved.ok ? "" : resolved.reason]) {
+      for (const synthetic of ["SYNTH", "SYN", "PW", "default", "12345678"]) expect(text).not.toContain(synthetic);
+    }
+  });
+
+  it("keep plain host and port diagnostics without an @", () => {
+    // Indistinguishable from user:password, so these are masked even when harmless.
+    expect(redactRedisUrl("redis://host:notaport")).toBe("redis://***");
+    expect(redactRedisUrl("redis://default:")).toBe("redis://***");
+    expect(redactRedisUrl("redis://host:99999")).toBe("redis://host:99999");
+    expect(redactRedisUrl("redis://host:6379/abc")).toBe("redis://host:6379/abc");
+    expect(redactRedisUrl("redis://[::1]:6380/x")).toBe("redis://[::1]:6380/x");
+    expect(redactRedisUrl("localhost:6379")).toBe("localhost:6379");
+    expect(redactRedisUrl("http://host:6379")).toBe("http://host:6379");
+    expect(redactRedisUrl("redis:/x")).toBe("redis:/x");
+    expect(redactRedisUrl("unix://relative.sock")).toBe("unix://relative.sock");
+    expect(redactRedisUrl("redis://")).toBe("redis://");
   });
 
   it("report a bad port", () => {
@@ -294,7 +338,7 @@ describe("Claude hook", () => {
     expect(writes.join("")).not.toContain("TAIL");
   });
 
-  it.each(["redis://SYNTHUSER:SECRETPREFIX?TAIL@host:3", "redis://SYNTHUSER:SECRETPREFIX#TAIL@host:3"])(
+  it.each(["redis://SYNTHUSER:SECRETPREFIX?TAIL@host:3", "redis://SYNTHUSER:SECRETPREFIX#TAIL@host:3", "redis://:SECRETPREFIX", "redis://SYNTHUSER:SECRETPREFIX", "redis://SYNTHUSER:SECRETPREFIX?TAIL"])(
     "fails open without echoing a password split by a raw ? or # for %s",
     async (REDIS_URL) => {
       const writes: string[] = [];

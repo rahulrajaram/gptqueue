@@ -83,7 +83,12 @@ export const parseAttachArgs = (argv: readonly string[]): ParsedAttachArgs => {
       redisUrl = val;
       i += 1;
     } else if (token.startsWith("--redis-url=")) {
-      redisUrl = token.slice("--redis-url=".length);
+      // An explicitly empty value must not silently fall back to REDIS_URL or the default.
+      const val = token.slice("--redis-url=".length);
+      if (val === "") {
+        return Object.freeze({ kind: "error", message: "--redis-url requires a Redis URL" });
+      }
+      redisUrl = val;
     } else {
       return Object.freeze({ kind: "error", message: `Unknown option '${token}'` });
     }
