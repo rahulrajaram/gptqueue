@@ -10,6 +10,7 @@
  * register and claim after EVERY command the retiring connection issues, and
  * requires the new owner's state to survive.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Redis } from "ioredis";
@@ -23,15 +24,22 @@ const TEST_REDIS_URL = testRedisUrl();
 type SendCommand = (command: unknown, stream?: unknown) => Promise<unknown>;
 
 /**
- * Run `inject` after the `afterCommand`-th command sent on `conn` replies and
- * before the awaiting caller can issue its next command.
+ * Run `inject` after the `afterCommand`-th command issued within `run` replies
+ * and before the awaiting caller can issue its next command. Commands from
+ * unrelated background work on the same connection are ignored.
  */
 const interleaveAfter = (conn: Redis, afterCommand: number, inject: () => Promise<void>) => {
   const target = conn as unknown as { sendCommand: SendCommand };
   const real = target.sendCommand.bind(conn);
-  const state = { seen: 0, fired: false };
+  const scope = new AsyncLocalStorage<true>();
+  const state = {
+    seen: 0,
+    fired: false,
+    run: <T>(fn: () => Promise<T>): Promise<T> => scope.run(true, fn),
+  };
   target.sendCommand = (command, stream) => {
     const reply = real(command, stream);
+    if (scope.getStore() !== true) return reply;
     state.seen += 1;
     if (state.seen !== afterCommand) return reply;
     return reply.then(async (value) => {
@@ -100,7 +108,7 @@ describe("unregister retires a name atomically (RF5)", () => {
       const state = interleaveAfter(retiring.adapterConnection, afterCommand, async () => {
         owner = await registerNewOwner(name);
       });
-      await retiring.unregister();
+      await state.run(() => retiring.unregister());
       const fired = state.fired;
       if (!fired) owner = await registerNewOwner(name);
       const newOwner = owner as NewOwner | null;
@@ -185,7 +193,7 @@ describe("unregister retires a name atomically (RF5)", () => {
         owner = await registerNewOwner(name);
       });
       try {
-        await expect(claim.unregisterExclusiveSession(session_id)).resolves.toBe("unregistered");
+        await state.run(() => expect(claim.unregisterExclusiveSession(session_id)).resolves.toBe("unregistered"));
       } finally {
         await claim.release();
       }
