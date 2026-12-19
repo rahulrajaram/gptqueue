@@ -35,6 +35,11 @@
         "ClosePreservesOtherIdentity": ["FinishResume", "FinishClose"],
         "ResumeCommitsLiveAddress": ["CloseRecord", "FinishResume"]
       }
+    },
+    "bdaec76": {
+      "violations": {
+        "AdoptedSessionSurvivesClose": ["BeginClose", "BeginAdoption", "MoveRecord", "CloseRecord", "FinishClose", "FinishAdoption"]
+      }
     }
   },
   "RuntimePublication": {

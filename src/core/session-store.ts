@@ -643,8 +643,9 @@ export class SessionStore {
     );
   }
 
-  /** Stop automatic lease refresh. */
-  stopLeaseRefresh(): void {
+  /** Stop automatic lease refresh, optionally for a specific session only. */
+  stopLeaseRefresh(sessionId?: string): void {
+    if (sessionId !== undefined && this.refreshSessionId !== sessionId) return;
     if (this.refreshTimer) {
       clearInterval(this.refreshTimer);
       this.refreshTimer = null;
@@ -653,23 +654,23 @@ export class SessionStore {
   }
 
   /**
-   * Close a session (preserves mailbox). Stops the lease refresh only when
-   * it is refreshing THIS session (RF2): closing another one, such as a
-   * failed rename's temporary replacement, must not let the active
-   * session's lease lapse.
+   * Close a session (preserves mailbox). With an expected name, the Lua
+   * guard fences the close to that name and leaves refresh timers untouched.
+   * Without an expected name, stop refresh for this session before closing
+   * and follow any concurrent rename.
    *
    * Closing a session whose name is explicitly retired ends only its lease:
    * the record and membership stay so undo-retirement can restore them exactly.
    */
-  async closeSession(sessionId: string): Promise<string | null> {
-    if (this.refreshSessionId === sessionId) this.stopLeaseRefresh();
+  async closeSession(sessionId: string, expectedName?: string): Promise<string | null> {
+    if (expectedName === undefined) this.stopLeaseRefresh(sessionId);
 
     // The retired key is a hash of the name, derived here; one atomic script
     // then deletes record, lease and membership together, so a racing lease
-    // refresh cannot re-add the session. A rename between the read and the
-    // script (-2) is re-read; it cannot repeat without another rename.
+    // refresh cannot re-add the session. Only a close without a captured name
+    // re-reads after a rename between the lookup and the script.
     for (let attempt = 0; attempt < 3; attempt++) {
-      const agentName = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+      const agentName = expectedName ?? await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
       if (!agentName) return null;
       const closed = await this.redis.eval(
         CLOSE_SESSION_SCRIPT, 3,
@@ -678,6 +679,7 @@ export class SessionStore {
       );
       if (closed === 0) return null;
       if (closed !== -2) return agentName;
+      if (expectedName !== undefined) return null;
     }
     throw new Error(`Session ${sessionId} kept changing its agent name while closing`);
   }

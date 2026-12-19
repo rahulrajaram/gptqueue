@@ -6,10 +6,9 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const formal = fileURLToPath(new URL("../formal/", import.meta.url));
-const finalRevision = "bdaec76";
 const invariantCounts = {
   SessionLifecycle: 6,
-  BindingLifecycle: 8,
+  BindingLifecycle: 9,
   RuntimePublication: 3,
   RegistrationOrder: 4,
   ConcurrentResumes: 3,
@@ -18,7 +17,7 @@ const invariantCounts = {
 // Each pair gives the required numbers of clean invariants and counterexamples.
 const historicalCoverage = {
   SessionLifecycle: { "41b1fcf": [0, 3], dd3aec5: [3, 3] },
-  BindingLifecycle: { "41b1fcf": [0, 3], dd3aec5: [4, 2] },
+  BindingLifecycle: { "41b1fcf": [0, 3], dd3aec5: [4, 2], bdaec76: [0, 1] },
   RuntimePublication: { dd3aec5: [0, 2] },
   RegistrationOrder: { c606011: [2, 2] },
   ConcurrentResumes: { c606011: [1, 2] },
@@ -81,7 +80,15 @@ function readChecks() {
         })),
       ];
     });
+    const finalRevision = module === "BindingLifecycle" ? "fenced" : "bdaec76";
     const checks = [...historical, { module, revision: finalRevision, invariants }];
+    if (module === "BindingLifecycle") {
+      const violation = "DiagnosticNoAdoptionSurvivingStaleClose";
+      checks.push({
+        module, revision: finalRevision, invariants: [violation], violation, coverage: true,
+        requiredActions: ["BeginClose", "BeginAdoption", "MoveRecord", "CloseRecord", "FinishClose", "FinishAdoption"],
+      });
+    }
     if (["RuntimePublication", "RegistrationOrder", "ConcurrentResumes"].includes(module)) {
       const violation = "DiagnosticNeverSettled";
       checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });

@@ -1,11 +1,12 @@
 -------------------------- MODULE BindingLifecycle --------------------------
 CONSTANT Revision
-ASSUME Revision \in {"41b1fcf", "dd3aec5", "bdaec76"}
+ASSUME Revision \in {"41b1fcf", "dd3aec5", "bdaec76", "fenced"}
 
 VARIABLE lifecycle
 
 Legacy == Revision = "41b1fcf"
-Current == Revision = "bdaec76"
+Fenced == Revision = "fenced"
+Current == Revision = "bdaec76" \/ Fenced
 Sessions == {"A", "B"}
 Empty == "-"
 NoAddress == <<Empty, Empty>>
@@ -108,13 +109,14 @@ BeginClose ==
          [phase |-> "close", target |-> s.held,
           owned |-> IF Current THEN NoAddress ELSE s.owned]]
 
-\* ClosePreservesOtherIdentity covers local completion only. CloseRecord
-\* deletes by captured session ID, even if adoption has renamed that session.
-\* An in-flight close of A can delete A after adopted-A is published. The
-\* exact-address end then preserves adopted-A locally with no durable record.
+\* The fenced Lua close compares the captured name and deletes atomically.
+\* Historical closes delete by captured ID even after that session moves.
 CloseRecord ==
     /\ s.close.phase = "close"
-    /\ lifecycle' = [Delete(s, s.close.target) EXCEPT !.close.phase = "reply"]
+    /\ LET target == s.close.target
+           next == IF Fenced /\ s.durable[Id(target)] # Name(target)
+                   THEN s ELSE Delete(s, target)
+       IN lifecycle' = [next EXCEPT !.close.phase = "reply"]
 
 FinishClose ==
     /\ s.close.phase = "reply"
@@ -122,7 +124,8 @@ FinishClose ==
            matches == s.held = target
            consume == IF Current THEN s.owned = target ELSE s.close.owned = target
            owned == IF consume THEN NoAddress ELSE s.owned
-           base == [s EXCEPT !.close = [NoClose EXCEPT !.phase = "done"],
+           base == [s EXCEPT !.close = [NoClose EXCEPT !.phase = "done",
+                                                       !.target = target],
                              !.owned = owned,
                              !.retained = IF Current /\ @ = target THEN NoAddress ELSE @]
            next == IF ~Current \/ matches
@@ -220,6 +223,20 @@ FinishRelease ==
                      "release clobber"),
                 Id(owned) \in (Sessions \ s.authority), "foreign release")
 
+\* The original name can be captured only before the move. With resume and
+\* release idle, a completed close and installed adoption isolate this race.
+AdoptedAfterStaleClose(id) ==
+    LET adopted == Address(id, MovedName(id))
+        original == Address(id, IF id = "A" THEN "a" ELSE "b")
+    IN  /\ s.close.phase = "done"
+        /\ s.close.target = original
+        /\ s.adoption.phase = "done"
+        /\ s.resume = NoResume
+        /\ s.release = NoRelease
+        /\ s.held = adopted
+        /\ s.owned = adopted
+        /\ s.mode = "owned"
+
 Next ==
     \/ \E id \in Sessions : BeginResume(id)
     \/ ReadResume
@@ -245,21 +262,11 @@ StaleAdoptionPreservesBindingAndRetainsRegistration == "stale adoption reply" \n
 ReleasePreservesNewBinding == "release clobber" \notin s.violations
 ReleaseClosesOnlyOwnedSessions == "foreign release" \notin s.violations
 OwnedModeTracksRegistration == s.mode = "owned" => s.owned # NoAddress
+AdoptedSessionSurvivesClose ==
+    \A id \in Sessions : AdoptedAfterStaleClose(id) => s.durable[id] = MovedName(id)
 
 Spec == Init /\ [][Next]_lifecycle
 
-\* Diagnostic only. Without resume or release, a completed close can leave an
-\* adopted binding held and owned only if it did not clear that address.
-\* The absent durable record then identifies deletion by the earlier close.
-DiagnosticAdoptedSessionSurvivesClose ==
-    \A id \in Sessions :
-        LET adopted == Address(id, MovedName(id))
-        IN  /\ s.close.phase = "done"
-            /\ s.adoption.phase = "done"
-            /\ s.resume = NoResume
-            /\ s.release = NoRelease
-            /\ s.held = adopted
-            /\ s.owned = adopted
-            /\ s.mode = "owned"
-            => s.durable[id] # Empty
+DiagnosticNoAdoptionSurvivingStaleClose ==
+    ~\E id \in Sessions : AdoptedAfterStaleClose(id) /\ s.durable[id] = MovedName(id)
 =============================================================================

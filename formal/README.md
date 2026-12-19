@@ -1,9 +1,7 @@
 # Model checking the GPTQueue session lifecycle
 
-**One safety property still fails at `bdaec76`.** Closing a session while its
-name changes through adoption can leave the client claiming an owned session
-that Redis has deleted. See [the two reproductions](#open-finding).
-The regular checks cover 24 other properties.
+CI checks 25 safety properties across five bounded models, including the
+[close and adoption race](#close-and-adoption) first reproduced on `bdaec76`.
 
 ## Running the checks
 
@@ -75,20 +73,21 @@ recovery after refusal. All seven passed on the merged implementation.
 
 ### What CI checks
 
-The [matrix](checks.json) checks 17 historical violations individually so the
+The [matrix](checks.json) checks 18 historical violations individually so the
 first violation cannot hide the next one. A historical failure requires TLC
 exit 12, the exact named invariant and a multistate trace containing the
 expected actions. Seven properties must hold on `dd3aec5` and three on
 `c606011`. The final checks require exhaustive completion with an empty queue.
-Five separate coverage runs must reach completed registration and reconnect,
+Six separate coverage runs must reach completed registration and reconnect,
 reversed registration commits, successful same-session sharing, supersession
-with successful replacement, and recovery after refusal. A tool crash,
+with successful replacement, recovery after refusal, and a stale close
+that leaves the adopted session intact. A tool crash,
 invalid specification or unexpectedly passing negative control fails the run.
 
-| Model at `bdaec76` | Safety properties | Distinct states | Boundary |
+| Final model | Safety properties | Distinct states | Boundary |
 |---|---:|---:|---|
 | [SessionLifecycle](SessionLifecycle.tla) | 6 | 13,151 | Two transports, one session, two names, one adoption, one peer reconnect with one retry, one release and one shutdown. |
-| [BindingLifecycle](BindingLifecycle.tla) | 8 | 19,963 | One client, two sessions, one resume in flight, at most one close, adoption and release. |
+| [BindingLifecycle](BindingLifecycle.tla) | 9 | 20,795 | One client, two sessions, one resume in flight, at most one close, adoption and release. |
 | [RuntimePublication](RuntimePublication.tla) | 3 | 57 | One same-session reconnect and one replacement registration, equal declaration rank and successful Redis operations. |
 | [RegistrationOrder](RegistrationOrder.tla) | 4 | 3,114 | Two overlapping successful registrations with distinct names and sessions on one client. |
 | [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,720 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
@@ -121,33 +120,23 @@ no proof of progress, timeout bounds, or correctness for arbitrary client counts
   correspondence at specific points. A code change requires reviewing the
   models too.
 
-## Open finding
+## Close and adoption
 
-The regular close invariant checks preservation of a different **local**
-binding. A stronger invariant also checks the durable record. Both of the
-following diagnostics fail on `bdaec76` and are separate from the passing CI
-checks. The first command should report TLC exit 12. Run each from the project root.
+On `bdaec76`, close captured the old name and session ID. Adoption then moved
+the session to a new name. Close followed the ID and deleted the moved record.
+Local cleanup compared both name and ID, so the client still reported ownership.
+
+BindingLifecycle keeps this variant as a required historical counterexample.
+The final `fenced` variant models the name comparison and deletion as one
+Redis operation. The other four models retain their `bdaec76` variants.
+The safety check isolates close and adoption from resume and release. A separate
+coverage check requires the overlapping operations to reach the adopted state.
+
+Run the Redis regression directly or as part of the regular CI suite.
 
 ```sh
-(cd formal && java -XX:+UseParallelGC -cp "$TLA2TOOLS_JAR" tlc2.TLC \
-  -workers 1 -deadlock -noGenerateSpecTE -metadir "$(mktemp -d)" \
-  -config CloseDuringAdoption.cfg BindingLifecycle)
+npm test -- daemon-session-ownership -t 'stale close reaches Redis'
 ```
 
-```sh
-GPTQ_CHECK_CLOSE_ADOPTION=1 npm test -- daemon-session-ownership -t 'overlapping close and adoption'
-```
-
-Close captures the old address. Adoption moves that session to the target.
-[SessionStore.closeSession](../src/core/session-store.ts) resolves the current
-name and deletes the record by session ID. The local end transition compares
-both name and ID, leaving the adopted binding intact. The final client can
-therefore report ownership of a missing session. TLC and the Redis test reach
-this state with different delivery orders. The test permits either operation
-to win provided a retained binding still matches Redis.
-
-When this is resolved, promote the diagnostic to a regular invariant and remove
-the test's environment guard. Keep historical variants unchanged. The
-[runner](../scripts/check-session-model.mjs) reads parameterless invariants
-after Next, excluding Spec and Diagnostic-prefixed definitions. Update its
-coverage counts and the matrix when adding checks.
+Use the runner's `--trace` option to inspect the original failing schedule
+alongside the final coverage witness.

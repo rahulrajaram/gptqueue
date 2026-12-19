@@ -1665,38 +1665,169 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       }
     });
 
-    it.runIf(process.env.GPTQ_CHECK_CLOSE_ADOPTION === "1")(
-      "checks the local binding after an overlapping close and adoption",
-      async () => {
-        const c = client();
-        const { sessionId, adopt } = await withinDeadline(borrowProvisional(c, c));
-        await withinDeadline(c.adapterConnection.ping());
-        const blocked = pauseOnce();
-        const connection = c.adapterConnection;
-        const evalScript = connection.eval.bind(connection);
-        const paused = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
-          expect(args[2]).toBe(SESSION_KEYS.agentSessions("adopt-provisional"));
-          await blocked.pause();
-          return evalScript(...args);
-        });
-        const close = c.closeCurrentSession();
-        try {
-          await blocked.waitFor(close);
-          await withinDeadline(adopt());
-          expect(c.agentName).toBe("adopt-target");
-          blocked.release();
-          await withinDeadline(close);
+    it("preserves the adopted binding and lease when a stale close reaches Redis", async () => {
+      const c = client({ backgroundRefresh: true });
+      const { sessionId, adopt } = await withinDeadline(borrowProvisional(c, c));
+      const originalTimer = c.sessions["refreshTimer"];
+      expect(originalTimer).toBeTruthy();
 
-          const record = await withinDeadline(c.sessions.getSession(sessionId));
-          if (c.sessionId === sessionId) expect(record?.agent_name).toBe(c.agentName);
-        } finally {
-          blocked.release();
-          await withinDeadline(close).catch(() => {});
-          paused.mockRestore();
-          c.forceDisconnect();
+      const gate = pauseOnce();
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const paused = vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+        // Adoption still needs the provisional membership as proof of ownership.
+        if (args[1] === 3 && args[2] === SESSION_KEYS.agentSessions("adopt-provisional") && args[5] === sessionId) {
+          await gate.pause();
+        }
+        return evalScript(...args);
+      });
+
+      const close = c.closeCurrentSession();
+      try {
+        await gate.waitFor(close);
+        expect(c.sessions["refreshTimer"]).toBeNull();
+        await withinDeadline(adopt());
+        const adoptedTimer = c.sessions["refreshTimer"];
+        expect(adoptedTimer).toBeTruthy();
+        expect(adoptedTimer).not.toBe(originalTimer);
+
+        gate.release();
+        await expect(withinDeadline(close)).resolves.toBe("adopt-provisional");
+        expect(c.agentName).toBe("adopt-target");
+        expect(c.sessionId).toBe(sessionId);
+        expect(c.ownsRegistration).toBe(true);
+        expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-target"), sessionId)).toBe(1);
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-provisional"), sessionId)).toBe(0);
+        expect(await redis.exists(SESSION_KEYS.lease(sessionId))).toBe(1);
+        expect(c.sessions["refreshSessionId"]).toBe(sessionId);
+        expect(c.sessions["refreshTimer"]).toBe(adoptedTimer);
+      } finally {
+        gate.release();
+        await withinDeadline(close).catch(() => {});
+        paused.mockRestore();
+        c.forceDisconnect();
+      }
+    });
+
+    it("fences a store close that reaches Redis after the session moves to the adopted name", async () => {
+      const c = client();
+      const { sessionId, adopt } = await withinDeadline(borrowProvisional(c, c));
+      const gate = pauseOnce();
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const paused = vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+        const [, keyCount, sessionKey, leaseKey, retiredKey, id, name] = args;
+        if (keyCount === 3
+          && sessionKey === SESSION_KEYS.session(sessionId)
+          && leaseKey === SESSION_KEYS.lease(sessionId)
+          && retiredKey === SESSION_KEYS.retired("adopt-provisional")
+          && id === sessionId && name === "adopt-provisional") {
+          await gate.pause();
+        }
+        return evalScript(...args);
+      });
+
+      // Close through the store so the provisional membership remains available for adoption.
+      const close = c.sessions.closeSession(sessionId, "adopt-provisional");
+      try {
+        await gate.waitFor(close);
+        await withinDeadline(adopt());
+
+        gate.release();
+        await expect(withinDeadline(close)).resolves.toBeNull();
+        await expect(withinDeadline(c.sessions.getSession(sessionId))).resolves.toMatchObject({
+          session_id: sessionId,
+          agent_name: "adopt-target",
+        });
+      } finally {
+        gate.release();
+        await withinDeadline(close).catch(() => {});
+        paused.mockRestore();
+      }
+    });
+
+    it.each(["unchanged", "renamed by a peer"] as const)(
+      "clears the prior registration's refresh timer when adopting with background refresh disabled and the prior name is %s",
+      async (priorNameState) => {
+        const c = client({ backgroundRefresh: false });
+        const owned = await withinDeadline(c.register("both", "adopt-owned"));
+        const timer = c.sessions["refreshTimer"];
+        expect(timer).toBeTruthy();
+        expect(c.sessions["refreshSessionId"]).toBe(owned.session_id);
+
+        const { sessionId, adopt } = await withinDeadline(borrowProvisional(c));
+        expect(c.sessionId).toBe(sessionId);
+        expect(c.ownsRegistration).toBe(false);
+        expect(c.sessions["refreshTimer"]).toBe(timer);
+        expect(c.sessions["refreshSessionId"]).toBe(owned.session_id);
+
+        const renamed = "adopt-owned-renamed";
+        const ownedKey = SESSION_KEYS.session(owned.session_id);
+        if (priorNameState === "renamed by a peer") {
+          // Model a completed peer move while this client is borrowing B.
+          await redis.hset(ownedKey, "agent_name", renamed);
+          await redis.srem(SESSION_KEYS.agentSessions(owned.name), owned.session_id);
+          await redis.sadd(SESSION_KEYS.agentSessions(renamed), owned.session_id);
+        }
+
+        await withinDeadline(adopt());
+        expect(c.agentName).toBe("adopt-target");
+        expect(c.ownsRegistration).toBe(true);
+        expect(c.sessions["refreshTimer"]).toBeNull();
+        expect(c.sessions["refreshSessionId"]).toBeNull();
+        if (priorNameState === "renamed by a peer") {
+          expect(await withinDeadline(redis.hget(ownedKey, "agent_name"))).toBe(renamed);
+          expect(await withinDeadline(redis.sismember(SESSION_KEYS.agentSessions(renamed), owned.session_id))).toBe(1);
+        } else {
+          expect(await withinDeadline(sessionExists(owned.session_id))).toBe(false);
+          expect(await withinDeadline(heartbeatAlive(owned.name))).toBe(false);
         }
       },
     );
+
+    it("ends a reconnect to the prior registration while preserving ownership of the adopted session", async () => {
+      const c = client({ backgroundRefresh: true });
+      const owned = await withinDeadline(c.register("both", "adopt-owned"));
+      const { sessionId, adopt } = await withinDeadline(borrowProvisional(c));
+
+      const gate = pauseOnce();
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const paused = vi.spyOn(connection, "eval").mockImplementation(async (...args) => {
+        if (args[1] === 3 && args[2] === SESSION_KEYS.agentSessions(owned.name) && args[5] === owned.session_id) {
+          await gate.pause();
+        }
+        return evalScript(...args);
+      });
+
+      const adopting = adopt();
+      try {
+        await gate.waitFor(adopting);
+        expect(c.agentName).toBe("adopt-target");
+        const timerBeforeReconnect = c.sessions["refreshTimer"];
+        await expect(withinDeadline(c.reconnectSession(owned.session_id))).resolves.toBe(owned.name);
+        expect(c.sessionId).toBe(owned.session_id);
+        expect(c.sessions["refreshSessionId"]).toBe(owned.session_id);
+        expect(c.sessions["refreshTimer"]).toBeTruthy();
+        expect(c.sessions["refreshTimer"]).not.toBe(timerBeforeReconnect);
+
+        gate.release();
+        await withinDeadline(adopting);
+        expect(await withinDeadline(sessionExists(owned.session_id))).toBe(false);
+        expect(c.agentName).toBeNull();
+        expect(c.sessionId).toBeNull();
+        expect(c.sessions["refreshTimer"]).toBeNull();
+        expect(c.sessions["refreshSessionId"]).toBeNull();
+        expect(await withinDeadline(sessionExists(sessionId))).toBe(true);
+        await expect(withinDeadline(c.releaseOwnedRegistration())).resolves.toBe("adopt-target");
+        expect(await withinDeadline(sessionExists(sessionId))).toBe(false);
+      } finally {
+        gate.release();
+        await withinDeadline(adopting).catch(() => {});
+        paused.mockRestore();
+      }
+    });
 
     it("releases a registration this connection already owned, so nothing is orphaned", async () => {
       const c = client();

@@ -1056,7 +1056,7 @@ export class RedisClient {
     // rotation (another owner resumed or re-registered this name) the heartbeat
     // belongs to that owner; deleting it would take a live agent offline.
     await this.releaseHeartbeatIfLastHolder(name, sessionId);
-    await this.sessionStore.closeSession(sessionId);
+    await this.sessionStore.closeSession(sessionId, name);
   }
 
   /**
@@ -1111,10 +1111,16 @@ export class RedisClient {
    */
   private async releaseIfSuperseded(entry: Registration): Promise<void> {
     if (entry.sessionId === this.binding.sessionId) return;
+    this.sessionStore.stopLeaseRefresh(entry.sessionId);
     try {
       await this.closeRegistration(entry.name, entry.sessionId);
     } catch {
       this.transition({ type: "retain", registration: entry });
+      return;
+    }
+    // A reconnect may have restarted refresh while the close was in flight.
+    if (this.binding.name === entry.name && this.binding.sessionId === entry.sessionId) {
+      this.endBinding(entry.name, entry.sessionId);
     }
   }
 
