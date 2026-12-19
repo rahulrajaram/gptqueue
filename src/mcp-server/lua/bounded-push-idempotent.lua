@@ -17,6 +17,13 @@ local function same_runtime(task, replier, key, value)
   return ok and type(proof) == 'table' and proof.key == key and proof.value == value
     and proof.registration == redis.call('HGET', 'gptq:registry', replier)
 end
+-- ID-5: whether the ledgered runtime binds a reply; see bounded-push.lua.
+local function enforced_runtime(task)
+  if type(task.to_runtime_mapping_key) ~= 'string' then return false end
+  if task.to_runtime_attempt == nil then return true end
+  return type(task.to_runtime_attempt) == 'string' and task.to_runtime_attempt ~= ''
+    and redis.call('EXISTS', 'gptq:runtime-attempt-published:' .. task.to_runtime_attempt) == 1
+end
 local envelope = cjson.decode(ARGV[1])
 -- ID-2: a presented session (ARGV[13], mapping ARGV[14..15]) must hold the
 -- sender name ARGV[9], for every message type; see bounded-push.lua.
@@ -49,18 +56,15 @@ if (ARGV[6] == 'result' or ARGV[6] == 'error') and type(envelope.payload) == 'ta
     -- ID-5: replier registration continuity; see bounded-push.lua.
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
-        and type(task.to_runtime_mapping_key) == 'string'
         and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
-      if not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
-      -- Accepted because the replier proved the ledgered runtime; the caller
-      -- logs it when that proof is a client-supplied runtime identity.
-      unverified = 'proved_registration_change'
-    end
-    if ok and type(task) == 'table' and task.to == envelope.from
-        and type(task.to_registration_value) == 'string'
-        and type(task.to_runtime_mapping_key) ~= 'string'
-        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
-      unverified = 'unverified_registration_change'
+      if enforced_runtime(task) then
+        if not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+        -- Accepted because the replier proved the ledgered runtime; the caller
+        -- logs it when that proof is a client-supplied runtime identity.
+        unverified = 'proved_registration_change'
+      else
+        unverified = 'unverified_registration_change'
+      end
     end
     if ok and type(task) == 'table' and task.from == envelope.to and task.to == envelope.from
         then
@@ -100,7 +104,10 @@ if ARGV[6] == 'task' then
   if not recipientProof and recipientRegistration and redis.call('TYPE', pendingKey).ok == 'string' then
     local ok, proof = pcall(cjson.decode, redis.call('GET', pendingKey))
     if ok and type(proof) == 'table' and proof.registration == recipientRegistration
-        and type(proof.key) == 'string' and type(proof.value) == 'string' then recipientProof = proof end
+        and type(proof.key) == 'string' and type(proof.value) == 'string'
+        and type(proof.attempt) == 'string' and proof.attempt ~= '' then
+      recipientProof = {key = proof.key, value = proof.value, attempt = proof.attempt}
+    end
   end
 end
 redis.call('RPUSH', KEYS[1], ARGV[1])
@@ -119,7 +126,10 @@ if ARGV[6] == 'task' then
   if recipientRegistration then ledger.to_registration_value = recipientRegistration end
   if senderRegistration then ledger.from_registration_value = senderRegistration end
   if session ~= '' then ledger.from_session_tag = ARGV[17] end
-  if recipientProof then ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value end
+  if recipientProof then
+    ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value
+    if recipientProof.attempt then ledger.to_runtime_attempt = recipientProof.attempt end
+  end
   if mappingKey ~= '' then ledger.from_runtime_mapping_key = mappingKey; ledger.from_runtime_mapping_value = mappingValue end
   redis.call('SET', KEYS[7], cjson.encode(ledger), 'EX', 604800)
 elseif (ARGV[6] == 'result' or ARGV[6] == 'error') and owned then

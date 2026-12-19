@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { HEARTBEAT_TTL, HEARTBEAT_INTERVAL } from "./types.js";
 import type { QueueMessage } from "./types.js";
@@ -692,6 +693,10 @@ export class RedisClient {
     // the provisional write through publication (a task ledgered in between
     // would carry no runtime). The identity is adopted only once published.
     const continuity = this.registrationContinuity(name, options.runtimeIdentity);
+    // ID-5: this attempt's nonce. Tasks ledgered from its pending evidence
+    // enforce that runtime only once this same attempt's audited publication
+    // marks it; a rolled-back attempt leaves them generic (unverified).
+    const attempt = randomUUID();
 
     // Create a new session
     let session: Awaited<ReturnType<SessionStore["createSession"]>>;
@@ -701,7 +706,7 @@ export class RedisClient {
         role as "publisher" | "consumer" | "both",
         description,
         undefined,
-        { shared, selfSessionId: this._sessionId, provisional: options.provisional, continuity }
+        { shared, selfSessionId: this._sessionId, provisional: options.provisional, continuity, attempt }
       );
     } catch (error) {
       // D4: the old identity keeps serving — restore the heartbeat the
@@ -825,7 +830,7 @@ export class RedisClient {
     // bookkeeping, so no failed attempt's undo can overwrite it (R2).
     // The registration audit event rides along; it is best-effort and never
     // fails this publish (an unusable audit key records an audit gap).
-    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity);
+    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity, attempt);
     await this.mailbox.ensureMailbox(name);
     this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity);
     // Session-fenced re-record: sets the sender mapping, logs a best-effort failure.
