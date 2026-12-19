@@ -26,15 +26,26 @@
 -- newest entries, as recovery does; DLQ lists carry no TTL. Both DLQs are
 -- type-checked before anything moves.
 --
+-- With ARGV[2] == 'retired_fence', the LAST key is the source name's exact
+-- retirement marker: while it exists nothing moves (returns -2). A retirement
+-- landing after the caller's own check must not lose the records its undo
+-- snapshot covers.
+--
 -- KEYS: 1 source inbox, 2 destination inbox, [3 source claims index],
---       [source DLQ, destination DLQ]
+--       [source DLQ, destination DLQ], [source retirement marker]
+local nkeys = #KEYS
+local retiredFence
+if ARGV[2] == 'retired_fence' then retiredFence = KEYS[nkeys]; nkeys = nkeys - 1 end
 local src = KEYS[1]
 local dst = KEYS[2]
 local claimsIndex, dlqSrc, dlqDst
-if #KEYS == 3 or #KEYS == 5 then claimsIndex = KEYS[3] end
-if #KEYS >= 4 then dlqSrc, dlqDst = KEYS[#KEYS - 1], KEYS[#KEYS] end
+if nkeys == 3 or nkeys == 5 then claimsIndex = KEYS[3] end
+if nkeys >= 4 then dlqSrc, dlqDst = KEYS[nkeys - 1], KEYS[nkeys] end
 if src == dst then
   return 0
+end
+if retiredFence and redis.call('EXISTS', retiredFence) == 1 then
+  return -2
 end
 if claimsIndex and redis.call('ZCARD', claimsIndex) > 0 then
   return -1

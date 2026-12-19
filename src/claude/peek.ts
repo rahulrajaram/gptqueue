@@ -36,6 +36,7 @@
 import { Redis } from "ioredis";
 import { rmSync } from "node:fs";
 import { CLAIM_KEYS, SESSION_KEYS } from "../core/keys.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { wakeScan } from "../core/inbox-events.js";
 import { formatListing, LIST_LIMIT, listInbox } from "./inbox-list.js";
 import { confirmLegacyLiveness, isConfirmed, probeClient, probeInbox, recordWaitMs, resolveIdentity, waitForIdentity, type Identity } from "./inbox-probe.js";
@@ -189,7 +190,9 @@ export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = 
   const args = parsePeekArgs(argv);
   if (args === "help") { process.stdout.write(USAGE); return 0; }
   if (typeof args === "string") { process.stderr.write(`${args}\n`); return 2; }
-  const url = env.REDIS_URL || "redis://127.0.0.1:6379/0";
+  const resolvedUrl = checkResolvedRedisUrl(undefined, env, "redis://127.0.0.1:6379/0");
+  if (!resolvedUrl.ok) { process.stderr.write(`${resolvedUrl.reason}\n`); return 2; }
+  const url = resolvedUrl.url;
   // A session watcher records its launcher before anything slow (the record
   // wait can take 40 s): the launching shell of `cmd &` may exit at any moment.
   const launcher = args.watch && args.session ? parentOf(process.pid) : null;

@@ -119,6 +119,24 @@ export const SESSION_KEYS = {
     `gptq:runtime-mailbox:${sha256(JSON.stringify([client, runtimeId]))}`,
   /** Exact trusted binding snapshot used only at task admission. */
   runtimeProof: (agent: string) => `gptq:runtime-proof:${agent}`,
+  /**
+   * ID-5 evidence of an in-flight (provisional) registration: string JSON
+   * {key, value, registration, attempt} with EX. Written with the provisional
+   * registry value, cleared on replacement, publication and undo; task
+   * admission ledgers it (with its `attempt` nonce) only while `registration`
+   * is the exact current registry value and `attempt` is a non-empty string.
+   * Never written to the continuity key or runtimeProof before publication.
+   */
+  runtimeProofPending: (agent: string) => `gptq:runtime-proof-pending:${agent}`,
+  /**
+   * ID-5 publication marker of one provisional registration attempt (string
+   * "1", EX TASK_LEDGER_TTL_SECONDS). Set only by the audited publication of
+   * that attempt, in the same script. A ledger carrying `to_runtime_attempt`
+   * enforces its runtime only while this marker exists. Without it, ordinary
+   * replies get generic unverified handling, and the ledger cannot authorize
+   * forwarding to an adopted requester.
+   */
+  runtimeAttemptPublished: (attempt: string) => `gptq:runtime-attempt-published:${attempt}`,
   /** Adoption of a specific live session, keyed by its non-bearer tag. */
   adoptedSession: (agent: string, tag: string) => `gptq:adopted-session:${agent}:${tag}`,
 

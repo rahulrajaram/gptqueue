@@ -30,6 +30,7 @@
  */
 import { Redis } from "ioredis";
 import { parseArgs } from "node:util";
+import { checkResolvedRedisUrl } from "./redis-url.js";
 import {
   BUSY_MAX_SECONDS, BUSY_REASON_MAX, EXTERNAL_LABEL, EXTERNAL_TTL_RANGE_SECONDS, TurnStateStore, type TurnPhase, type TurnRuntime,
 } from "./turn-state.js";
@@ -59,13 +60,17 @@ const iso = (s: string): string => new Date(Date.parse(s)).toISOString();
 export const parseTurnStateArgs = (argv: readonly string[], env: NodeJS.ProcessEnv): Parse => {
   let values: Record<string, string | boolean | undefined>;
   try {
-    ({ values } = parseArgs({
-      args: [...argv], strict: true, allowPositionals: false,
+    const parsed = parseArgs({
+      args: [...argv], strict: true, allowPositionals: false, tokens: true,
       options: {
         name: { type: "string" }, state: { type: "string" }, runtime: { type: "string" }, source: { type: "string" }, ttl: { type: "string" },
         since: { type: "string" }, "busy-until": { type: "string" }, reason: { type: "string" }, "clear-busy": { type: "boolean" }, "redis-url": { type: "string" },
       },
-    }) as { values: Record<string, string | boolean | undefined> });
+    });
+    if (parsed.tokens.some((token) => token.kind === "option" && token.name === "redis-url" && token.value === "")) {
+      return fail("--redis-url needs a non-empty value");
+    }
+    values = parsed.values;
   } catch (error) {
     return fail(error instanceof Error ? error.message : String(error));
   }
@@ -74,7 +79,9 @@ export const parseTurnStateArgs = (argv: readonly string[], env: NodeJS.ProcessE
   const label = str("source");
   if (name === undefined || !NAME.test(name) || RESERVED_NAMES.has(name)) return fail("--name must be a mailbox name (1-128 characters, no whitespace, not reserved)");
   if (label === undefined || !EXTERNAL_LABEL.test(label)) return fail("--source must be a lowercase label (letters, digits, '-'; up to 32)");
-  const redisUrl = str("redis-url") ?? env.REDIS_URL ?? "redis://127.0.0.1:6379";
+  const resolvedUrl = checkResolvedRedisUrl(str("redis-url"), env, "redis://127.0.0.1:6379");
+  if (!resolvedUrl.ok) return fail(resolvedUrl.reason);
+  const redisUrl = resolvedUrl.url;
   const modes = [str("state") !== undefined, str("busy-until") !== undefined, values["clear-busy"] === true].filter(Boolean).length;
   if (modes !== 1) return fail("pass exactly one of --state, --busy-until or --clear-busy");
 

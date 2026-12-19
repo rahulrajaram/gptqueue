@@ -1,4 +1,5 @@
 import { Redis } from "ioredis";
+import { resolveRedisUrl } from "../core/redis-url.js";
 import { EventEmitter } from "events";
 import { SESSION_KEYS } from "../core/keys.js";
 
@@ -25,7 +26,7 @@ export class RedisWatcher extends EventEmitter {
   constructor(agentName: string, redisUrl?: string) {
     super();
     this.agentName = agentName;
-    this.redisUrl = redisUrl || process.env.REDIS_URL || "redis://127.0.0.1:6379";
+    this.redisUrl = resolveRedisUrl(redisUrl, process.env, "redis://127.0.0.1:6379", "the configured Redis URL");
     this.redis = new Redis(this.redisUrl, { maxRetriesPerRequest: null });
   }
 

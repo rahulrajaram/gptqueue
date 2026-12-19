@@ -20,6 +20,17 @@ local function same_runtime(task, replier, key, value)
   return ok and type(proof) == 'table' and proof.key == key and proof.value == value
     and proof.registration == redis.call('HGET', 'gptq:registry', replier)
 end
+-- ID-5: whether the task's ledgered runtime binds a reply. A runtime ledgered
+-- from a provisional registration's pending evidence (to_runtime_attempt)
+-- binds only once that attempt's audited publication set its marker; a
+-- rolled-back or never-published attempt leaves the task with the generic
+-- (unverified) semantics. Ordinary ledgers (no attempt) bind as before.
+local function enforced_runtime(task)
+  if type(task.to_runtime_mapping_key) ~= 'string' then return false end
+  if task.to_runtime_attempt == nil then return true end
+  return type(task.to_runtime_attempt) == 'string' and task.to_runtime_attempt ~= ''
+    and redis.call('EXISTS', 'gptq:runtime-attempt-published:' .. task.to_runtime_attempt) == 1
+end
 local envelope = cjson.decode(ARGV[1])
 -- ID-2: optional authenticated sender context (ARGV[12] session, ARGV[13..14]
 -- runtime mapping). When a session is presented, its binding to the sender
@@ -45,7 +56,7 @@ if session ~= '' then
     end
   end
 elseif mappingKey ~= '' or mappingValue ~= '' then return {-2, ''} end
--- Accepted-but-unverified ID-5 case, reported as the success reply's third element.
+-- ID-5 outcome of an accepted re-registered reply (unverified or proved), the success reply's third element.
 local unverified = ''
 if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'table'
     and type(envelope.payload.in_reply_to) == 'string' then
@@ -55,19 +66,20 @@ if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'ta
     -- ID-5, enforced only when provable: when the task ledgered a runtime
     -- identity for its recipient, a re-registered replier must prove that same
     -- runtime (the continuity rule late-correlated-reply.lua applies), or the
-    -- reply is refused, writing nothing. Without a ledgered runtime (generic
-    -- clients, pre-upgrade ledgers) the reply is accepted; the caller logs
-    -- the unverified registration change.
+    -- reply is refused, writing nothing. Without an enforced runtime (generic
+    -- clients, pre-upgrade ledgers, an unpublished provisional attempt) the
+    -- reply is accepted; the caller logs the unverified registration change.
     if ok and type(task) == 'table' and task.to == envelope.from
         and type(task.to_registration_value) == 'string'
-        and type(task.to_runtime_mapping_key) == 'string'
-        and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value
-        and not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
-    if ok and type(task) == 'table' and task.to == envelope.from
-        and type(task.to_registration_value) == 'string'
-        and type(task.to_runtime_mapping_key) ~= 'string'
         and redis.call('HGET', 'gptq:registry', envelope.from) ~= task.to_registration_value then
-      unverified = 'unverified_registration_change'
+      if enforced_runtime(task) then
+        if not same_runtime(task, envelope.from, mappingKey, mappingValue) then return {-4, ''} end
+        -- Accepted because the replier proved the ledgered runtime; the caller
+        -- logs it when that proof is a client-supplied runtime identity.
+        unverified = 'proved_registration_change'
+      else
+        unverified = 'unverified_registration_change'
+      end
     end
     -- A requester may adopt after public recipient resolution. Do not let that
     -- race write a correlated reply into a newly reused old-name mailbox.
@@ -103,6 +115,20 @@ if ARGV[4] == 'task' then
         and type(proof.key) == 'string' and type(proof.value) == 'string'
         and redis.call('GET', proof.key) == proof.value then recipientProof = proof end
   end
+  -- ID-5: a provisional registration's evidence (SessionStore), only while it
+  -- is the exact current registry value. Its continuity key is written only
+  -- when that registration publishes, so it is not required to hold the value
+  -- yet. It is ledgered with its attempt nonce (enforced_runtime); evidence
+  -- without one is ignored, as it could never be confirmed published.
+  local pendingKey = 'gptq:runtime-proof-pending:' .. envelope.to
+  if not recipientProof and recipientRegistration and redis.call('TYPE', pendingKey).ok == 'string' then
+    local ok, proof = pcall(cjson.decode, redis.call('GET', pendingKey))
+    if ok and type(proof) == 'table' and proof.registration == recipientRegistration
+        and type(proof.key) == 'string' and type(proof.value) == 'string'
+        and type(proof.attempt) == 'string' and proof.attempt ~= '' then
+      recipientProof = {key = proof.key, value = proof.value, attempt = proof.attempt}
+    end
+  end
 end
 redis.call('RPUSH', KEYS[1], ARGV[1])
 redis.call('HSET', KEYS[2], 'current_size', current + 1)
@@ -119,7 +145,10 @@ if ARGV[4] == 'task' then
   if recipientRegistration then ledger.to_registration_value = recipientRegistration end
   if senderRegistration then ledger.from_registration_value = senderRegistration end
   if session ~= '' then ledger.from_session_tag = ARGV[16] end
-  if recipientProof then ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value end
+  if recipientProof then
+    ledger.to_runtime_mapping_key = recipientProof.key; ledger.to_runtime_mapping_value = recipientProof.value
+    if recipientProof.attempt then ledger.to_runtime_attempt = recipientProof.attempt end
+  end
   if mappingKey ~= '' then ledger.from_runtime_mapping_key = mappingKey; ledger.from_runtime_mapping_value = mappingValue end
   redis.call('SET', KEYS[6], cjson.encode(ledger), 'EX', 604800)
 elseif (ARGV[4] == 'result' or ARGV[4] == 'error') and owned then

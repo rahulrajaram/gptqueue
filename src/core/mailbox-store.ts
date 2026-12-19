@@ -15,6 +15,7 @@ import { taskSubject } from "./task-ledger.js";
 import { composeWatchdogPush } from "./watchdog-push.js";
 import { GptQueueError } from "../mcp-server/errors.js";
 import { sessionFingerprint } from "./session-tag.js";
+import { isSuppliedContinuityValue } from "./runtime-continuity.js";
 
 const eventKey = SESSION_KEYS.inboxEvents;
 const outstandingKey = SESSION_KEYS.outstanding;
@@ -79,7 +80,8 @@ const recipientRegistrationChanged = (message: QueueMessage): GptQueueError =>
  * decide atomically; this only explains an outcome):
  * - "unchanged": not the task's recipient, no ledger, or same registration;
  * - "proved": re-registered, but presents the ledgered runtime with a current proof;
- * - "unverified": re-registered, and the task ledgered no runtime (accepted, logged);
+ * - "unverified": re-registered, and the task ledgered no runtime, or one from
+ *   a provisional attempt that never published (accepted, logged);
  * - "refused": re-registered, the task ledgered a runtime this sender does not prove.
  */
 export type ReplierContinuity = "unchanged" | "proved" | "unverified" | "refused";
@@ -95,6 +97,10 @@ export const replierContinuity = async (
   const registration = await redis.hget(SESSION_KEYS.registry, message.from);
   if (registration === task.to_registration_value) return "unchanged";
   if (typeof task.to_runtime_mapping_key !== "string") return "unverified";
+  // A runtime ledgered from provisional evidence binds only once that attempt published.
+  const attempt = task.to_runtime_attempt;
+  if (attempt !== undefined && (typeof attempt !== "string" || attempt === ""
+    || await redis.exists(SESSION_KEYS.runtimeAttemptPublished(attempt)) !== 1)) return "unverified";
   if (!mapping || mapping.key !== task.to_runtime_mapping_key || mapping.value !== task.to_runtime_mapping_value) return "refused";
   let proof: Record<string, unknown> | null = null;
   try { proof = JSON.parse(await redis.get(SESSION_KEYS.runtimeProof(message.from)) ?? "null") as Record<string, unknown> | null; } catch { return "refused"; }
@@ -102,11 +108,18 @@ export const replierContinuity = async (
     && await redis.get(mapping.key) === mapping.value ? "proved" : "refused";
 };
 
-/** Accepted (pre-ID-5 behaviour), but nothing proves the re-registered replier is the runtime the task went to. */
-const logUnverifiedReply = (message: QueueMessage, flag: unknown): void => {
-  if (flag !== "unverified_registration_change") return;
-  process.stderr.write(`${JSON.stringify({ event: "reply_registration_unverified", sender: message.from,
-    recipient: message.to, in_reply_to: message.payload.in_reply_to, message_id: message.id })}\n`);
+/**
+ * Log an accepted reply from a re-registered replier: unverified (pre-ID-5
+ * behaviour, nothing proves the runtime), or proved by a runtime identity the
+ * CLIENT supplied on register_agent (non-secret, so worth an audit line).
+ */
+const logUnverifiedReply = (message: QueueMessage, flag: unknown, identity?: TaskAdmissionIdentity): void => {
+  const fields = { sender: message.from, recipient: message.to, in_reply_to: message.payload.in_reply_to, message_id: message.id };
+  if (flag === "unverified_registration_change") {
+    process.stderr.write(`${JSON.stringify({ event: "reply_registration_unverified", ...fields })}\n`);
+  } else if (flag === "proved_registration_change" && identity?.runtimeMapping && isSuppliedContinuityValue(identity.runtimeMapping.value)) {
+    process.stderr.write(`${JSON.stringify({ event: "reply_continuity_supplied", ...fields })}\n`);
+  }
 };
 
 /** Service-owned sender context (every message type); the Lua script rechecks it against live Redis state. */
@@ -212,7 +225,7 @@ export class MailboxStore {
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) {
-        logUnverifiedReply(current, raw[2]);
+        logUnverifiedReply(current, raw[2], identity);
         return { status: "sent", messageId: current.id };
       }
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
@@ -278,7 +291,7 @@ export class MailboxStore {
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) {
-        logUnverifiedReply(current, raw[2]);
+        logUnverifiedReply(current, raw[2], identity);
         return { status: "sent", messageId: raw[1] };
       }
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };
@@ -572,23 +585,35 @@ export class MailboxStore {
    * transfer is refused while that index holds any claim; callers recover
    * expired claims first. With `deadLetterBound`, the source's dead-letter
    * queue moves too, in the same step, to the head of the destination's,
-   * which is then trimmed to that bound (FIX5).
+   * which is then trimmed to that bound (FIX5). With `fenceRetiredSource`,
+   * the transfer is refused atomically (AGENT_NAME_RETIRED, nothing moved)
+   * while the source name is explicitly retired.
    */
   async migrateMessages(
     fromAgent: string,
     toAgent: string,
     sourceClaimsIndex?: string,
-    deadLetterBound?: number
+    deadLetterBound?: number,
+    fenceRetiredSource = false
   ): Promise<number> {
     const keys = [SESSION_KEYS.queue(fromAgent), SESSION_KEYS.queue(toAgent)];
     if (sourceClaimsIndex) keys.push(sourceClaimsIndex);
-    const args: number[] = [];
+    const args: string[] = [];
     if (deadLetterBound !== undefined) {
       keys.push(DLQ_KEYS.list(fromAgent), DLQ_KEYS.list(toAgent));
-      args.push(deadLetterBound);
+      args.push(String(deadLetterBound));
+    }
+    if (fenceRetiredSource) {
+      keys.push(SESSION_KEYS.retired(fromAgent));
+      args[0] ??= "";
+      args.push("retired_fence");
     }
     const raw = await this.redis.eval(this.migrateMessagesScript, keys.length, ...keys, ...args);
     const count = typeof raw === "number" ? raw : parseInt(String(raw), 10);
+    if (count === -2) {
+      throw new GptQueueError("AGENT_NAME_RETIRED",
+        `Agent name '${fromAgent}' is explicitly retired; its mailbox was not moved.`, { name: fromAgent });
+    }
     if (count === -1) {
       throw new Error(
         `cannot move '${fromAgent}' to '${toAgent}' while it has unexpired claimed tasks; acknowledge them, or wait for their claims to expire, first`

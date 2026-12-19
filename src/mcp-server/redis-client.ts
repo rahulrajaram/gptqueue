@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { HEARTBEAT_TTL, HEARTBEAT_INTERVAL } from "./types.js";
 import type { QueueMessage } from "./types.js";
@@ -16,7 +17,13 @@ import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
-import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { continuityRecord, recordRuntimeContinuity, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { resolveRedisUrl } from "../core/redis-url.js";
+
+export type RuntimeIdentitySource = "host" | "channel" | "registration";
+const RUNTIME_SOURCE_RANK: Readonly<Record<RuntimeIdentitySource, number>> = Object.freeze({ host: 3, channel: 2, registration: 1 });
+/** A runtime identity carried by one register_agent call (see adoptRegistrationRuntimeIdentity). */
+export type RegistrationRuntimeIdentity = Readonly<{ identity: RuntimeContinuityIdentity; source: "channel" | "registration" }>;
 
 /** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
 const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
@@ -125,6 +132,22 @@ const parseRegistrations = (registry: ReadonlyArray<readonly [string, string]>):
       ? [Object.freeze({ name, reg: parsed as Record<string, unknown> })] : [];
   });
 
+/**
+ * Refresh a name's legacy heartbeat unless the name is explicitly retired.
+ * KEYS: 1 heartbeat, 2 retired marker. ARGV: 1 ttl. Returns 1, or 0 (refused, nothing written).
+ */
+const HEARTBEAT_SCRIPT = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('SET', KEYS[1], 'alive', 'EX', ARGV[1])
+return 1
+`;
+
+/**
+ * adoptIdentity reply when the target name is explicitly retired; refused
+ * before any write. Classified as "name_retired" (RUNTIME_ADOPTION_REFUSALS).
+ */
+const ADOPTION_TARGET_RETIRED = -7;
+
 export class RedisClient {
   private redis: Redis;
   private subscriber: Redis;
@@ -161,8 +184,13 @@ export class RedisClient {
   private _retainedOwned: Array<Readonly<{ name: string; sessionId: string }>> = [];
   /** Set only after restoreRuntimeMailbox verified the service mapping. Rechecked by admission Lua. */
   private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
+  private bindingGeneration = 0;
+  private pendingContinuity: Readonly<{ generation: number; done: Promise<void> }> | null = null;
+  private readonly pendingAdoptions = new Set<Promise<void>>();
   /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
   private runtimeContinuity: RuntimeContinuityIdentity | null = null;
+  /** Who declared runtimeContinuity; precedence host > channel > registration (RUNTIME_SOURCE_RANK). */
+  private runtimeContinuitySource: RuntimeIdentitySource | null = null;
   private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
@@ -235,14 +263,57 @@ export class RedisClient {
    */
   setRuntimeContinuity(identity: RuntimeContinuityIdentity): void {
     this.runtimeContinuity = Object.freeze({ ...identity });
+    this.runtimeContinuitySource = "host";
+  }
+
+  /**
+   * ID-5: adopt the runtime identity a register_agent call carried, once that
+   * registration has been published (a refused registration, e.g.
+   * AGENT_NAME_HELD, changes nothing). "channel" is the daemon-mode thin
+   * client's out-of-band Claude identity (host-declared, from request _meta);
+   * "registration" is the caller's `runtime_identity` argument (namespaced,
+   * see core/runtime-continuity.ts). A lower-ranked identity never displaces a
+   * higher one (logged runtime_identity_ignored). The adopted identity
+   * persists for this client: a later register_agent without one keeps it.
+   * Continuity only: never sender proof.
+   */
+  private adoptRegistrationRuntimeIdentity(declared: RegistrationRuntimeIdentity | undefined): void {
+    if (!declared) return;
+    const current = this.runtimeContinuitySource;
+    if (this.outranks(declared)) {
+      process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: `${current}_declared`, client: declared.identity.client })}\n`);
+      return;
+    }
+    this.runtimeContinuity = Object.freeze({ ...declared.identity });
+    this.runtimeContinuitySource = declared.source;
+  }
+
+  /** True when the identity this client already holds outranks `declared` (RUNTIME_SOURCE_RANK). */
+  private outranks(declared: RegistrationRuntimeIdentity): boolean {
+    const current = this.runtimeContinuitySource;
+    return current !== null && RUNTIME_SOURCE_RANK[current] > RUNTIME_SOURCE_RANK[declared.source];
+  }
+
+  /** The identity a registration carrying `declared` would record, without adopting it. */
+  private registrationContinuity(name: string, declared: RegistrationRuntimeIdentity | undefined): ContinuityRecord | undefined {
+    const identity = declared && !this.outranks(declared) ? declared.identity : this.runtimeContinuity;
+    return identity ? continuityRecord(identity, name) : undefined;
+  }
+
+  private invalidateBinding(): void {
+    this.bindingGeneration++;
+    this.pendingContinuity = null;
+    this.verifiedRuntimeMapping = null;
   }
 
   /** Record (or refresh) this runtime's continuity for the held name; best effort. */
   private async refreshRuntimeContinuity(): Promise<void> {
     const identity = this.runtimeContinuity, agent = this._agentName, sid = this._sessionId;
     if (!identity || !agent || !sid) return;
+    const generation = this.bindingGeneration;
     try {
       const recorded = await recordRuntimeContinuity(this.redis, identity, agent, sid);
+      if (this.bindingGeneration !== generation) return;
       this.continuityRecordedAt = Date.now();
       if (recorded) this.verifiedRuntimeMapping = { agent, ...recorded };
       else if (this.verifiedRuntimeMapping?.key.startsWith("gptq:runtime-continuity:")) this.verifiedRuntimeMapping = null;
@@ -256,15 +327,18 @@ export class RedisClient {
    * recorded, only while that proof names the current registration and its
    * key still holds the value; the push scripts recheck all of it.
    */
-  private async inheritRuntimeContinuity(agent: string): Promise<void> {
+  private async inheritRuntimeContinuity(agent: string, generation: number): Promise<void> {
     try {
       const [proofRaw, registration] = await Promise.all([
         this.redis.get(SESSION_KEYS.runtimeProof(agent)), this.redis.hget(SESSION_KEYS.registry, agent)]);
+      if (this.bindingGeneration !== generation) return;
       const proof = JSON.parse(proofRaw ?? "null") as { key?: unknown; value?: unknown; registration?: unknown } | null;
       if (!proof || typeof proof.key !== "string" || typeof proof.value !== "string"
         || !proof.key.startsWith("gptq:runtime-continuity:") || proof.registration !== registration) return;
       if (await this.redis.get(proof.key) !== proof.value) return;
-      if (this._agentName === agent) this.verifiedRuntimeMapping = { agent, key: proof.key, value: proof.value };
+      if (this.bindingGeneration === generation) {
+        this.verifiedRuntimeMapping = { agent, key: proof.key, value: proof.value };
+      }
     } catch { /* no continuity to present; sends still work without it */ }
   }
 
@@ -297,7 +371,9 @@ export class RedisClient {
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
       10
     );
-    const url = redisUrl || process.env.REDIS_URL || "redis://127.0.0.1:6379";
+    // Validated before ioredis sees it: ioredis silently falls back to
+    // localhost:6379 for a URL it cannot parse (core/redis-url.ts).
+    const url = resolveRedisUrl(redisUrl, process.env, "redis://127.0.0.1:6379", "the configured Redis URL");
     this.redis = new Redis(url, { maxRetriesPerRequest: 3 });
     this.subscriber = new Redis(url, { maxRetriesPerRequest: 3 });
     this.mailbox = new MailboxStore(this.redis, this.subscriber, this.queueBound);
@@ -319,14 +395,31 @@ export class RedisClient {
   }
 
   /** Atomically attach this provisional session to an offline, exactly mapped mailbox. */
-  async adoptIdentity(
+  adoptIdentity(
     source: string,
     target: string,
     mappingKey: string,
     expectedMapping: string,
     runtimeId?: string
   ): Promise<void> {
-    if (!this._sessionId || this._agentName !== source || source === target) throw new Error("Continuity source ownership mismatch");
+    const adoption = this.applyIdentityAdoption(source, target, mappingKey, expectedMapping, runtimeId)
+      .finally(() => { this.pendingAdoptions.delete(adoption); });
+    this.pendingAdoptions.add(adoption);
+    // The caller still receives the rejection. Observe it even if the caller drops the promise.
+    void adoption.catch(() => {});
+    return adoption;
+  }
+
+  private async applyIdentityAdoption(
+    source: string,
+    target: string,
+    mappingKey: string,
+    expectedMapping: string,
+    runtimeId?: string
+  ): Promise<void> {
+    const sourceSessionId = this._sessionId;
+    const sourceGeneration = this.bindingGeneration;
+    if (!sourceSessionId || this._agentName !== source || source === target) throw new Error("Continuity source ownership mismatch");
     const wrapper = SESSION_KEYS.wrapperClaim;
     // The target-occupancy guard is generated from the SAME shared
     // signal table as applyContinuity's occupied() (core/occupancy-guard.ts):
@@ -347,6 +440,7 @@ export class RedisClient {
       ${occupancyGuardLua("occupied_target")}
       ${recheckHintLua("recheck")}
       ${auditOrGapLua}
+      if redis.call('EXISTS', KEYS[22]) == 1 then return ${ADOPTION_TARGET_RETIRED} end
       if redis.call('GET', KEYS[1]) ~= ARGV[4] then return -1 end
       local sourceRaw = redis.call('HGET', KEYS[2], ARGV[1])
       local targetRaw = redis.call('HGET', KEYS[2], ARGV[2])
@@ -426,30 +520,40 @@ export class RedisClient {
       audit_or_gap(KEYS[19], KEYS[20], ARGV[11], {'event', 'registered', 'name', ARGV[2], 'session_tag', ARGV[10],
         'runtime', runtime, 'pid', ARGV[7], 'cwd', cwd, 'claude_session', ARGV[9], 'via', 'adoption'})
       return 1
-    `, 21, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(this._sessionId), SESSION_KEYS.lease(this._sessionId),
+    `, 22, mappingKey, SESSION_KEYS.registry, SESSION_KEYS.session(sourceSessionId), SESSION_KEYS.lease(sourceSessionId),
       SESSION_KEYS.agentSessions(source), SESSION_KEYS.agentSessions(target), wrapper(target),
       SESSION_KEYS.queue(source), CLAIM_KEYS.index(source), SESSION_KEYS.outboundActivity(source), wrapper(source),
       SESSION_KEYS.heartbeat(source), SESSION_KEYS.continuityAudit, SESSION_KEYS.registryPending, SESSION_KEYS.registryRestore,
       SESSION_KEYS.queue(target), SESSION_KEYS.inboxEvents(target), CLAIM_KEYS.index(target), SESSION_KEYS.registrationAudit,
-      SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(this._sessionId)), source, target, this._sessionId, expectedMapping, runtimeId ?? "",
-      defaultRuntime, String(process.pid), process.cwd(), auditClaudeSession(defaultRuntime, process.env), sessionTag(this._sessionId),
+      SESSION_KEYS.registrationAuditGap, SESSION_KEYS.adoptedSession(source, sessionFingerprint(sourceSessionId)), SESSION_KEYS.retired(target), source, target, sourceSessionId, expectedMapping, runtimeId ?? "",
+      defaultRuntime, String(process.pid), process.cwd(), auditClaudeSession(defaultRuntime, process.env), sessionTag(sourceSessionId),
       String(REGISTRATION_AUDIT_MAXLEN));
     // Throws a plain Error for an unexpected reply: infrastructure, never a refusal.
     const refusal = parseGuardReply(result, RUNTIME_ADOPTION_REFUSALS);
     if (refusal) throw new AdoptionRefusedError("Continuity adoption refused", refusal);
+    const adopted = Object.freeze({ name: target, sessionId: sourceSessionId });
+    const previousOwned = this._ownedRegistration;
+    // Adoption moved this session's ownership record to the target name.
+    this._retainedOwned = this._retainedOwned.filter((entry) => entry.sessionId !== sourceSessionId);
+    if (this.bindingGeneration !== sourceGeneration && this._sessionId !== sourceSessionId) {
+      if (previousOwned?.sessionId === sourceSessionId) this._ownedRegistration = null;
+      this.retainForRelease(adopted);
+      return;
+    }
+
+    this.invalidateBinding();
+    const adoptedGeneration = this.bindingGeneration;
     this._agentName = target;
-    this.verifiedRuntimeMapping = null;
     // A fenced continuity adoption transfers the SOURCE registration — this same
     // session — to `target`, so teardown may release it (docs say so). Any OTHER
     // registration this connection owned beforehand is NOT the one transferred:
     // release it non-destructively (or retain it for teardown if that fails) so it
     // is never dropped from tracking with no owner left to free its name.
-    const previousOwned = this._ownedRegistration;
-    if (this._sessionId) {
-      this._ownership = "owned";
-      this._ownedRegistration = Object.freeze({ name: target, sessionId: this._sessionId });
-      if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
-    }
+    this._ownership = "owned";
+    this._ownedRegistration = adopted;
+    if (previousOwned !== null) await this.releaseIfSuperseded(previousOwned);
+    if (this.bindingGeneration !== adoptedGeneration) return;
+    if (this.backgroundRefresh) this.sessionStore.startLeaseRefresh(sourceSessionId);
     this.startHeartbeat();
     this.notifyIdentity();
   }
@@ -493,14 +597,44 @@ export class RedisClient {
 
   /** Refresh a cached address after this durable session was adopted by another transport. */
   async ensureSession(sessionId: string): Promise<void> {
-    if (this._sessionId === sessionId && this._agentName) {
-      const name = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
-      if (this._sessionId !== sessionId) {
-        throw new GptQueueError("SESSION_UNAVAILABLE", "Connection changed session during the request.");
+    await this.resume(sessionId, true);
+  }
+
+  private continuityForBinding(sessionId: string): Promise<void> | undefined {
+    const pending = this.pendingContinuity;
+    if (this._sessionId === sessionId && pending?.generation === this.bindingGeneration) return pending.done;
+  }
+
+  private async resume(sessionId: string, useCache: boolean): Promise<string> {
+    const changed = () => new GptQueueError("SESSION_UNAVAILABLE", "Connection changed session during the request.");
+    // One retry lets a local adoption or concurrent resume settle.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const initialSessionId = this._sessionId;
+      const held = this._agentName;
+      const generation = this.bindingGeneration;
+      const isCurrent = () => {
+        if (this.bindingGeneration === generation) return true;
+        if (this._sessionId === sessionId) return false;
+        throw changed();
+      };
+      const continuity = this.continuityForBinding(sessionId);
+      if ((useCache || attempt > 0 || continuity) && initialSessionId === sessionId && held) {
+        if (continuity) {
+          await continuity;
+          if (!isCurrent()) continue;
+        }
+        const [name, retired] = await Promise.all([
+          this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name"), this.sessionStore.isRetired(held)]);
+        if (!isCurrent() || this.continuityForBinding(sessionId)) continue;
+        if (name === held) {
+          this.assertNameNotRetired(held, retired);
+          return held;
+        }
       }
-      if (name === this._agentName) return;
+      const name = await this.reconnectIfCurrent(sessionId, isCurrent);
+      if (name !== null) return name;
     }
-    await this.reconnectSession(sessionId);
+    throw changed();
   }
 
   /**
@@ -510,19 +644,48 @@ export class RedisClient {
    * a new process can resume a session without re-registering.
    */
   async reconnectSession(sessionId: string): Promise<string> {
+    return this.resume(sessionId, false);
+  }
+
+  private async reconnectIfCurrent(sessionId: string, isCurrent: () => boolean): Promise<string | null> {
     const session = await this.sessionStore.getSession(sessionId);
+    if (!isCurrent()) return null;
     if (!session) {
       throw new GptQueueError("SESSION_UNAVAILABLE", "Session not found in Redis.");
     }
+    // Exact retirement keeps the session record (for an exact undo), so it is
+    // still found here. Refuse before touching any local or Redis state: a
+    // resume would revive the retired name's lease and heartbeat. The lease
+    // and heartbeat writes recheck this atomically, closing the race.
+    const retired = await this.sessionStore.isRetired(session.agent_name);
+    if (!isCurrent()) return null;
+    if (this.continuityForBinding(sessionId)) return null;
+    this.assertNameNotRetired(session.agent_name, retired);
 
+    this.invalidateBinding();
+    const generation = this.bindingGeneration;
     this._sessionId = sessionId;
     this._agentName = session.agent_name;
     // Resumed, not created: teardown must never close it. Any registration this
     // connection already owns stays tracked separately.
     this._ownership = "borrowed";
-    this.verifiedRuntimeMapping = null;
-    if (this.runtimeContinuity) await this.refreshRuntimeContinuity();
-    else await this.inheritRuntimeContinuity(session.agent_name);
+    // Same-binding callers can join continuity once the local binding is committed.
+    const done = this.runtimeContinuity
+      ? this.refreshRuntimeContinuity()
+      : this.inheritRuntimeContinuity(session.agent_name, generation);
+    const pending = { generation, done };
+    this.pendingContinuity = pending;
+    try {
+      await done;
+    } finally {
+      if (this.pendingContinuity === pending) this.pendingContinuity = null;
+    }
+
+    // A newer binding for this session goes through the cache retry.
+    if (this.bindingGeneration !== generation) {
+      if (this._sessionId === sessionId) return null;
+      throw new GptQueueError("SESSION_UNAVAILABLE", "Connection changed session during the request.");
+    }
 
     if (this.backgroundRefresh) {
       // Refresh the lease to prove we're alive
@@ -534,6 +697,14 @@ export class RedisClient {
     this.notifyIdentity();
 
     return session.agent_name;
+  }
+
+  private assertNameNotRetired(name: string, retired: boolean): void {
+    if (retired) {
+      throw new GptQueueError("AGENT_NAME_RETIRED",
+        `Agent name '${name}' is explicitly retired. Restore it with gptqueue-doctor undo-retirement before resuming its session.`,
+        { name });
+    }
   }
 
   /** Stop both session lease refresh and legacy heartbeat timers (used by borrowed stateless clients). */
@@ -557,6 +728,8 @@ export class RedisClient {
        * session exists, so a crash at any point leaves it sweepable.
        */
       readonly provisional?: boolean;
+      /** ID-5: a runtime identity from register_agent, adopted once this registration is published. */
+      readonly runtimeIdentity?: RegistrationRuntimeIdentity;
     } = {}
   ): Promise<{ name: string; session_id: string }> {
     // Names are exclusive unless this registrant opts into sharing,
@@ -587,6 +760,13 @@ export class RedisClient {
       // unknown_recipient, claims on a permanently empty inbox). Refuse the
       // rename while any other live session holds it — nothing has changed
       // yet, so the old identity keeps serving untouched.
+      // A retired old name: the migration and old-name cleanup below would
+      // change records its undo snapshot covers. Refuse before anything moves;
+      // close_session (which keeps them) and then register the new name.
+      if (await this.sessionStore.isRetired(oldName!)) {
+        throw new GptQueueError("AGENT_NAME_RETIRED",
+          `Agent name '${oldName}' is explicitly retired; close this session, then register '${name}'.`, { name: oldName! });
+      }
       const coHolders = await this.sessionStore.liveSessionsExcept(oldName!, oldSessionId);
       if (coHolders.length > 0) {
         throw new GptQueueError("AGENT_NAME_SHARED",
@@ -600,6 +780,15 @@ export class RedisClient {
     }
 
 
+    // ID-5: the registry value is never visible without its runtime proof, from
+    // the provisional write through publication (a task ledgered in between
+    // would carry no runtime). The identity is adopted only once published.
+    const continuity = this.registrationContinuity(name, options.runtimeIdentity);
+    // ID-5: this attempt's nonce. Tasks ledgered from its pending evidence
+    // enforce that runtime only once this same attempt's audited publication
+    // marks it; a rolled-back attempt leaves them generic (unverified).
+    const attempt = randomUUID();
+
     // Create a new session
     let session: Awaited<ReturnType<SessionStore["createSession"]>>;
     try {
@@ -608,7 +797,7 @@ export class RedisClient {
         role as "publisher" | "consumer" | "both",
         description,
         undefined,
-        { shared, selfSessionId: this._sessionId, provisional: options.provisional }
+        { shared, selfSessionId: this._sessionId, provisional: options.provisional, continuity, attempt }
       );
     } catch (error) {
       // D4: the old identity keeps serving — restore the heartbeat the
@@ -630,7 +819,9 @@ export class RedisClient {
         if (!recovery.ok) throw new Error(recovery.error.message);
         // FIX5: the old name's DLQ, including any task that recovery just
         // quarantined, moves with the mailbox so the new name can requeue it.
-        await this.mailbox.migrateMessages(oldName!, name, CLAIM_KEYS.index(oldName!), DLQ_PROVISIONAL.DLQ_MAX_LENGTH);
+        // Fenced atomically on the old name's retirement: one that landed after
+        // the prologue's check moves nothing and rolls this rename back.
+        await this.mailbox.migrateMessages(oldName!, name, CLAIM_KEYS.index(oldName!), DLQ_PROVISIONAL.DLQ_MAX_LENGTH, true);
       } catch (error) {
         // The transfer is all-or-nothing: every message is still under the
         // old name. Roll the new session back so the visible state is
@@ -664,12 +855,23 @@ export class RedisClient {
       // R4a: migration committed; notification failure cannot roll it back.
       await tryNotifyDeadLetters(this.redis, name);
 
-      // Messages are safe under the new name; retire the old identity.
+      // Messages are safe under the new name; retire the old identity. Each
+      // step is fenced atomically on exact retirement (closeSession keeps a
+      // retired name's record and membership), so a retirement landing at any
+      // point keeps every record its undo snapshot covers.
       await this.sessionStore.closeSession(oldSessionId!).catch(() => {});
-      await this.redis.hdel(SESSION_KEYS.registry, oldName!).catch(() => {});
-      await this.redis
-        .del(SESSION_KEYS.mailboxMeta(oldName!), SESSION_KEYS.heartbeat(oldName!))
-        .catch(() => {});
+      await this.redis.eval(
+        "if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end\n" +
+          "redis.call('HDEL', KEYS[1], ARGV[1])\n" +
+          "redis.call('DEL', KEYS[2], KEYS[3])\n" +
+          "return 1",
+        4,
+        SESSION_KEYS.registry,
+        SESSION_KEYS.mailboxMeta(oldName!),
+        SESSION_KEYS.heartbeat(oldName!),
+        SESSION_KEYS.retired(oldName!),
+        oldName!
+      ).catch(() => {});
     }
 
     // A registration this connection owned BEFORE this call must not be dropped
@@ -680,6 +882,7 @@ export class RedisClient {
     const renamedOwned = renaming && previousOwned !== null
       && previousOwned.name === oldName && previousOwned.sessionId === oldSessionId;
 
+    this.invalidateBinding();
     this._agentName = name;
     this._sessionId = session.session_id;
     // This connection created the registration: it owns it.
@@ -697,7 +900,6 @@ export class RedisClient {
         await this.releaseIfSuperseded(previousOwned);
       }
     }
-    this.verifiedRuntimeMapping = null;
 
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
@@ -719,9 +921,10 @@ export class RedisClient {
     // bookkeeping, so no failed attempt's undo can overwrite it (R2).
     // The registration audit event rides along; it is best-effort and never
     // fails this publish (an unusable audit key records an audit gap).
-    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata));
+    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity, attempt);
     await this.mailbox.ensureMailbox(name);
-    // ID-5: before any task can be ledgered against this registration.
+    this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity);
+    // Session-fenced re-record: sets the sender mapping, logs a best-effort failure.
     await this.refreshRuntimeContinuity();
 
     // Start both session lease refresh and legacy heartbeat
@@ -750,12 +953,11 @@ export class RedisClient {
     const name = this.requireRegistered();
     const beat = async () => {
       try {
-        await this.redis.set(
-          SESSION_KEYS.heartbeat(name),
-          "alive",
-          "EX",
-          HEARTBEAT_TTL
-        );
+        // Never revive a retired name: the refusal writes nothing, so the
+        // retirement stays exactly undoable and a later undo lets this resume.
+        const refreshed = await this.redis.eval(
+          HEARTBEAT_SCRIPT, 2, SESSION_KEYS.heartbeat(name), SESSION_KEYS.retired(name), HEARTBEAT_TTL);
+        if (refreshed !== 1) return;
         if (this.runtimeContinuity && Date.now() - this.continuityRecordedAt >= CONTINUITY_REFRESH_MS) {
           await this.refreshRuntimeContinuity();
         }
@@ -862,14 +1064,18 @@ export class RedisClient {
    * co-holder or a successor.
    */
   private async releaseHeartbeatIfLastHolder(name: string, sessionId: string): Promise<boolean> {
+    // A retired name's membership is in its undo snapshot, and it has no
+    // heartbeat to release: leave both alone.
     const deleted = await this.redis.eval(
-      "redis.call('SREM', KEYS[1], ARGV[1])\n" +
+      "if redis.call('EXISTS', KEYS[3]) == 1 then return 0 end\n" +
+        "redis.call('SREM', KEYS[1], ARGV[1])\n" +
         "if redis.call('SCARD', KEYS[1]) > 0 then return 0 end\n" +
         "redis.call('DEL', KEYS[2])\n" +
         "return 1",
-      2,
+      3,
       SESSION_KEYS.agentSessions(name),
       SESSION_KEYS.heartbeat(name),
+      SESSION_KEYS.retired(name),
       sessionId
     );
     return Number(deleted) === 1;
@@ -963,9 +1169,9 @@ export class RedisClient {
     name: string,
     sessionId: string | null,
   ): void {
+    this.invalidateBinding();
     this._agentName = null;
     this._sessionId = null;
-    this.verifiedRuntimeMapping = null;
     if (owned !== null && owned.name === name && owned.sessionId === sessionId) {
       // The owned registration WAS the current identity: this close consumed it.
       this._ownedRegistration = null;
@@ -976,8 +1182,12 @@ export class RedisClient {
   /**
    * Automatic-teardown release: close only a registration THIS connection owns.
    * A borrowed registration is left as its owner had it (only our refresh stops).
+   * Returns the primary owned registration's name, or null when there is no
+   * primary. Retained registrations are cleaned up without contributing a name.
    */
   async releaseOwnedRegistration(): Promise<string | null> {
+    // Redis may have transferred ownership before the adoption reply updates our records.
+    if (this.pendingAdoptions.size > 0) await Promise.allSettled(this.pendingAdoptions);
     const owned = this._ownedRegistration;
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = null;
@@ -985,7 +1195,7 @@ export class RedisClient {
 
     this._ownership = null;
     this._ownedRegistration = null;
-    this.verifiedRuntimeMapping = null;
+    this.invalidateBinding();
 
     // Release retained same-name sessions BEFORE the owned one, so the heartbeat
     // step sees no stale member and the name is freed immediately, not on a TTL.
@@ -994,12 +1204,14 @@ export class RedisClient {
     await this.releaseRetained(TEARDOWN_RELEASE_ATTEMPTS);
 
     if (!owned) {
+      this.invalidateBinding();
       this._agentName = null;
       this._sessionId = null;
       this.notifyIdentity();
       return null;
     }
     if (owned.name === this._agentName && owned.sessionId === this._sessionId) {
+      this.invalidateBinding();
       this._agentName = null;
       this._sessionId = null;
     }

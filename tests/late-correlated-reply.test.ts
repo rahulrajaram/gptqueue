@@ -52,7 +52,11 @@ describe("verified delayed correlated replies", () => {
     expect(original.agentName).toBe(target);
   });
 
-  it.each(["result", "error"] as const)("delivers one %s through public send after both sides continue, with exact ownership and name reuse protection", async (type) => {
+  it.each([
+    { type: "result", evidence: "published runtime proof" },
+    { type: "error", evidence: "published runtime proof" },
+    { type: "result", evidence: "a provisional attempt awaiting publication" },
+  ] as const)("delivers one $type after both sides continue with $evidence, with exact ownership and name reuse protection", async ({ type, evidence }) => {
     const requesterBinding = binding(), responderBinding = binding();
     const requesterAddress = `requester-${randomUUID()}`;
     const responderAddress = `responder-${randomUUID()}`;
@@ -98,6 +102,22 @@ describe("verified delayed correlated replies", () => {
     await expect(send(resumedResponder, reply)).rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
     expect(await redis.llen(SESSION_KEYS.queue(requesterAddress))).toBe(0);
     await redis.set(proofKey, proof);
+    if (evidence === "a provisional attempt awaiting publication") {
+      const attempt = randomUUID();
+      const marker = SESSION_KEYS.runtimeAttemptPublished(attempt);
+      const ledgerKey = SESSION_KEYS.taskLedger(taskId);
+      await redis.set(ledgerKey, JSON.stringify({ ...JSON.parse(ledger), to_runtime_attempt: attempt }), "KEEPTTL");
+      expect(await redis.exists(marker)).toBe(0);
+      expect((await send(resumedResponder, reply)).error).toMatchObject({ code: "unknown_recipient" });
+      expect(await redis.llen(SESSION_KEYS.queue(requesterAddress))).toBe(0);
+      expect(await redis.llen(SESSION_KEYS.queue(oldAddress))).toBe(0);
+      expect(await redis.xlen(SESSION_KEYS.inboxEvents(requesterAddress))).toBe(0);
+      expect(await redis.get(SESSION_KEYS.outstanding(oldAddress, taskId))).toBe(responderAddress);
+      expect(await redis.get(SESSION_KEYS.outstanding(requesterAddress, taskId))).toBeNull();
+      expect(await redis.get(SESSION_KEYS.taskAnswered(taskId))).toBeNull();
+      expect(await redis.get(SESSION_KEYS.idempotencyFor(responderAddress, oldAddress, reply.idempotency_key))).toBeNull();
+      await redis.set(marker, "1");
+    }
     const first = await send(resumedResponder, reply);
     expect(first.status).toBe("sent");
     expect(first.to).toBe(requesterAddress);

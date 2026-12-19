@@ -126,17 +126,32 @@ sequence explicitly with correlation ids in payloads.
     case with the same code;
   - **accepted** when the replier proves the ledgered runtime (a restarted
     runtime: the rule the late-reply path also applies);
-  - **accepted, as before ID-5,** when the ledger recorded no runtime: generic
-    stdio, HTTP or other MCP clients, Claude Code in daemon mode, and every
-    task ledgered before this upgrade. The server logs
+  - **accepted, as before ID-5,** when the ledger recorded no runtime: stdio,
+    HTTP or other MCP clients that declare none (no `runtime_identity` on
+    `register_agent`), and every task ledgered before this upgrade. The server logs
     `{"event":"reply_registration_unverified",...}` to stderr for each such
-    reply.
+    reply. This fallback applies only to ordinary replies and also covers
+    runtimes ledgered from unpublished provisional registration attempts.
+    Unverified replies cannot be forwarded to an adopted requester, even if
+    the replier's current runtime proof matches the unpublished evidence.
   Runtimes are recorded by: codex and pi sidecars (runtime-mailbox binding);
   OpenCode (native session id), the Claude Code stdio server (Claude session
   id, else the Claude process) and the agy sentinel (conversation id), through
   an expiring record written at every registration
-  (`src/core/runtime-continuity.ts`); a session resumed by `session_id`
-  inherits the owner's record. These identifiers are not secrets (session and
+  (`src/core/runtime-continuity.ts`). A session resumed by `session_id`
+  inherits the owner's record only when the resuming client has no runtime
+  identity of its own; one that has an identity re-records it for that agent
+  (a known limitation, README "Known Limitations"). Any other client can
+  record continuity by passing an optional `runtime_identity` (`client`,
+  `runtime_id`, optional `working_directory`) to `register_agent` and passing
+  the same value again when it re-registers after a restart; this includes
+  the agy MCP's `register_agent` (the agy sentinel itself is host-declared).
+  A supplied identity is namespaced so it never matches a host-declared one,
+  a host-declared identity always wins over it (`runtime_identity_ignored`),
+  a reply it lets through is logged `reply_continuity_supplied`, and it is
+  never sender proof. Claude Code in daemon mode is host-declared: the thin
+  client sends the identity direct mode declares in the register_agent
+  request's `_meta`. These identifiers are not secrets (session and
   conversation ids, the working directory), so ID-5 prevents accidental
   cross-runtime replies under a reused name, not deliberate impersonation by a
   local process that knows them (single-user trust model). A stale
@@ -344,6 +359,19 @@ Sharing is opt-in: pass `shared: true` on every registrant (a shared holder
 never admits a non-shared claimant, or the reverse), or set
 `GPTQ_AGENT_SHARED=1` as the default for processes that cannot pass the
 flag. Reconnecting by `session_id` is unaffected.
+
+A name retired with `gptqueue-doctor retire-mailbox` stays retired until
+`gptqueue-doctor undo-retirement` restores it. Until then nothing may make it
+live again, and every refusal writes nothing, so the undo still sees the
+exact state it saved: `register_agent`, a reconnect by `session_id` (also the
+borrowed reconnect a daemon or HTTP client makes, including one whose client
+already holds that session), a rename away from the retired name and a
+registered-shell runtime binding all fail with `AGENT_NAME_RETIRED`; a
+continuity adoption onto the name is refused with reason `name_retired`; a
+session's lease refresh and the name's heartbeat refresh are skipped. A process
+that stalled through the retirement may still close its session (close_session,
+disconnect, teardown): the agent goes offline, but the session record and its
+membership stay for the undo. After the undo, a reconnect works again.
 
 ### Inspecting parked mail
 

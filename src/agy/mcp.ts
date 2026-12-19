@@ -55,6 +55,7 @@ import {
   REGISTER_AGENT_DESCRIPTION,
 } from "../transports/setup-tools.js";
 import { VERSION } from "../version.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import {
   agyNamesFile,
   agyRuntimeDir,
@@ -660,7 +661,12 @@ export const startAgyStdioServer = async (
     }
   }
 
-  const router = createAgyClientRouter(process.env.REDIS_URL);
+  const redisUrl = checkResolvedRedisUrl(undefined, process.env, "redis://127.0.0.1:6379/0");
+  if (!redisUrl.ok) {
+    process.stderr.write(`${JSON.stringify({ event: "redis_url_invalid", message: redisUrl.reason })}\n`);
+    process.exit(1);
+  }
+  const router = createAgyClientRouter(redisUrl.url);
   const server = new McpServer(
     { name: "gptqueue", version: VERSION },
     { instructions: AGY_MCP_INSTRUCTIONS },

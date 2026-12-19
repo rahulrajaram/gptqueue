@@ -16,6 +16,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { matchNamesFile } from "../claude/agent-name.js";
 import { probeClient } from "../claude/inbox-probe.js";
+import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { processAlive } from "../claude/session-record.js";
 import {
   agyNamesFile,
@@ -82,7 +83,12 @@ export const parseAttachArgs = (argv: readonly string[]): ParsedAttachArgs => {
       redisUrl = val;
       i += 1;
     } else if (token.startsWith("--redis-url=")) {
-      redisUrl = token.slice("--redis-url=".length);
+      // An explicitly empty value must not silently fall back to REDIS_URL or the default.
+      const val = token.slice("--redis-url=".length);
+      if (val === "") {
+        return Object.freeze({ kind: "error", message: "--redis-url requires a Redis URL" });
+      }
+      redisUrl = val;
     } else {
       return Object.freeze({ kind: "error", message: `Unknown option '${token}'` });
     }
@@ -299,7 +305,11 @@ export const runAgyAttachCli = async (
     };
   }
 
-  const redisUrl = parsed.redisUrl ?? env.REDIS_URL ?? "redis://127.0.0.1:6379/0";
+  const resolvedUrl = checkResolvedRedisUrl(parsed.redisUrl, env, "redis://127.0.0.1:6379/0");
+  if (!resolvedUrl.ok) {
+    return { stdout: "", stderr: `${JSON.stringify({ status: "error", code: "INVALID_REDIS_URL", message: resolvedUrl.reason })}\n`, exitCode: 2 };
+  }
+  const redisUrl = resolvedUrl.url;
   const runtimeDir = ensureAgyRuntimeDir(env);
   const lock = await acquireAttachLock(runtimeDir, conversationId);
 

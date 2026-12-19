@@ -424,7 +424,9 @@ runs. `get_runtime_status` reports `dispatcher: "off"`, `readiness:
 "awaiting_adoption"` and a `continuity` record with these fields:
 - the sidecar's `current_mailbox` and the mapped `target`;
 - a `reason`: `mapping_changed`, `registration_missing`, `source_session_invalid`,
-  `source_ownership_conflict`, `target_occupied` or `source_busy`;
+  `source_ownership_conflict`, `target_occupied`, `source_busy` or
+  `name_retired` (the target was retired with `gptqueue-doctor retire-mailbox`;
+  undo the retirement to let adoption proceed);
 - the first blocking `signal` (other checks may also block);
 - `first_refused_at`, `last_attempt_at` and `operator_action_required`;
 - `recheck_after`, a hint and not a promise. It is the earliest unexpired claim

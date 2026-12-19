@@ -4,6 +4,7 @@
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { checkResolvedRedisUrl } from "./redis-url.js";
 import type { WatchdogResult } from "./watchdog-shell.js";
 
 export type CliMode = "once" | "status";
@@ -19,7 +20,7 @@ export const parseWatchdogArgs = (argv: readonly string[], env: NodeJS.ProcessEn
   let dryRun = false;
   let json = false;
   let configPath = join(configHome(env), "gptqueue", "watchdog.json");
-  let redisUrl = env.REDIS_URL || "redis://127.0.0.1:6379";
+  let explicitUrl: string | undefined;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     switch (arg) {
@@ -31,7 +32,8 @@ export const parseWatchdogArgs = (argv: readonly string[], env: NodeJS.ProcessEn
       case "--redis-url": {
         const value = argv[i + 1];
         if (value === undefined || value.startsWith("--")) return { ok: false, reason: `${arg} needs a value` };
-        if (arg === "--config") configPath = value; else redisUrl = value;
+        if (arg === "--redis-url" && value === "") return { ok: false, reason: "--redis-url needs a non-empty value" };
+        if (arg === "--config") configPath = value; else explicitUrl = value;
         i += 1;
         break;
       }
@@ -40,7 +42,9 @@ export const parseWatchdogArgs = (argv: readonly string[], env: NodeJS.ProcessEn
   }
   if (modes.size !== 1) return { ok: false, reason: "pass exactly one of --once (one pass) or --status (last pass health)" };
   const [mode] = [...modes] as [CliMode];
-  return { ok: true, args: { mode, configPath, dryRun, redisUrl, json } };
+  const resolvedUrl = checkResolvedRedisUrl(explicitUrl, env, "redis://127.0.0.1:6379");
+  if (!resolvedUrl.ok) return { ok: false, reason: resolvedUrl.reason };
+  return { ok: true, args: { mode, configPath, dryRun, redisUrl: resolvedUrl.url, json } };
 };
 
 /**

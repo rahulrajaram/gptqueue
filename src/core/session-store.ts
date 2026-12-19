@@ -14,6 +14,19 @@ import type { SessionRecord, LeaseState, AgentPresence } from "./types.js";
 import { GptQueueError } from "../mcp-server/errors.js";
 import { sessionTag } from "./session-tag.js";
 import { auditFieldList, auditOrGapLua, REGISTRATION_AUDIT_MAXLEN, type RegistrationAuditEvent } from "./registration-audit.js";
+import { continuityLua, RUNTIME_CONTINUITY_TTL_SECONDS, type ContinuityRecord } from "./runtime-continuity.js";
+import { TASK_LEDGER_TTL_SECONDS } from "./task-ledger.js";
+
+/**
+ * ARGV tail carrying an ID-5 continuity record (or none) and its registration
+ * attempt nonce into the provisional write. Evidence without a nonce is never
+ * recorded: a ledger built from it could not tell a published attempt from a
+ * rolled-back one.
+ */
+const pendingProofArgs = (continuity?: ContinuityRecord, attempt?: string): Array<string | number> =>
+  continuity && attempt
+    ? [continuity.key, continuity.value, RUNTIME_CONTINUITY_TTL_SECONDS, attempt]
+    : ["", "", RUNTIME_CONTINUITY_TTL_SECONDS, ""];
 
 /** KEYS order shared by the registry rollback scripts below. */
 const REGISTRY_ROLLBACK_KEYS = [
@@ -47,18 +60,51 @@ export const AGENT_NAME_RULE =
  * Renew a lease only while its session record exists, re-adding the session
  * to its agent's set. A closed or pruned session is never resurrected as an
  * orphan record, and a session that merely stalled past its TTL comes back.
+ * A session whose name is explicitly retired (KEYS[3]) is refused with -1 and
+ * nothing is written: retirement keeps the session record for an exact undo,
+ * and a renewal would both revive the name and break that undo's snapshot.
+ * KEYS: 1 session, 2 lease, 3 retired marker of ARGV[4].
+ * ARGV: 1 sid, 2 ttl, 3 now, 4 the agent name the retired key was derived from.
  */
 const REFRESH_LEASE_SCRIPT = `
 local agent = redis.call('HGET', KEYS[1], 'agent_name')
 if not agent or agent == '' then return 0 end
+-- The retired key is a hash of the name, derived by the caller; a rename in
+-- between makes it stale, so renew nothing this tick.
+if agent ~= ARGV[4] then return 0 end
+if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
 redis.call('SET', KEYS[2], 'alive', 'EX', ARGV[2])
 redis.call('HSET', KEYS[1], 'last_seen', ARGV[3])
 redis.call('SADD', 'gptq:agent-sessions:' .. agent, ARGV[1])
 return 1
 `;
 
-/** Remove an agent's sessions whose lease has expired, atomically with respect to refresh. */
+/**
+ * Close one session: drop its record, lease and membership. When its name is
+ * explicitly retired (KEYS[3]) only the lease goes (none can exist then): the
+ * record and membership are in the retirement's undo snapshot and must stay.
+ * KEYS: 1 session, 2 lease, 3 retired marker of ARGV[2].
+ * ARGV: 1 sid, 2 the agent name the retired key was derived from.
+ * Returns 1 closed, -1 kept for a retirement, 0 gone, -2 renamed meanwhile.
+ */
+const CLOSE_SESSION_SCRIPT = `
+local agent = redis.call('HGET', KEYS[1], 'agent_name')
+if not agent then return 0 end
+if agent ~= ARGV[2] then return -2 end
+redis.call('DEL', KEYS[2])
+if redis.call('EXISTS', KEYS[3]) == 1 then return -1 end
+redis.call('DEL', KEYS[1])
+redis.call('SREM', 'gptq:agent-sessions:' .. agent, ARGV[1])
+return 1
+`;
+
+/**
+ * Remove an agent's sessions whose lease has expired, atomically with respect
+ * to refresh. A retired name (KEYS[2]) is left as is: its expired sessions are
+ * part of the retirement's undo snapshot.
+ */
 const PRUNE_EXPIRED_SCRIPT = `
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 local pruned = 0
 for _, sid in ipairs(redis.call('SMEMBERS', KEYS[1])) do
   if redis.call('EXISTS', 'gptq:lease:' .. sid) == 0 then
@@ -157,6 +203,13 @@ export interface ClaimOptions {
    * any mark, so a sweep can only ever retire a name its holder declared.
    */
   readonly provisional?: boolean;
+  /** ID-5: the registrant's continuity record, published atomically with the provisional value. */
+  readonly continuity?: ContinuityRecord;
+  /**
+   * ID-5: this registration attempt's unique nonce, recorded in the pending
+   * evidence and passed again to publishRegistration, which marks it published.
+   */
+  readonly attempt?: string;
 }
 
 /*
@@ -176,6 +229,18 @@ export interface ClaimOptions {
  * it equals the pending one; its restore value is then carried forward.
  * Otherwise the current value (completed, or none) is what to restore. All
  * reads precede the writes. ARGV: 1 name, 2 value.
+ *
+ * ID-5: KEYS[6] is the name's pending runtime proof
+ * (SESSION_KEYS.runtimeProofPending). An identity-bearing registrant passes
+ * ARGV[3] continuity key, ARGV[4] its value, ARGV[5] ttl, ARGV[6] its attempt
+ * nonce, recorded there as {key, value, registration = ARGV[2], attempt} in
+ * this same step, so the provisional value is never visible without its
+ * runtime evidence. A task ledgering that evidence carries the nonce, and is
+ * enforced only once the attempt's publication marks it. Any other registrant
+ * (ARGV[3] empty) clears it, so a generic registration never inherits stale
+ * pending evidence. The completed runtime proof and the continuity key are
+ * never written here: only an audited publication records them, so a failed
+ * attempt cannot re-point a completed owner's runtime.
  */
 const WRITE_PROVISIONAL_REGISTRY_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
@@ -184,6 +249,8 @@ local pend = redis.call('HGET', KEYS[2], ARGV[1])
 local carried = redis.call('HGET', KEYS[3], ARGV[1])
 local restore = prev
 if prev and prev == pend then restore = carried end
+local evidence = nil
+if ARGV[3] ~= '' and (ARGV[6] or '') ~= '' then evidence = cjson.encode({key = ARGV[3], value = ARGV[4], registration = ARGV[2], attempt = ARGV[6]}) end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HSET', KEYS[2], ARGV[1], ARGV[2])
 if restore then
@@ -192,22 +259,32 @@ else
   redis.call('HDEL', KEYS[3], ARGV[1])
 end
 redis.call('DEL', KEYS[5])
+if evidence then redis.call('SET', KEYS[6], evidence, 'EX', tonumber(ARGV[5]))
+else redis.call('DEL', KEYS[6]) end
 return 1
 `;
 
 /**
  * Undo this attempt's provisional value v. When the registry no longer holds
  * v a later write owns the name and nothing is restored, but a pending entry
- * still equal to v is cleared. Otherwise restore the last completed value (or
- * delete the entry over a free name) and clear the bookkeeping.
- * ARGV: 1 name, 2 v. Returns 1 when it undid the write.
+ * or pending runtime proof (KEYS[5]) still for v is cleared. Otherwise
+ * restore the last completed value (or delete the entry over a free name) and
+ * clear the bookkeeping and the pending runtime proof. The completed proof
+ * and continuity keys were never touched, so nothing else is put back. All
+ * reads precede the writes. ARGV: 1 name, 2 v. Returns 1 when it undid the write.
  */
 const UNDO_REGISTRY_WRITE_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
-if redis.call('HGET', KEYS[1], ARGV[1]) ~= ARGV[2] then
-  if redis.call('HGET', KEYS[2], ARGV[1]) == ARGV[2] then
-    redis.call('HDEL', KEYS[2], ARGV[1])
-  end
+local current = redis.call('HGET', KEYS[1], ARGV[1])
+local pend = redis.call('HGET', KEYS[2], ARGV[1])
+local ownsEvidence = false
+if redis.call('TYPE', KEYS[5]).ok == 'string' then
+  local ok, evidence = pcall(cjson.decode, redis.call('GET', KEYS[5]))
+  ownsEvidence = ok and type(evidence) == 'table' and evidence.registration == ARGV[2]
+end
+if current ~= ARGV[2] then
+  if pend == ARGV[2] then redis.call('HDEL', KEYS[2], ARGV[1]) end
+  if ownsEvidence then redis.call('DEL', KEYS[5]) end
   return 0
 end
 local restore = redis.call('HGET', KEYS[3], ARGV[1])
@@ -218,15 +295,20 @@ else
 end
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[5])
 return 1
 `;
 
-/** Publish a completed registry value and drop the name's rollback state. ARGV: 1 name, 2 value. */
+/**
+ * Publish a completed registry value and drop the name's rollback state and
+ * pending runtime proof (KEYS[5]). ARGV: 1 name, 2 value.
+ */
 const PUBLISH_REGISTRATION_SCRIPT = `
 if redis.call('EXISTS', KEYS[4]) == 1 then return 0 end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[5])
 return 1
 `;
 
@@ -240,24 +322,38 @@ return 1
  * are type-checked before the first write and such a failure changes nothing.
  * The audit never fails it: audit_or_gap appends the event, or, when the
  * audit key is unusable, records an audit gap and the publish still commits.
- * KEYS[4] audit stream, KEYS[5] gap marker; ARGV 3 MAXLEN, then the event's
- * field/value pairs. Returns 1 audited, 0 published with an audit gap.
+ * KEYS[4] audit stream, KEYS[5] gap marker; ARGV 3 MAXLEN, 4 continuity
+ * value, 5 continuity ttl, 6 attempt nonce or '', 7 attempt marker ttl, then
+ * the event's field/value pairs. Returns 1 audited, 0 published with an audit gap.
+ * KEYS[7] is the name's pending runtime proof, cleared here: a published value
+ * is never provisional. ID-5: an identity-bearing registrant passes KEYS[8],
+ * its continuity key; the new value's runtime proof and continuity value are
+ * then recorded in this same step (best effort); neither key is written by
+ * any earlier registration step. With them, the attempt's publication marker
+ * (SESSION_KEYS.runtimeAttemptPublished) is set, so tasks that ledgered this
+ * attempt's pending evidence are enforced from now on, across restarts.
  */
 const PUBLISH_REGISTRATION_AUDITED_SCRIPT = `
 ${auditOrGapLua}
+${continuityLua}
 if redis.call('EXISTS', KEYS[6]) == 1 then return -1 end
 for i = 1, 3 do
   local t = redis.call('TYPE', KEYS[i]).ok
   if t ~= 'hash' and t ~= 'none' then return redis.error_reply('WRONGTYPE registration key ' .. KEYS[i] .. ' is ' .. t) end
 end
 local fields = {}
-for i = 4, #ARGV do fields[#fields + 1] = ARGV[i] end
+for i = 8, #ARGV do fields[#fields + 1] = ARGV[i] end
 redis.call('HSET', KEYS[1], ARGV[1], ARGV[2])
 redis.call('HDEL', KEYS[2], ARGV[1])
 redis.call('HDEL', KEYS[3], ARGV[1])
+redis.call('DEL', KEYS[7])
 -- A new session must re-establish its trusted native mapping. This prevents
 -- an exact-byte registration replay from inheriting the prior holder's proof.
 redis.call('DEL', 'gptq:runtime-proof:' .. ARGV[1])
+if KEYS[8] then
+  record_continuity('gptq:runtime-proof:' .. ARGV[1], KEYS[8], ARGV[4], ARGV[2], tonumber(ARGV[5]))
+  if ARGV[6] ~= '' then redis.call('SET', 'gptq:runtime-attempt-published:' .. ARGV[6], '1', 'EX', tonumber(ARGV[7])) end
+end
 return audit_or_gap(KEYS[4], KEYS[5], ARGV[3], fields)
 `;
 
@@ -394,12 +490,14 @@ export class SessionStore {
       // tombstone a retired holder of that name left behind.
       const published = await this.redis.eval(
         WRITE_PROVISIONAL_REGISTRY_SCRIPT,
-        5,
+        6,
         ...REGISTRY_ROLLBACK_KEYS,
         SESSION_KEYS.retired(agentName),
         SESSION_KEYS.forward(agentName),
+        SESSION_KEYS.runtimeProofPending(agentName),
         agentName,
-        written
+        written,
+        ...pendingProofArgs(options.continuity, options.attempt)
       );
       if (published !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
     } catch (error) {
@@ -429,17 +527,21 @@ export class SessionStore {
    * rollback bookkeeping in one step. Every writer of a completed value goes
    * through this, so a failed attempt's undo can never overwrite it.
    */
-  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent): Promise<void> {
+  async publishRegistration(agentName: string, value: string, audit?: RegistrationAuditEvent, continuity?: ContinuityRecord, attempt?: string): Promise<void> {
     if (audit === undefined) {
       // A metadata republish of an already-audited session.
-      const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 4, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName), agentName, value);
+      const result = await this.redis.eval(PUBLISH_REGISTRATION_SCRIPT, 5, ...REGISTRY_ROLLBACK_KEYS, SESSION_KEYS.retired(agentName),
+        SESSION_KEYS.runtimeProofPending(agentName), agentName, value);
       if (result !== 1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
       return;
     }
     // Best-effort audit: an unusable audit key records a gap, never a failure.
-    const result = await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, 6, ...REGISTRY_ROLLBACK_KEYS,
+    const result = await this.redis.eval(PUBLISH_REGISTRATION_AUDITED_SCRIPT, continuity ? 8 : 7, ...REGISTRY_ROLLBACK_KEYS,
       SESSION_KEYS.registrationAudit, SESSION_KEYS.registrationAuditGap, SESSION_KEYS.retired(agentName),
-      agentName, value, REGISTRATION_AUDIT_MAXLEN, ...auditFieldList(audit));
+      SESSION_KEYS.runtimeProofPending(agentName),
+      ...(continuity ? [continuity.key] : []),
+      agentName, value, REGISTRATION_AUDIT_MAXLEN, continuity?.value ?? "", RUNTIME_CONTINUITY_TTL_SECONDS,
+      continuity ? attempt ?? "" : "", TASK_LEDGER_TTL_SECONDS, ...auditFieldList(audit));
     if (result === -1) throw new GptQueueError("AGENT_NAME_RETIRED", `Agent name '${agentName}' is explicitly retired.`, { name: agentName });
   }
 
@@ -450,9 +552,10 @@ export class SessionStore {
   async undoRegistryWrite(write: RegistryWrite): Promise<boolean> {
     const undone = await this.redis.eval(
       UNDO_REGISTRY_WRITE_SCRIPT,
-      4,
+      5,
       ...REGISTRY_ROLLBACK_KEYS,
       SESSION_KEYS.retired(write.agent_name),
+      SESSION_KEYS.runtimeProofPending(write.agent_name),
       write.agent_name,
       write.written
     );
@@ -493,26 +596,39 @@ export class SessionStore {
     return others.filter((_, i) => leases[i] === 1);
   }
 
-  /** Refresh a session's lease TTL. Returns false when the session no longer exists. */
+  /**
+   * Refresh a session's lease TTL. Returns false when the session no longer
+   * exists, or when its name is explicitly retired (nothing is written then).
+   */
   async refreshLease(sessionId: string): Promise<boolean> {
+    const agent = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+    if (!agent) return false;
     const renewed = await this.redis.eval(
       REFRESH_LEASE_SCRIPT,
-      2,
+      3,
       SESSION_KEYS.session(sessionId),
       SESSION_KEYS.lease(sessionId),
+      SESSION_KEYS.retired(agent),
       sessionId,
       SESSION_DEFAULTS.LEASE_TTL_SECONDS,
-      new Date().toISOString()
+      new Date().toISOString(),
+      agent
     );
     return renewed === 1;
+  }
+
+  /** Whether `name` is explicitly retired (core/exact-retirement.ts). */
+  async isRetired(name: string): Promise<boolean> {
+    return (await this.redis.exists(SESSION_KEYS.retired(name))) === 1;
   }
 
   /** Drop an agent's expired sessions. Returns how many were removed. */
   async pruneExpiredSessions(agentName: string): Promise<number> {
     return (await this.redis.eval(
       PRUNE_EXPIRED_SCRIPT,
-      1,
-      SESSION_KEYS.agentSessions(agentName)
+      2,
+      SESSION_KEYS.agentSessions(agentName),
+      SESSION_KEYS.retired(agentName)
     )) as number;
   }
 
@@ -541,27 +657,29 @@ export class SessionStore {
    * it is refreshing THIS session (RF2): closing another one, such as a
    * failed rename's temporary replacement, must not let the active
    * session's lease lapse.
+   *
+   * Closing a session whose name is explicitly retired ends only its lease:
+   * the record and membership stay so undo-retirement can restore them exactly.
    */
   async closeSession(sessionId: string): Promise<string | null> {
     if (this.refreshSessionId === sessionId) this.stopLeaseRefresh();
 
-    // Look up which agent this session belongs to
-    const agentName = await this.redis.hget(
-      SESSION_KEYS.session(sessionId),
-      "agent_name"
-    );
-    if (!agentName) return null;
-
-    // Delete the record first so a racing lease refresh cannot re-add the session
-    await this.redis.del(
-      SESSION_KEYS.session(sessionId),
-      SESSION_KEYS.lease(sessionId)
-    );
-
-    // Remove session from agent's set
-    await this.redis.srem(SESSION_KEYS.agentSessions(agentName), sessionId);
-
-    return agentName;
+    // The retired key is a hash of the name, derived here; one atomic script
+    // then deletes record, lease and membership together, so a racing lease
+    // refresh cannot re-add the session. A rename between the read and the
+    // script (-2) is re-read; it cannot repeat without another rename.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const agentName = await this.redis.hget(SESSION_KEYS.session(sessionId), "agent_name");
+      if (!agentName) return null;
+      const closed = await this.redis.eval(
+        CLOSE_SESSION_SCRIPT, 3,
+        SESSION_KEYS.session(sessionId), SESSION_KEYS.lease(sessionId), SESSION_KEYS.retired(agentName),
+        sessionId, agentName,
+      );
+      if (closed === 0) return null;
+      if (closed !== -2) return agentName;
+    }
+    throw new Error(`Session ${sessionId} kept changing its agent name while closing`);
   }
 
   /** Get a session record by ID. */
