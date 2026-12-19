@@ -23,6 +23,7 @@ import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { SessionStore } from "../src/core/session-store.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
+import { continuityRecord } from "../src/core/runtime-continuity.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 
 const TEST_REDIS_URL = testRedisUrl();
@@ -86,6 +87,185 @@ describe("session cleanup ownership", () => {
     // The real owner can still close its own registration.
     expect(await holder.releaseOwnedRegistration()).toBe("borrow-a");
     expect(await heartbeatAlive("borrow-a")).toBe(false);
+  });
+
+  it.each([
+    ["ensureSession", "same"],
+    ["ensureSession", "unrelated"],
+    ["reconnectSession", "same"],
+    ["reconnectSession", "unrelated"],
+  ] as const)(
+    "%s fences a pending resume when the connection binds to a %s session",
+    async (resume, binding) => {
+      const requested = await client().register("both", "resume-requested");
+      const replacement = binding === "same"
+        ? requested
+        : await client().register("both", "resume-replacement");
+      const borrower = client();
+      expect(borrower.sessionId).toBeNull();
+
+      let signalReadStarted!: () => void;
+      let releaseRead!: () => void;
+      const readStarted = new Promise<void>((resolve) => { signalReadStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      const getSession = borrower.sessions.getSession.bind(borrower.sessions);
+      const sessionRead = vi.spyOn(borrower.sessions, "getSession").mockImplementationOnce(async (id) => {
+        const session = await getSession(id);
+        signalReadStarted();
+        await gate;
+        return session;
+      });
+
+      const pending = borrower[resume](requested.session_id);
+      try {
+        await Promise.race([
+          readStarted,
+          pending.then(() => { throw new Error("Resume finished before the gated read"); }),
+        ]);
+        await borrower[resume](replacement.session_id);
+        releaseRead();
+
+        if (binding === "same") {
+          await expect(pending).resolves.toBe(resume === "ensureSession" ? undefined : requested.name);
+        } else {
+          await expect(pending).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+        }
+        expect(sessionRead.mock.calls).toEqual([[requested.session_id], [replacement.session_id]]);
+        expect(borrower.sessionId).toBe(replacement.session_id);
+        expect(borrower.agentName).toBe(binding === "same" ? "resume-requested" : "resume-replacement");
+        expect(borrower.ownsRegistration).toBe(false);
+      } finally {
+        releaseRead();
+        await pending.catch(() => {});
+        sessionRead.mockRestore();
+      }
+    },
+  );
+
+  it.each([
+    ["ensureSession", "A → B"],
+    ["ensureSession", "A → B → A"],
+    ["reconnectSession", "A → B"],
+    ["reconnectSession", "A → B → A"],
+  ] as const)(
+    "%s preserves the newer lease and continuity after %s when the first A finishes late",
+    async (resume, sequence) => {
+      const identity = { client: "opencode", runtimeId: "resume-continuity", workingDirectory: "/test" };
+      const ownerA = client();
+      const ownerB = client();
+      ownerA.setRuntimeContinuity(identity);
+      ownerB.setRuntimeContinuity(identity);
+      const a = await ownerA.register("both", "continuity-a");
+      const b = await ownerB.register("both", "continuity-b");
+      const mappingA = continuityRecord(identity, a.name);
+      const mappingB = continuityRecord(identity, b.name);
+      const borrower = client();
+      const connection = borrower.adapterConnection;
+      const get = connection.get.bind(connection);
+      const lease = vi.spyOn(borrower.sessions, "startLeaseRefresh");
+      const notify = vi.fn();
+      borrower.onIdentityChange(notify);
+
+      let signalContinuityRead!: (value: string | null) => void;
+      let releaseContinuity!: () => void;
+      const continuityRead = new Promise<string | null>((resolve) => { signalContinuityRead = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseContinuity = resolve; });
+      let gateFirstRead = true;
+      const read = vi.spyOn(connection, "get").mockImplementation(async (key) => {
+        const value = await get(key);
+        if (key === mappingA.key && gateFirstRead) {
+          gateFirstRead = false;
+          signalContinuityRead(value);
+          await gate;
+        }
+        return value;
+      });
+
+      const pending = borrower[resume](a.session_id);
+      try {
+        const value = await Promise.race([
+          continuityRead,
+          pending.then(() => { throw new Error("Resume finished before the gated continuity read"); }),
+        ]);
+        expect(value).toBe(mappingA.value);
+        expect(borrower.sessionId).toBe(a.session_id);
+        await borrower[resume](b.session_id);
+        const returnsToA = sequence === "A → B → A";
+        if (returnsToA) {
+          // The first A already read this mapping. The replacement A must see its removal.
+          await redis.del(mappingA.key);
+          await borrower[resume](a.session_id);
+        }
+        releaseContinuity();
+
+        if (returnsToA) {
+          await expect(pending).resolves.toBe(resume === "ensureSession" ? undefined : a.name);
+        } else {
+          await expect(pending).rejects.toMatchObject({ code: "SESSION_UNAVAILABLE" });
+        }
+        const current = returnsToA ? a : b;
+        expect(borrower.sessionId).toBe(current.session_id);
+        expect(borrower.agentName).toBe(current.name);
+        expect(borrower.ownsRegistration).toBe(false);
+        expect(lease.mock.calls).toEqual(returnsToA ? [[b.session_id], [a.session_id]] : [[b.session_id]]);
+        expect(notify.mock.calls).toEqual(returnsToA ? [[b.name, b.session_id], [a.name, a.session_id]] : [[b.name, b.session_id]]);
+        expect(borrower).toHaveProperty("verifiedRuntimeMapping", returnsToA ? null : { agent: b.name, ...mappingB });
+      } finally {
+        releaseContinuity();
+        await pending.catch(() => {});
+        read.mockRestore();
+        lease.mockRestore();
+      }
+    },
+  );
+
+  it("waits for a committed reconnect's continuity before ensuring the same session", async () => {
+    const owner = client();
+    const identity = { client: "opencode", runtimeId: "cached-resume", workingDirectory: "/test" };
+    owner.setRuntimeContinuity(identity);
+    const { name, session_id } = await owner.register("both", "cached-resume");
+    const mapping = continuityRecord(identity, name);
+    const borrower = client();
+    const connection = borrower.adapterConnection;
+    const get = connection.get.bind(connection);
+    let signalProofRead!: () => void;
+    let releaseProof!: () => void;
+    const proofRead = new Promise<void>((resolve) => { signalProofRead = resolve; });
+    const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
+    const read = vi.spyOn(connection, "get").mockImplementation(async (key) => {
+      if (key === SESSION_KEYS.runtimeProof(name)) {
+        signalProofRead();
+        await gate;
+      }
+      return get(key);
+    });
+    const reconnecting = borrower.reconnectSession(session_id);
+    let ensuring: Promise<void> | undefined;
+    try {
+      await Promise.race([
+        proofRead,
+        reconnecting.then(() => { throw new Error("Reconnect finished before the gated proof read"); }),
+      ]);
+      expect(borrower.sessionId).toBe(session_id);
+      expect(borrower).toHaveProperty("verifiedRuntimeMapping", null);
+      const ensured = vi.fn();
+      ensuring = borrower.ensureSession(session_id).then(() => {
+        ensured();
+      });
+      // Drain any cached reads queued ahead of the ping and their continuations.
+      await connection.ping();
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+      expect(ensured).not.toHaveBeenCalled();
+
+      releaseProof();
+      await expect(reconnecting).resolves.toBe(name);
+      await expect(ensuring).resolves.toBeUndefined();
+      expect(borrower).toHaveProperty("verifiedRuntimeMapping", { agent: name, ...mapping });
+    } finally {
+      releaseProof();
+      await Promise.allSettled([reconnecting, ensuring]);
+      read.mockRestore();
+    }
   });
 
   it("OWNED A then BORROWED B: teardown releases A (no leak) and leaves B alone", async () => {
@@ -371,12 +551,7 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
   });
 
   describe("fenced adoption of a borrowed provisional session", () => {
-    it("releases a registration this connection already owned, so nothing is orphaned", async () => {
-      const c = client();
-      // A registration this connection OWNS, then a provisional source borrowed
-      // from another connection, then a fenced adoption of that source.
-      const owned = await c.register("both", "adopt-owned");
-      const holder = client();
+    async function prepareProvisional(c: RedisClient, holder: RedisClient) {
       const provisional = await holder.register("both", "adopt-provisional");
 
       // An idle target: a registry entry but no heartbeat, lease, claim or
@@ -390,9 +565,125 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       const expectedMapping = JSON.stringify({ agent: "adopt-target" });
       await redis.set(mappingKey, expectedMapping);
 
-      await c.reconnectSession(provisional.session_id);
-      await c.adoptIdentity("adopt-provisional", "adopt-target", mappingKey, expectedMapping);
-      expect(await c.ownsRegistration, "the adopted registration is owned").toBe(true);
+      return {
+        sessionId: provisional.session_id,
+        adopt: () => c.adoptIdentity("adopt-provisional", "adopt-target", mappingKey, expectedMapping),
+      };
+    }
+
+    async function borrowProvisional(c: RedisClient, holder = client()) {
+      const fixture = await prepareProvisional(c, holder);
+      if (c !== holder) await c.reconnectSession(fixture.sessionId);
+      return fixture;
+    }
+
+    it("keeps the adopted session lease refreshing when reconnect is paused during continuity", async () => {
+      const c = client();
+      const { sessionId, adopt } = await prepareProvisional(c, client());
+      const connection = c.adapterConnection;
+      const get = connection.get.bind(connection);
+      let signalProofRead!: () => void;
+      let releaseProof!: () => void;
+      const proofRead = new Promise<void>((resolve) => { signalProofRead = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseProof = resolve; });
+      const read = vi.spyOn(connection, "get").mockImplementation(async (key) => {
+        if (key === SESSION_KEYS.runtimeProof("adopt-provisional")) {
+          signalProofRead();
+          await gate;
+        }
+        return get(key);
+      });
+
+      const reconnecting = c.reconnectSession(sessionId);
+      try {
+        await Promise.race([
+          proofRead,
+          reconnecting.then(() => { throw new Error("Reconnect finished before the gated proof read"); }),
+        ]);
+        expect(c.sessionId).toBe(sessionId);
+        expect(c.agentName).toBe("adopt-provisional");
+        expect(c.sessions).toHaveProperty("refreshTimer", null);
+        await adopt();
+        releaseProof();
+        await expect(reconnecting).resolves.toBe("adopt-target");
+        expect(c.ownsRegistration).toBe(true);
+        expect(c.sessions).toHaveProperty("refreshSessionId", sessionId);
+        expect(c.sessions).toHaveProperty("refreshTimer", expect.anything());
+      } finally {
+        releaseProof();
+        await reconnecting.catch(() => {});
+        read.mockRestore();
+      }
+    });
+
+    it.each([
+      { ownership: "borrowed", teardown: "after the reply" },
+      { ownership: "owned", teardown: "after the reply" },
+      { ownership: "borrowed", teardown: "during the delayed reply" },
+      { ownership: "owned", teardown: "during the delayed reply" },
+    ])("releases a $ownership source after reconnecting elsewhere with teardown $teardown", async ({ ownership, teardown }) => {
+      const c = client();
+      const replacement = await client().register("both", "adopt-replacement");
+      const { sessionId, adopt } = await borrowProvisional(c, ownership === "owned" ? c : undefined);
+      const observer = vi.fn();
+      c.onIdentityChange(observer);
+
+      let signalReply!: () => void;
+      let releaseReply!: () => void;
+      const replyReady = new Promise<void>((resolve) => { signalReply = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseReply = resolve; });
+      const connection = c.adapterConnection;
+      const evalScript = connection.eval.bind(connection);
+      const evalSpy = vi.spyOn(connection, "eval").mockImplementationOnce(async (...args) => {
+        const result = await evalScript(...args);
+        expect(result).toBe(1);
+        signalReply();
+        await gate;
+        return result;
+      });
+
+      const adopting = adopt();
+      let releasing: Promise<string | null> | undefined;
+      try {
+        await Promise.race([replyReady, adopting.then(() => { throw new Error("Adoption finished before the gated reply"); })]);
+        expect(await c.reconnectSession(replacement.session_id)).toBe(replacement.name);
+        const heartbeatTimer = c["heartbeatTimer"];
+        if (teardown === "during the delayed reply") {
+          releasing = c.releaseOwnedRegistration();
+          expect(c["heartbeatTimer"]).toBe(heartbeatTimer);
+        }
+        releaseReply();
+        if (!releasing) {
+          await adopting;
+          expect(c.agentName).toBe(replacement.name);
+          expect(c.sessionId).toBe(replacement.session_id);
+          expect(c.ownsRegistration).toBe(false);
+          expect(c["heartbeatTimer"]).toBe(heartbeatTimer);
+          expect(observer.mock.calls).toEqual([[replacement.name, replacement.session_id]]);
+          expect(await redis.hget(SESSION_KEYS.session(sessionId), "agent_name")).toBe("adopt-target");
+          releasing = c.releaseOwnedRegistration();
+        }
+
+        const [, released] = await Promise.all([adopting, releasing]);
+        expect(released).toBeNull();
+        expect(await sessionExists(sessionId)).toBe(false);
+        expect(await redis.sismember(SESSION_KEYS.agentSessions("adopt-target"), sessionId)).toBe(0);
+        expect(await redis.hget(SESSION_KEYS.session(replacement.session_id), "agent_name")).toBe(replacement.name);
+        expect(await redis.exists(SESSION_KEYS.lease(replacement.session_id))).toBe(1);
+        expect(await heartbeatAlive(replacement.name)).toBe(true);
+      } finally {
+        releaseReply();
+        await Promise.allSettled([adopting, releasing]);
+        evalSpy.mockRestore();
+      }
+    });
+
+    it("releases a registration this connection already owned, so nothing is orphaned", async () => {
+      const c = client();
+      const owned = await c.register("both", "adopt-owned");
+      const { adopt } = await borrowProvisional(c);
+      await adopt();
+      expect(c.ownsRegistration, "the adopted registration is owned").toBe(true);
 
       // Teardown releases the adopted registration AND the earlier owned one: the
       // adoption transferred only the source, so A must not be left orphaned with
@@ -403,6 +694,89 @@ describe("explicit close/unregister acts on the borrowed identity ONLY (A owned,
       expect(await heartbeatAlive("adopt-owned"), "its name is freed now, not on the TTL").toBe(false);
       expect(await registryEntry("adopt-owned"), "non-destructive: the mailbox outlives the session").toBeTruthy();
     });
+
+    it("retains ownership when a session name read overlaps local adoption", async () => {
+      const c = client();
+      const { sessionId, adopt } = await borrowProvisional(c);
+      const connection = (c as unknown as { redis: Redis }).redis;
+      const hget = connection.hget.bind(connection);
+      let readStarted!: () => void;
+      let releaseRead!: () => void;
+      const started = new Promise<void>((resolve) => { readStarted = resolve; });
+      const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+      const nameRead = vi.spyOn(connection, "hget").mockImplementationOnce(async (key, field) => {
+        expect([key, field]).toEqual([SESSION_KEYS.session(sessionId), "agent_name"]);
+        readStarted();
+        await gate;
+        const name = await hget(key, field);
+        expect(name).toBe("adopt-target");
+        return name;
+      });
+
+      const ensuring = c.ensureSession(sessionId);
+      try {
+        await Promise.race([started, ensuring.then(() => { throw new Error("ensureSession finished before the gated read"); })]);
+        await adopt();
+        releaseRead();
+        await expect(ensuring).resolves.toBeUndefined();
+        expect(c.agentName).toBe("adopt-target");
+        expect(c.ownsRegistration).toBe(true);
+        expect(await c.releaseOwnedRegistration()).toBe("adopt-target");
+        expect(await sessionExists(sessionId)).toBe(false);
+      } finally {
+        releaseRead();
+        await ensuring.catch(() => {});
+        nameRead.mockRestore();
+      }
+    });
+
+    it.each([
+      ["ensureSession", "cached read"],
+      ["ensureSession", "reconnect retirement read"],
+      ["reconnectSession", "reconnect retirement read"],
+    ] as const)(
+      "%s rechecks retirement and retains ownership when local adoption overlaps the %s",
+      async (resume, window) => {
+        const c = client();
+        const { sessionId, adopt } = await borrowProvisional(c);
+        let readStarted!: () => void;
+        let releaseRead!: () => void;
+        const started = new Promise<void>((resolve) => { readStarted = resolve; });
+        const gate = new Promise<void>((resolve) => { releaseRead = resolve; });
+        const isRetired = c.sessions.isRetired.bind(c.sessions);
+        const retirement = vi.spyOn(c.sessions, "isRetired");
+        const cachedName = resume === "ensureSession" && window === "reconnect retirement read"
+          ? vi.spyOn((c as unknown as { redis: Redis }).redis, "hget").mockResolvedValueOnce(null)
+          : undefined;
+        if (cachedName) retirement.mockImplementationOnce(isRetired);
+        retirement.mockImplementationOnce(async (name) => {
+          const retired = await isRetired(name);
+          readStarted();
+          await gate;
+          return retired;
+        });
+
+        const pending = c[resume](sessionId).catch((error: unknown) => error);
+        try {
+          await Promise.race([started, pending.then(() => { throw new Error("Resume finished before the gated read"); })]);
+          await adopt();
+          await redis.set(SESSION_KEYS.retired("adopt-target"), "1");
+          releaseRead();
+          expect(await pending).toMatchObject({ code: "AGENT_NAME_RETIRED", details: { name: "adopt-target" } });
+          expect(c.agentName).toBe("adopt-target");
+          expect(c.ownsRegistration).toBe(true);
+          await redis.del(SESSION_KEYS.retired("adopt-target"));
+          await expect(c.ensureSession(sessionId)).resolves.toBeUndefined();
+          expect(await c.releaseOwnedRegistration()).toBe("adopt-target");
+          expect(await sessionExists(sessionId)).toBe(false);
+        } finally {
+          releaseRead();
+          await pending;
+          retirement.mockRestore();
+          cachedName?.mockRestore();
+        }
+      },
+    );
   });
 
   describe("final teardown retries a transient close", () => {
