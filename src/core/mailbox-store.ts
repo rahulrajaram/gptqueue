@@ -15,6 +15,7 @@ import { taskSubject } from "./task-ledger.js";
 import { composeWatchdogPush } from "./watchdog-push.js";
 import { GptQueueError } from "../mcp-server/errors.js";
 import { sessionFingerprint } from "./session-tag.js";
+import { isSuppliedContinuityValue } from "./runtime-continuity.js";
 
 const eventKey = SESSION_KEYS.inboxEvents;
 const outstandingKey = SESSION_KEYS.outstanding;
@@ -102,11 +103,18 @@ export const replierContinuity = async (
     && await redis.get(mapping.key) === mapping.value ? "proved" : "refused";
 };
 
-/** Accepted (pre-ID-5 behaviour), but nothing proves the re-registered replier is the runtime the task went to. */
-const logUnverifiedReply = (message: QueueMessage, flag: unknown): void => {
-  if (flag !== "unverified_registration_change") return;
-  process.stderr.write(`${JSON.stringify({ event: "reply_registration_unverified", sender: message.from,
-    recipient: message.to, in_reply_to: message.payload.in_reply_to, message_id: message.id })}\n`);
+/**
+ * Log an accepted reply from a re-registered replier: unverified (pre-ID-5
+ * behaviour, nothing proves the runtime), or proved by a runtime identity the
+ * CLIENT supplied on register_agent (non-secret, so worth an audit line).
+ */
+const logUnverifiedReply = (message: QueueMessage, flag: unknown, identity?: TaskAdmissionIdentity): void => {
+  const fields = { sender: message.from, recipient: message.to, in_reply_to: message.payload.in_reply_to, message_id: message.id };
+  if (flag === "unverified_registration_change") {
+    process.stderr.write(`${JSON.stringify({ event: "reply_registration_unverified", ...fields })}\n`);
+  } else if (flag === "proved_registration_change" && identity?.runtimeMapping && isSuppliedContinuityValue(identity.runtimeMapping.value)) {
+    process.stderr.write(`${JSON.stringify({ event: "reply_continuity_supplied", ...fields })}\n`);
+  }
 };
 
 /** Service-owned sender context (every message type); the Lua script rechecks it against live Redis state. */
@@ -212,7 +220,7 @@ export class MailboxStore {
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) {
-        logUnverifiedReply(current, raw[2]);
+        logUnverifiedReply(current, raw[2], identity);
         return { status: "sent", messageId: current.id };
       }
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
@@ -278,7 +286,7 @@ export class MailboxStore {
         message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
       ) as [number, string, string?];
       if (raw[0] === 1) {
-        logUnverifiedReply(current, raw[2]);
+        logUnverifiedReply(current, raw[2], identity);
         return { status: "sent", messageId: raw[1] };
       }
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };

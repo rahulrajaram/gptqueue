@@ -15,6 +15,7 @@
  */
 import { afterAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1089,5 +1090,136 @@ describe("daemon mode: default path is unchanged", () => {
     expect(tools).toEqual(TOOL_CATALOG.map((t) => t.name).sort());
     expect(stderr).not.toContain('"mode":"daemon"');
     await client.close();
+  });
+});
+
+describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove continuity", () => {
+  /** A raw HTTP MCP client (no thin client), as any streamable-http consumer connects. */
+  const httpClient = async (d: Daemon): Promise<Client> => {
+    const client = new Client({ name: "runtime-identity-test", version: "0" });
+    await client.connect(new StreamableHTTPClientTransport(d.url));
+    return client;
+  };
+  const register = async (c: Client, name: string, runtime_identity?: Record<string, unknown>) =>
+    text(await c.callTool({ name: "register_agent", arguments: { name, role: "both", description: "x", ...(runtime_identity ? { runtime_identity } : {}) } }));
+  /** A requester registered over HTTP that sends one task to `to`; returns its name and the task id. */
+  const requestFrom = async (d: Daemon, to: string) => {
+    const requester = await httpClient(d);
+    const name = `rq-${Math.random().toString(36).slice(2, 10)}`;
+    expect((await register(requester, name)).status).toBe("registered");
+    const sent = text(await requester.callTool({ name: "send_message", arguments: { to, type: "task", content: "work" } }));
+    expect(sent.status).toBe("sent");
+    return { requester, name, taskId: sent.message_id as string };
+  };
+  const reply = async (c: Client, to: string, taskId: string) =>
+    text(await c.callTool({ name: "send_message", arguments: { to, type: "result", content: "done", in_reply_to: taskId } }));
+
+  describe("daemon-mode Claude (thin client)", () => {
+    const runtimeDir = mkdtempSync(join(tmpdir(), "gq-claude-rt-"));
+    chmodSync(runtimeDir, 0o700);
+    afterAll(() => rmSync(runtimeDir, { recursive: true, force: true }));
+    const claudeThin = (d: Daemon, name: string, claudeSessionId: string) =>
+      thinClient(d.url, { GPTQ_AGENT_NAME: name, GPTQ_CLAUDE_SESSION_RECORD: "1", CLAUDE_SESSION_ID: claudeSessionId, GPTQ_CLAUDE_RUNTIME_DIR: runtimeDir });
+
+    /** Claude registers `name` through the daemon, receives a task, then its MCP server restarts. */
+    const restartedClaude = async (beforeSessionId: string, afterSessionId: string) => {
+      const d = await startDaemon();
+      const name = `dm-claude-${Math.random().toString(36).slice(2, 10)}`;
+      const before = await claudeThin(d, name, beforeSessionId);
+      expect(events(before.stderr()).find((e) => e.event === "startup_registered")?.name).toBe(name);
+      const { requester, name: requesterName, taskId } = await requestFrom(d, name);
+      await before.client.close(); // graceful: the daemon frees the name at once
+      expect(await until(async () => !isOnline(await agent(requester, name)), 5_000)).toBeGreaterThanOrEqual(0);
+      const after = await claudeThin(d, name, afterSessionId);
+      expect(events(after.stderr()).find((e) => e.event === "startup_registered")?.name).toBe(name);
+      return { d, after, requester, requesterName, taskId };
+    };
+
+    it("a restarted daemon-mode Claude session answers its pre-restart task", async () => {
+      const sessionId = randomUUID();
+      const { d, after, requester, requesterName, taskId } = await restartedClaude(sessionId, sessionId);
+      expect((await reply(after.client, requesterName, taskId)).status).toBe("sent");
+      expect(d.log()).not.toContain("reply_registration_unverified");
+      await after.client.close(); await requester.close();
+    }, 30_000);
+
+    it("a model-initiated register_agent forwarded by the proxy carries the Claude identity (overriding a model-supplied one)", async () => {
+      const d = await startDaemon();
+      const name = `dm-model-${Math.random().toString(36).slice(2, 10)}`;
+      const sessionId = randomUUID();
+      // No startup registration: the model registers explicitly, both times,
+      // and each time passes a DIFFERENT runtime_identity the proxy must override.
+      const modelRegister = async (runtime_id: string) => {
+        const thin = await claudeThin(d, "", sessionId);
+        expect((await register(thin.client, name, { client: "model", runtime_id })).status).toBe("registered");
+        expect(events(thin.stderr()).find((e) => e.event === "runtime_identity_ignored")?.reason).toBe("host_declared");
+        return thin;
+      };
+      const before = await modelRegister("first");
+      const { requester, name: requesterName, taskId } = await requestFrom(d, name);
+      await before.client.close();
+      expect(await until(async () => !isOnline(await agent(requester, name)), 5_000)).toBeGreaterThanOrEqual(0);
+      const after = await modelRegister("second");
+      expect((await reply(after.client, requesterName, taskId)).status).toBe("sent");
+      expect(d.log()).not.toContain("reply_registration_unverified");
+      await after.client.close(); await requester.close();
+    }, 30_000);
+
+    it("a different Claude session under the same name is refused with RECIPIENT_REGISTRATION_CHANGED", async () => {
+      const { after, requester, requesterName, taskId } = await restartedClaude(randomUUID(), randomUUID());
+      expect((await reply(after.client, requesterName, taskId)).error?.code).toBe("RECIPIENT_REGISTRATION_CHANGED");
+      await after.client.close(); await requester.close();
+    }, 30_000);
+  });
+
+  describe("HTTP clients re-registering fresh after a restart", () => {
+    /** Register `name` (optionally with an identity), take a task, close, and register again from a new HTTP session. */
+    const restartedHttp = async (before?: Record<string, unknown>, after?: Record<string, unknown>) => {
+      const d = await startDaemon();
+      const name = `http-rt-${Math.random().toString(36).slice(2, 10)}`;
+      const first = await httpClient(d);
+      expect((await register(first, name, before)).status).toBe("registered");
+      const { requester, name: requesterName, taskId } = await requestFrom(d, name);
+      expect(text(await first.callTool({ name: "close_session", arguments: {} })).error).toBeUndefined();
+      await first.close();
+      const second = await httpClient(d);
+      expect((await register(second, name, after)).status).toBe("registered");
+      return { d, second, requester, requesterName, taskId };
+    };
+    const identity = { client: "my-http-client", runtime_id: "run-7f3a", working_directory: "/srv/agent" };
+
+    it("the same runtime_identity: accepted", async () => {
+      const { d, second, requester, requesterName, taskId } = await restartedHttp(identity, identity);
+      expect((await reply(second, requesterName, taskId)).status).toBe("sent");
+      expect(d.log()).not.toContain("reply_registration_unverified");
+      expect(await until(async () => d.log().includes("reply_continuity_supplied"), 3_000)).toBeGreaterThanOrEqual(0);
+      await second.close(); await requester.close();
+    }, 20_000);
+
+    it("a different runtime_identity: refused, the request stays open", async () => {
+      const { second, requester, requesterName, taskId } = await restartedHttp(identity, { ...identity, runtime_id: "run-other" });
+      expect((await reply(second, requesterName, taskId)).error?.code).toBe("RECIPIENT_REGISTRATION_CHANGED");
+      // Nothing was written: the requester's inbox is still empty.
+      expect(text(await requester.callTool({ name: "claim_tasks", arguments: { max_batch: 5 } })).claimed).toBe(false);
+      await second.close(); await requester.close();
+    }, 20_000);
+
+    it("no runtime_identity (an old client): accepted and logged reply_registration_unverified", async () => {
+      const { d, second, requester, requesterName, taskId } = await restartedHttp();
+      expect((await reply(second, requesterName, taskId)).status).toBe("sent");
+      expect(await until(async () => d.log().includes("reply_registration_unverified"), 3_000)).toBeGreaterThanOrEqual(0);
+      await second.close(); await requester.close();
+    }, 20_000);
+
+    it("junk runtime_identity is a validation error and registers nothing", async () => {
+      const d = await startDaemon();
+      const c = await httpClient(d);
+      for (const junk of [{ client: "Bad Client", runtime_id: "r" }, { client: "ok", runtime_id: "has space" }, { client: "ok", runtime_id: "r", extra: 1 }]) {
+        const result = await c.callTool({ name: "register_agent", arguments: { name: "http-junk", role: "both", description: "x", runtime_identity: junk } });
+        expect(result.isError, JSON.stringify(junk)).toBe(true);
+      }
+      expect(await agent(c, "http-junk")).toBeNull();
+      await c.close();
+    }, 20_000);
   });
 });

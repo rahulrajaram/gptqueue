@@ -119,6 +119,14 @@ export const SESSION_KEYS = {
     `gptq:runtime-mailbox:${sha256(JSON.stringify([client, runtimeId]))}`,
   /** Exact trusted binding snapshot used only at task admission. */
   runtimeProof: (agent: string) => `gptq:runtime-proof:${agent}`,
+  /**
+   * ID-5 evidence of an in-flight (provisional) registration: string JSON
+   * {key, value, registration} with EX. Written with the provisional registry
+   * value, cleared on replacement, publication and undo; task admission
+   * ledgers it only while `registration` is the exact current registry value.
+   * Never written to the continuity key or runtimeProof before publication.
+   */
+  runtimeProofPending: (agent: string) => `gptq:runtime-proof-pending:${agent}`,
   /** Adoption of a specific live session, keyed by its non-bearer tag. */
   adoptedSession: (agent: string, tag: string) => `gptq:adopted-session:${agent}:${tag}`,
 

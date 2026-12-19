@@ -164,20 +164,33 @@ These apply to loopback under S1, independent of LAN credentials.
   (nothing written, request not settled) only when the ledger recorded a
   runtime and the replier does not prove that same runtime, the late-reply
   rule (`late-correlated-reply.lua`); the late-reply path returns the same
-  code. When the ledger recorded no runtime (generic stdio/HTTP clients,
-  Claude Code in daemon mode, any task ledgered before the upgrade) the reply
+  code. When the ledger recorded no runtime (stdio/HTTP clients that declare
+  no `runtime_identity`, any task ledgered before the upgrade) the reply
   is accepted as before and logged as `reply_registration_unverified`, so an
   upgrade never strands open requests. Runtimes are recorded by codex/pi
-  (runtime-mailbox binding) and by OpenCode, the Claude Code stdio server and
-  the agy sentinel, which declare a stable host identity and write an expiring
+  (runtime-mailbox binding) and by OpenCode, the Claude Code stdio server
+  (direct, or daemon mode through the thin client) and the agy sentinel,
+  which declare a stable host identity and write an expiring
   continuity record per (client, runtime, agent) at every registration
   (`src/core/runtime-continuity.ts`, outside `gptq:runtime-mailbox:*` so it
-  never pins a name against the reaper); sessions resumed by `session_id`
-  inherit it. A stale continuity record never fails the ID-2 sender proof.
+  never pins a name against the reaper); a session resumed by `session_id`
+  inherits it only when the resuming client has no runtime identity of its
+  own (otherwise it re-records its own: a documented limitation). Other
+  clients, including HTTP clients and the agy MCP's `register_agent`, supply
+  an identity as an optional `register_agent` argument, `runtime_identity`
+  (`client`, `runtime_id`, optional `working_directory`; approved by the
+  operator 2026-12-12). A supplied identity is namespaced in the continuity
+  key and value, so it never matches a host-declared runtime whose public
+  identifiers it copies; it is validated for length and charset only, adopted
+  only after the registration succeeds, logged `reply_continuity_supplied`
+  when it lets a reply through, and never sender proof. The daemon-mode thin
+  client is host-declared: it sends the Claude identity direct mode declares
+  in the register_agent request's `_meta` (accepted for `client: "claude"`
+  only), which wins over a model-supplied argument. Precedence: in-process
+  host, then that channel, then the argument. A stale continuity
+  record never fails the ID-2 sender proof.
   The identifiers are not secrets, so this prevents accidental cross-runtime
   replies, not deliberate impersonation under the loopback trust model.
-  Covering daemon-mode Claude and fresh HTTP registrations needs a runtime
-  identity on `register_agent` (open).
 
 ## Other open questions
 

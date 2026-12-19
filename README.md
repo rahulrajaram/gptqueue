@@ -49,7 +49,7 @@ Agent identity is backed by Redis session records with TTL-based leases, so sess
 
 | Tool | Description |
 |---|---|
-| `register_agent` | Register with a name, role, and description. Returns a `session_id` for session resumption. Names are exclusive: a name held by a live session is refused with `AGENT_NAME_HELD`; opt into sharing with `shared: true` on every registrant (or `GPTQ_AGENT_SHARED=1`) |
+| `register_agent` | Register with a name, role, and description. Returns a `session_id` for session resumption. Names are exclusive: a name held by a live session is refused with `AGENT_NAME_HELD`; opt into sharing with `shared: true` on every registrant (or `GPTQ_AGENT_SHARED=1`). Optional `runtime_identity` (`client`, `runtime_id`, `working_directory`) lets a client that restarts keep answering tasks it received before the restart (see [Runtime identity](#runtime-identity-answering-tasks-across-a-restart)) |
 | `send_message` | Send a typed message (`task`/`result`/`status`/`error`/`ping`) to another agent's inbox. Supports optional `metadata`, `in_reply_to`, `session_id`, and a caller `idempotency_key` (retained for 24 hours) for retry-safe delivery. Recipients are resolved BEFORE any queue write: the target must be a durable actor-directory record or a registered agent, otherwise the send is rejected with a structured `unknown_recipient` error and no mailbox/queue keys are created (a typo'd or unknown name can never silently create an orphan mailbox). Self-send remains valid. For `wake_if_offline` durable-actor recipients whose runtime is offline, the message is persisted first and an additive `wake` field on the result reports whether the actor's runtime was dispatched (`wake_dispatched`), coalesced onto an in-flight wake (`wake_coalesced`), or failed to launch (`launch_failed`) |
 | `receive_message` | **Deprecated: at-most-once; use `claim_tasks`/`acknowledge_tasks`.** Blocking pop from your inbox (default timeout: 5s; accepted range: 0–60 whole seconds). Supports optional `session_id` for stateless transports. Plain agents (no actor-directory record) keep this legacy at-most-once `BLPOP`, which is strictly FIFO (it takes the head, whatever the message type). Durable actors (those with an actor-directory record) are rejected with a structured `durable_actor_claim_required` error and must consume their inbox via `claim_tasks`/`acknowledge_tasks` instead |
 | `list_agents` | Discover agents with readable labels, messaging names, directories, UUIDs, and online/offline status |
@@ -208,6 +208,59 @@ section 6), and `QUEUE_FULL`.
 
 Health check: `GET /health` returns `{"status":"ok","sessions":N}`.
 
+#### Runtime identity (answering tasks across a restart)
+
+A correlated `result`/`error` from a re-registered agent is refused with
+`RECIPIENT_REGISTRATION_CHANGED` when the task recorded the agent's runtime
+and the new registration does not prove the same one
+([docs/OPERATING_RULES.md](docs/OPERATING_RULES.md) section 6). An HTTP client
+that restarts and re-registers fresh can prove it is the same runtime by
+passing an optional `runtime_identity` to `register_agent`, and the same value
+again after the restart:
+
+```json
+{
+  "name": "build-bot",
+  "role": "both",
+  "description": "Runs CI builds",
+  "runtime_identity": {
+    "client": "build-bot-http",
+    "runtime_id": "run-2026-12-12-7f3a",
+    "working_directory": "/srv/build-bot"
+  }
+}
+```
+
+- `client`: 1-32 characters, a lowercase letter then lowercase letters,
+  digits, `_` or `-`.
+- `runtime_id`: 1-256 printable ASCII characters, no whitespace. Use a value
+  that survives your client's restart (a persisted run or session id), and a
+  new one when it is genuinely a different runtime.
+- `working_directory`: optional, at most 4096 characters, no control
+  characters (C0/C1), line or paragraph separators, or bidirectional controls.
+  It is part of the comparison, so pass the same one again.
+
+Unknown fields are refused. A registration with a different identity (or
+none, after one with an identity) cannot answer the earlier tasks. Clients
+that omit `runtime_identity` keep the previous behaviour: their replies are
+accepted and the server logs `reply_registration_unverified`. A reply accepted
+because a supplied identity matched is logged as `reply_continuity_supplied`.
+
+The identity persists for the connection's MCP session: later
+`register_agent` calls on the same connection without `runtime_identity` keep
+it, and one with a different value replaces it. A supplied identity is
+namespaced, so it can never match a runtime that a host declared itself
+(OpenCode, the Claude Code server, the agy sentinel), even when it copies that
+runtime's identifiers; where a host declared one, a supplied identity is
+ignored (`runtime_identity_ignored`).
+
+The identity is **not a secret and may be public** (session ids and working
+directories can be visible to other agents). Anyone who can call the HTTP
+endpoint (on a token-protected server: any token holder) can supply any
+value. It guards against accidental cross-runtime replies under a reused
+name, not against a client that deliberately reuses another client's
+supplied identity, and it is never used to prove who sent a message.
+
 ### Daemon mode (thin clients, one Redis client)
 
 Opt-in, selected with one environment variable — no new CLI flag:
@@ -226,7 +279,13 @@ catalog differs from its own. The URL must be loopback (`http:`/`https:` only,
 redirects refused); an unreachable daemon is a clear startup failure and never
 falls back to a direct Redis connection. Liveness is the client's standing
 stream: a lost stream expires the session after a grace period, while a quiet
-client keeps it. See
+client keeps it. Under Claude Code the thin client sends the Claude session
+(or process) with every `register_agent` call, out of band in the request's
+`_meta` (not a tool argument), so a restarted daemon-mode Claude can still
+answer tasks it received before the restart. **Upgrade the daemon and its thin
+clients together:** the `register_agent` schema gained `runtime_identity`, and
+the catalog check refuses a mismatch in either direction (a new thin client
+with an old daemon, or an old thin client with a new daemon). See
 [Setup, ownership and lifecycle](docs/OWNERSHIP-AND-LIFECYCLE.md) and the
 [daemon design record](docs/DAEMON-SLICE-1.md).
 
@@ -442,6 +501,17 @@ If you must use a stateless or bridge-based transport, capture the
 `session_id` returned by `register_agent` and pass it to session-scoped
 tools such as `send_message`, `receive_message`, `close_session`, and
 `unregister_agent`.
+
+### Borrowed sessions can re-point runtime continuity
+
+A client that has a runtime identity (declared by its host or supplied on
+`register_agent`) and then resumes ANOTHER agent's session by passing that
+session's `session_id` re-records that agent's runtime continuity under its
+own identity. Until the owner re-registers or its periodic refresh (every 10
+minutes) re-records its own, tasks sent to that agent in that window record
+the borrower's runtime, so the owner's restart cannot answer them
+(`RECIPIENT_REGISTRATION_CHANGED`). Borrowing a session you do not own is
+already acting as that agent; avoid it from clients with a runtime identity.
 
 ### Child-process accumulation
 

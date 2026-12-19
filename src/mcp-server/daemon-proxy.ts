@@ -29,6 +29,7 @@ import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-sc
 import { resolveDaemonUrl } from "./daemon-mode.js";
 import { isWorkerSession } from "../claude/worker-mode.js";
 import {
+  claudeRuntimeContinuity,
   isRetryableRegistrationError,
   registerClaudeAware,
   startClaudeSessionRecord,
@@ -44,6 +45,8 @@ import {
   type IdentityNotification,
 } from "./identity-channel.js";
 import { stableToolError } from "./tool-result.js";
+import { runtimeIdentityArgument, type RuntimeIdentityArgument } from "../core/runtime-continuity.js";
+import { RUNTIME_IDENTITY_META_KEY, runtimeIdentitySchema } from "./tools/register-agent.js";
 
 export { daemonModeFromEnv, resolveDaemonUrl, DAEMON_URL_ENV } from "./daemon-mode.js";
 
@@ -401,6 +404,8 @@ export function catalogDifferences(
  * annotations come from TOOL_CATALOG -- the SAME source the daemon registers
  * from -- so the stdio catalog is equivalent by construction, not by copy.
  * The proxy does not re-validate or transform arguments: the daemon does.
+ * One deliberate addition: register_agent carries the local runtime identity in
+ * request `_meta` (runtimeIdentityMeta); its arguments are still forwarded as-is.
  */
 export type ToolForwarder = (name: string, args: Record<string, unknown>, callerSignal: AbortSignal) => Promise<unknown>;
 export function registerProxiedTools(server: McpServer, forward: ToolForwarder): void {
@@ -410,6 +415,38 @@ export function registerProxiedTools(server: McpServer, forward: ToolForwarder):
     // -- above all a blocking receive_message -- is released, never orphaned.
     registerCatalogTool(server, entry, async (args, extra) => (await forward(entry.name, args, extra.signal)) as never);
   }
+}
+
+/**
+ * ID-5 in daemon mode: the daemon cannot see the Claude session or process
+ * this thin client runs under, so the thin client sends it on every
+ * register_agent call as request `_meta` (RUNTIME_IDENTITY_META_KEY), a
+ * private host channel that is not part of the model-visible schema. The
+ * daemon adopts it as host-declared -- the same identity direct mode declares
+ * (claudeRuntimeContinuity), so continuity also holds across a switch between
+ * direct and daemon mode -- and, as in direct mode, it wins over a
+ * model-supplied `runtime_identity`. Undefined for every other tool and when
+ * this client knows no runtime.
+ */
+export function runtimeIdentityMeta(name: string, runtime: RuntimeIdentityArgument | null): Record<string, unknown> | undefined {
+  return name === "register_agent" && runtime ? { [RUNTIME_IDENTITY_META_KEY]: runtime } : undefined;
+}
+
+/**
+ * The runtime identity this thin client declares, or null: worker sessions
+ * and non-Claude hosts declare none, and a value the daemon would not accept
+ * (an over-long or non-ASCII CLAUDE_SESSION_ID, a working directory with
+ * control characters) is dropped and logged rather than sent, so it can never
+ * make the daemon refuse startup registration.
+ */
+export function localRuntimeIdentity(argv: readonly string[], env: NodeJS.ProcessEnv, cwd: string = process.cwd()): RuntimeIdentityArgument | null {
+  if (!argv[2] && isWorkerSession(env)) return null;
+  const identity = claudeRuntimeContinuity(env, cwd);
+  if (!identity) return null;
+  const parsed = runtimeIdentitySchema.safeParse(runtimeIdentityArgument(identity));
+  if (parsed.success) return runtimeIdentityArgument(identity);
+  logDaemonEvent("runtime_identity_dropped", { reason: parsed.error.issues.map((issue) => issue.path.join(".")).join(",") });
+  return null;
 }
 
 /**
@@ -452,12 +489,17 @@ function toolBody(result: { content?: { text?: string }[] }): unknown {
  * to GPTQ_AGENT_SHARED=1, so a shared-name startup succeeds where an exclusive
  * one would fail AGENT_NAME_HELD.
  */
-export function createDaemonRegistrar(client: Client, env: NodeJS.ProcessEnv): Registrar {
+export function createDaemonRegistrar(
+  client: Client,
+  env: NodeJS.ProcessEnv,
+  runtime: RuntimeIdentityArgument | null = null
+): Registrar {
   const shared = env.GPTQ_AGENT_SHARED === "1";
   return {
     async register(role: string, name: string): Promise<{ name: string; session_id: string }> {
+      const _meta = runtimeIdentityMeta("register_agent", runtime);
       const result = (await client.callTool(
-        { name: "register_agent", arguments: { name, role, description: "", ...(shared ? { shared: true } : {}) } },
+        { name: "register_agent", arguments: { name, role, description: "", ...(shared ? { shared: true } : {}) }, ...(_meta ? { _meta } : {}) },
         undefined,
         { timeout: PROXY_REQUEST_TIMEOUT_MS }
       )) as { isError?: boolean; content?: { text?: string }[] };
@@ -647,9 +689,11 @@ export async function startStdioServerInDaemonMode(
   // session, and on close).
   const workerSession = !argv[2] && isWorkerSession(env);
   const claudeRecord: ClaudeRecordHandle | null = workerSession ? null : startClaudeSessionRecord(identity, env);
+  // ID-5: the Claude runtime this process speaks for, supplied on every registration.
+  const runtime = localRuntimeIdentity(argv, env);
 
   if (initialName) {
-    const registrar = createDaemonRegistrar(client, env);
+    const registrar = createDaemonRegistrar(client, env, runtime);
     // Startup registration retries TRANSIENT failures with capped backoff, as
     // direct mode does, instead of dying on the first blip. It is BOUNDED here
     // (direct mode retries in the background after answering initialize, while
@@ -696,15 +740,22 @@ export async function startStdioServerInDaemonMode(
   const server = new McpServer({ name: "gptqueue", version: VERSION }, { instructions: GPTQUEUE_INSTRUCTIONS });
   registerProxiedTools(server, async (name, args, callerSignal) => {
     if (sessionLost) return daemonFailureAsToolResult(daemonSessionExpiredError());
-    // Forward verbatim. Tool errors (isError) are results, not exceptions, and
-    // pass through unchanged so the agent sees exactly what direct mode returns.
+    // Forward verbatim; register_agent also carries the local runtime identity
+    // in _meta (runtimeIdentityMeta). Tool errors (isError) are results, not
+    // exceptions, and pass through unchanged so the agent sees exactly what
+    // direct mode returns.
     const signal = chainSignals(callerSignal, shutdownController.signal);
+    const _meta = runtimeIdentityMeta(name, runtime);
+    if (_meta && args.runtime_identity !== undefined) {
+      // As in direct mode: the host identity wins over a model-supplied one.
+      logDaemonEvent("runtime_identity_ignored", { reason: "host_declared" });
+    }
     try {
       const result = isUnboundedWait(name, args)
         // timeout: 0 -- no deadline. Ends on arrival, caller abort, shutdown, or
         // transport loss (the handlers installed below fail the pending call).
         ? await tap.call(transport, { name, arguments: args }, signal)
-        : await client.callTool({ name, arguments: args }, undefined, { signal, timeout: PROXY_REQUEST_TIMEOUT_MS });
+        : await client.callTool({ name, arguments: args, ...(_meta ? { _meta } : {}) }, undefined, { signal, timeout: PROXY_REQUEST_TIMEOUT_MS });
       return result;
     } catch (error) {
       // A failed hop to the daemon. The caller's own cancellation and our

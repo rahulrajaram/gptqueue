@@ -12,13 +12,18 @@
  *   - every interleaving of 2 and 3 overlapping failed renames, over a free
  *     name, a completed offline registration and a completed online owner;
  *   - a successful rename or registration overlapping failed attempts;
- *   - that no public reader returns the side hashes' data.
+ *   - that no public reader returns the side hashes' data;
+ *   - ID-5: a provisional registration's runtime evidence lives only in its
+ *     pending side key, so failed attempts never alter a completed owner's
+ *     runtime proof or continuity value, and tasks ledger that evidence only
+ *     while it matches the exact current registration.
  */
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Redis } from "ioredis";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import { MailboxStore } from "../src/core/mailbox-store.js";
@@ -26,6 +31,8 @@ import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { AgentDiagnostics } from "../src/core/agent-diagnostics.js";
 import { listAgents } from "../src/mcp-server/tools/list-agents.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
+import { continuityRecord, type RuntimeContinuityIdentity } from "../src/core/runtime-continuity.js";
+import { sendMessage, sendMessageSchema } from "../src/mcp-server/tools/send-message.js";
 
 const TEST_REDIS_URL = testRedisUrl();
 const N = "shared-new";
@@ -392,5 +399,124 @@ describe("registry rollback bookkeeping (R2)", () => {
     for (const [tool, result] of Object.entries(reads)) {
       expect(JSON.stringify(result), tool).not.toMatch(/completed-owner-only-in-restore|registry:pending|registry:restore/);
     }
+  });
+
+  describe("pending runtime proof (ID-5)", () => {
+    const id: RuntimeContinuityIdentity = { client: "opencode", runtimeId: "stable", workingDirectory: "/original" };
+    const at = (workingDirectory: string): RuntimeContinuityIdentity => ({ ...id, workingDirectory });
+
+    /** Register a declared, shared completed owner of N; returns its proof and continuity record. */
+    const declaredOwner = async () => {
+      const owner = tracked();
+      owner.setRuntimeContinuity(id);
+      await owner.register("both", N, "owner", undefined, { shared: true });
+      const before = await redis.get(SESSION_KEYS.runtimeProof(N));
+      const { key, value } = JSON.parse(before!) as { key: string; value: string };
+      return { before, key, value };
+    };
+
+    /** Send a task to N and return its ledger. */
+    const taskLedger = async (requester: RedisClient, idempotent = false) => {
+      const sent = await sendMessage(requester, sendMessageSchema.parse({
+        to: N, type: "task", content: "work", ...(idempotent ? { idempotency_key: `pending-proof-${randomUUID()}` } : {}),
+      }));
+      return JSON.parse((await redis.get(SESSION_KEYS.taskLedger(sent.structuredContent.message_id as string)))!) as Record<string, unknown>;
+    };
+
+    it.each([true, false])("failed overlapping attempts restore completed proof, second declared %s", async (secondDeclares) => {
+      const { before, key, value } = await declaredOwner();
+      const a = tracked(), b = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      if (secondDeclares) b.setRuntimeContinuity(at("/attempt-b"));
+      const ga = await gatedRename(a, "old-a"), gb = await gatedRename(b, "old-b");
+      const aa = await ga.start(), bb = await gb.start();
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      gb.release(); await expect(bb.attempt).rejects.toThrow(/migration failed/);
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBe(before);
+      expect(await redis.get(key)).toBe(value);
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).toBeNull();
+    });
+
+    it.each([true, false])("unwinding in write order also leaves the completed proof untouched, second declared %s", async (secondDeclares) => {
+      const { before, key, value } = await declaredOwner();
+      const a = tracked(), b = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      if (secondDeclares) b.setRuntimeContinuity(at("/attempt-b"));
+      const ga = await gatedRename(a, "old-a"), gb = await gatedRename(b, "old-b");
+      const aa = await ga.start(), bb = await gb.start();
+      gb.release(); await expect(bb.attempt).rejects.toThrow(/migration failed/);
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBe(before);
+      expect(await redis.get(key)).toBe(value);
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).toBeNull();
+    });
+
+    it.each([false, true])("a task sent to an in-flight declared rename ledgers its pending evidence only (idempotent %s)", async (idempotent) => {
+      const { before, key, value } = await declaredOwner();
+      const requester = tracked();
+      await requester.register("both", "pending-requester");
+      const a = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      const ga = await gatedRename(a, "old-a");
+      const aa = await ga.start();
+      const pending = continuityRecord(at("/attempt-a"), N);
+      // The provisional write publishes nothing to the completed proof or mapping.
+      expect(pending.key).toBe(key);
+      expect(await redis.get(key)).toBe(value);
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBe(before);
+
+      expect(await taskLedger(requester, idempotent)).toMatchObject({
+        to_registration_value: await redis.hget(SESSION_KEYS.registry, N),
+        to_runtime_mapping_key: pending.key,
+        to_runtime_mapping_value: pending.value,
+      });
+
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).toBeNull();
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBe(before);
+      expect(await redis.get(key)).toBe(value);
+    });
+
+    it.each([false, true])("generic registrations never pick up stale pending evidence (idempotent %s)", async (idempotent) => {
+      const requester = tracked();
+      await requester.register("both", "pending-requester");
+      const a = tracked(), b = tracked();
+      a.setRuntimeContinuity(at("/attempt-a"));
+      const ga = await gatedRename(a, "old-a"), gb = await gatedRename(b, "old-b");
+      const aa = await ga.start();
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).not.toBeNull();
+      const bb = await gb.start(); // generic: replaces and clears the declared attempt's evidence
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).toBeNull();
+      expect(await taskLedger(requester, idempotent)).not.toHaveProperty("to_runtime_mapping_key");
+
+      // Evidence for any registration other than the exact current one is never ledgered.
+      const stale = continuityRecord(at("/attempt-a"), N);
+      await redis.set(SESSION_KEYS.runtimeProofPending(N), JSON.stringify({ ...stale, registration: "not-the-current-registration" }));
+      expect(await taskLedger(requester, idempotent)).not.toHaveProperty("to_runtime_mapping_key");
+
+      ga.release(); await expect(aa.attempt).rejects.toThrow(/migration failed/);
+      gb.release(); await expect(bb.attempt).rejects.toThrow(/migration failed/);
+      expect(await redis.hget(SESSION_KEYS.registry, N)).toBeNull();
+      expect(await redis.get(stale.key)).toBeNull();
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBeNull();
+    });
+
+    it("a successful declared rename records its proof and continuity only at publication", async () => {
+      const { before, key, value } = await declaredOwner();
+      const w = tracked();
+      w.setRuntimeContinuity(at("/winner"));
+      const gw = await gatedRename(w, "old-w", "succeed");
+      const ww = await gw.start();
+      expect(await redis.get(key)).toBe(value);
+      expect(await redis.get(SESSION_KEYS.runtimeProof(N))).toBe(before);
+
+      gw.release(); await expect(ww.attempt).resolves.toMatchObject({ name: N });
+      const winner = continuityRecord(at("/winner"), N);
+      expect(await redis.get(winner.key)).toBe(winner.value);
+      expect(JSON.parse((await redis.get(SESSION_KEYS.runtimeProof(N)))!)).toEqual({
+        key: winner.key, value: winner.value, registration: await redis.hget(SESSION_KEYS.registry, N),
+      });
+      expect(await redis.get(SESSION_KEYS.runtimeProofPending(N))).toBeNull();
+    });
   });
 });

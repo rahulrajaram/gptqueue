@@ -16,7 +16,12 @@ import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
 import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
-import { recordRuntimeContinuity, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+import { continuityRecord, recordRuntimeContinuity, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
+
+export type RuntimeIdentitySource = "host" | "channel" | "registration";
+const RUNTIME_SOURCE_RANK: Readonly<Record<RuntimeIdentitySource, number>> = Object.freeze({ host: 3, channel: 2, registration: 1 });
+/** A runtime identity carried by one register_agent call (see adoptRegistrationRuntimeIdentity). */
+export type RegistrationRuntimeIdentity = Readonly<{ identity: RuntimeContinuityIdentity; source: "channel" | "registration" }>;
 
 /** How often a live client re-records its runtime continuity (TTL: RUNTIME_CONTINUITY_TTL_SECONDS). */
 const CONTINUITY_REFRESH_MS = 10 * 60 * 1000;
@@ -163,6 +168,8 @@ export class RedisClient {
   private verifiedRuntimeMapping: Readonly<{ agent: string; key: string; value: string }> | null = null;
   /** Host-declared runtime identity whose continuity this client records (core/runtime-continuity.ts). */
   private runtimeContinuity: RuntimeContinuityIdentity | null = null;
+  /** Who declared runtimeContinuity; precedence host > channel > registration (RUNTIME_SOURCE_RANK). */
+  private runtimeContinuitySource: RuntimeIdentitySource | null = null;
   private continuityRecordedAt = 0;
   private readonly mailbox: MailboxStore;
   private readonly sessionStore: SessionStore;
@@ -235,6 +242,41 @@ export class RedisClient {
    */
   setRuntimeContinuity(identity: RuntimeContinuityIdentity): void {
     this.runtimeContinuity = Object.freeze({ ...identity });
+    this.runtimeContinuitySource = "host";
+  }
+
+  /**
+   * ID-5: adopt the runtime identity a register_agent call carried, once that
+   * registration has been published (a refused registration, e.g.
+   * AGENT_NAME_HELD, changes nothing). "channel" is the daemon-mode thin
+   * client's out-of-band Claude identity (host-declared, from request _meta);
+   * "registration" is the caller's `runtime_identity` argument (namespaced,
+   * see core/runtime-continuity.ts). A lower-ranked identity never displaces a
+   * higher one (logged runtime_identity_ignored). The adopted identity
+   * persists for this client: a later register_agent without one keeps it.
+   * Continuity only: never sender proof.
+   */
+  private adoptRegistrationRuntimeIdentity(declared: RegistrationRuntimeIdentity | undefined): void {
+    if (!declared) return;
+    const current = this.runtimeContinuitySource;
+    if (this.outranks(declared)) {
+      process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: `${current}_declared`, client: declared.identity.client })}\n`);
+      return;
+    }
+    this.runtimeContinuity = Object.freeze({ ...declared.identity });
+    this.runtimeContinuitySource = declared.source;
+  }
+
+  /** True when the identity this client already holds outranks `declared` (RUNTIME_SOURCE_RANK). */
+  private outranks(declared: RegistrationRuntimeIdentity): boolean {
+    const current = this.runtimeContinuitySource;
+    return current !== null && RUNTIME_SOURCE_RANK[current] > RUNTIME_SOURCE_RANK[declared.source];
+  }
+
+  /** The identity a registration carrying `declared` would record, without adopting it. */
+  private registrationContinuity(name: string, declared: RegistrationRuntimeIdentity | undefined): ContinuityRecord | undefined {
+    const identity = declared && !this.outranks(declared) ? declared.identity : this.runtimeContinuity;
+    return identity ? continuityRecord(identity, name) : undefined;
   }
 
   /** Record (or refresh) this runtime's continuity for the held name; best effort. */
@@ -557,6 +599,8 @@ export class RedisClient {
        * session exists, so a crash at any point leaves it sweepable.
        */
       readonly provisional?: boolean;
+      /** ID-5: a runtime identity from register_agent, adopted once this registration is published. */
+      readonly runtimeIdentity?: RegistrationRuntimeIdentity;
     } = {}
   ): Promise<{ name: string; session_id: string }> {
     // Names are exclusive unless this registrant opts into sharing,
@@ -600,6 +644,11 @@ export class RedisClient {
     }
 
 
+    // ID-5: the registry value is never visible without its runtime proof, from
+    // the provisional write through publication (a task ledgered in between
+    // would carry no runtime). The identity is adopted only once published.
+    const continuity = this.registrationContinuity(name, options.runtimeIdentity);
+
     // Create a new session
     let session: Awaited<ReturnType<SessionStore["createSession"]>>;
     try {
@@ -608,7 +657,7 @@ export class RedisClient {
         role as "publisher" | "consumer" | "both",
         description,
         undefined,
-        { shared, selfSessionId: this._sessionId, provisional: options.provisional }
+        { shared, selfSessionId: this._sessionId, provisional: options.provisional, continuity }
       );
     } catch (error) {
       // D4: the old identity keeps serving — restore the heartbeat the
@@ -719,9 +768,10 @@ export class RedisClient {
     // bookkeeping, so no failed attempt's undo can overwrite it (R2).
     // The registration audit event rides along; it is best-effort and never
     // fails this publish (an unusable audit key records an audit gap).
-    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata));
+    await this.sessionStore.publishRegistration(name, JSON.stringify(registration), this.registrationAuditEvent(name, session.session_id, metadata), continuity);
     await this.mailbox.ensureMailbox(name);
-    // ID-5: before any task can be ledgered against this registration.
+    this.adoptRegistrationRuntimeIdentity(options.runtimeIdentity);
+    // Session-fenced re-record: sets the sender mapping, logs a best-effort failure.
     await this.refreshRuntimeContinuity();
 
     // Start both session lease refresh and legacy heartbeat
