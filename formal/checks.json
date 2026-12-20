@@ -1,0 +1,71 @@
+{
+  "SessionLifecycle": {
+    "41b1fcf": {
+      "violations": {
+        "NoRetiredHeartbeat": ["Retire", "CommitBeat"],
+        "NoRetiredLease": ["Retire", "RefreshLease"],
+        "RetiredSessionPreserved": ["Retire", "ReleaseHeartbeat"]
+      }
+    },
+    "dd3aec5": {
+      "clean": ["NoRetiredHeartbeat", "NoRetiredLease", "RetiredSessionPreserved"],
+      "violations": {
+        "NoSourceHeartbeatAfterMove": ["CommitAdoption", "CommitBeat"],
+        "NoTimerAfterShutdown": ["Shutdown", "ReplyAdoption"],
+        "PeerAddressValidAtFinalCheck": ["CommitAdoption", "PublishResume"]
+      }
+    }
+  },
+  "BindingLifecycle": {
+    "41b1fcf": {
+      "violations": {
+        "AdoptionBindsTransferredSession": ["MoveRecord", "FinishAdoption"],
+        "ResumePreservesNewBinding": ["FinishRelease", "FinishResume"],
+        "StaleAdoptionPreservesBindingAndRetainsRegistration": ["MoveRecord", "FinishRelease", "FinishAdoption"]
+      }
+    },
+    "dd3aec5": {
+      "clean": [
+        "AdoptionBindsTransferredSession",
+        "ReleaseClosesOnlyOwnedSessions",
+        "ResumePreservesNewBinding",
+        "StaleAdoptionPreservesBindingAndRetainsRegistration"
+      ],
+      "violations": {
+        "ClosePreservesOtherIdentity": ["FinishResume", "FinishClose"],
+        "ResumeCommitsLiveAddress": ["CloseRecord", "FinishResume"]
+      }
+    },
+    "bdaec76": {
+      "violations": {
+        "AdoptedSessionSurvivesClose": ["BeginClose", "BeginAdoption", "MoveRecord", "CloseRecord", "FinishClose", "FinishAdoption"]
+      }
+    }
+  },
+  "RuntimePublication": {
+    "dd3aec5": {
+      "violations": {
+        "SettledPublication": ["FinishRefresh", "FinishReconnect"],
+        "PublishedProof": ["Publish", "RecordReconnect"]
+      }
+    }
+  },
+  "RegistrationOrder": {
+    "c606011": {
+      "clean": ["BindingTracksLatestCommit", "SourcePrecedence"],
+      "violations": {
+        "LatestCommitWinsWithinSource": ["Start", "Commit", "PublishReply"],
+        "SettledIdentityMatchesBinding": ["Commit", "PublishReply", "Reply"]
+      }
+    }
+  },
+  "ConcurrentResumes": {
+    "c606011": {
+      "clean": ["NoSupersededPublication"],
+      "violations": {
+        "SimultaneousShare": ["InvokeTogether", "Drain"],
+        "RecoveryAfterLaterRefusal": ["Retire", "Reply", "Drain"]
+      }
+    }
+  }
+}

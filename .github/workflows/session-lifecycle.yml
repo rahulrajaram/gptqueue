@@ -1,0 +1,63 @@
+name: Session lifecycle
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  session-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download and verify Java and TLC
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 2 -o tla2tools.jar 'https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
+          echo 'b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  tla2tools.jar' | sha256sum -c -
+          curl -fsSL --retry 2 -o java25.tar.gz 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz'
+          echo '2edef9e4f81ec5ee426d023336d4cfbd7b4644e99884e7a73a6a867b70b17acf  java25.tar.gz' | sha256sum -c -
+          mkdir java25
+          tar -xzf java25.tar.gz -C java25 --strip-components=1
+          echo "JAVA_HOME=$RUNNER_TEMP/java25" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/java25/bin" >> "$GITHUB_PATH"
+          echo "TLA2TOOLS_JAR=$RUNNER_TEMP/tla2tools.jar" >> "$GITHUB_ENV"
+
+      - name: Check session model
+        run: node scripts/check-session-model.mjs
+
+      - name: Install Node dependencies
+        run: npm ci --ignore-scripts
+
+      # Extract the runner's Redis packages without installing the system service.
+      # Vitest starts and cleans up its own socket-only instance.
+      - name: Run focused session tests
+        run: |
+          if [[ ! -x /usr/bin/redis-server ]]; then
+            if ! sudo apt-get -o Acquire::Retries=3 update; then
+              echo '::warning::apt-get update reported errors; trying the available indexes'
+            fi
+            redis_dir="$RUNNER_TEMP/session-redis"
+            mkdir -p "$redis_dir"
+            (
+              cd "$redis_dir"
+              apt-get download redis-server redis-tools libjemalloc2 liblzf1
+              for package in ./*.deb; do
+                dpkg-deb -x "$package" .
+              done
+            )
+            export GPTQ_TEST_REDIS_SERVER="$redis_dir/usr/bin/redis-server"
+            export LD_LIBRARY_PATH="$redis_dir/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fi
+          npm test -- daemon-session-ownership session-binding-state retired-reconnect exact-retirement unregister-atomicity
