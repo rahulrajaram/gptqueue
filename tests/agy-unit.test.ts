@@ -332,6 +332,10 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
       redisUrl: null,
     });
     expect(parseAttachArgs(["--client=codex"]).kind).toBe("error");
+    for (const option of ["--client=codex", "--bogus", "--conversation", "--detach", "--name=foo"]) {
+      expect(parseAttachArgs(["--detach", option]).kind).toBe("error");
+    }
+    expect(parseAttachArgs(["--client=agy", "--detach"]).kind).toBe("detach");
 
     // T5.1: REQUIRED_ENTRY_POINTS ships all three AGY binaries
     expect(REQUIRED_ENTRY_POINTS).toEqual(

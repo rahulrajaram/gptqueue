@@ -354,7 +354,7 @@ export const acquireAttachLock = async (
       } catch {
         // lock is mid-write by concurrent process; wait briefly
       }
-      await new Promise<void>((r) => setTimeout(r, retryMs));
+      await new Promise<void>((r) => setTimeout(r, Math.min(retryMs, Math.max(0, deadline - Date.now()))));
     }
   }
   throw new Error(`Timed out acquiring attach lock for conversation ${key}`);

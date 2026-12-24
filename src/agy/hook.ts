@@ -21,7 +21,7 @@ import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { processAlive, quoteAgent } from "../claude/session-record.js";
 import { isExplicitWorker } from "../claude/worker-mode.js";
 import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
-import { agyRuntimeDir, detectAgyWorkerAncestor } from "./argv.js";
+import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
 import {
   emptyDeliveryJournal,
   ensureAgyRuntimeDir,
@@ -382,11 +382,15 @@ export const runAgyHook = async (
           ? readConversationRecord(runtimeDir, conversationId)
           : null;
       let liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
+      const address = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
+      if (liveRecord && address.ok && env.ANTIGRAVITY_CSRF_TOKEN && liveRecord.ls_address !== address.value) {
+        liveRecord = null;
+      }
       const needsIdentity = !liveRecord;
       // AGY runs global hooks in its config directory, not the conversation workspace.
       const workspace = typeof raw.cwd === "string" && isAbsolute(raw.cwd) && !raw.cwd.includes("\0")
-        ? resolve(raw.cwd) : process.cwd();
-      if (!liveRecord && conversationId && runtimeDir && env.GPTQ_AGY_WATCH !== "off") {
+        ? resolve(raw.cwd) : null;
+      if (workspace && !liveRecord && conversationId && runtimeDir && env.GPTQ_AGY_WATCH !== "off") {
         const { runAgyAttachCli } = await import("./attach.js");
         // The attach lock serializes concurrent hooks. Never relay CLI output or errors.
         const result = await runAgyAttachCli([], join(binDir, "gptqueue-agy-attach"),

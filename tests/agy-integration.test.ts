@@ -14,6 +14,7 @@ import { runAgyHook } from "../src/agy/hook.js";
 import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
 import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
 import {
+  acquireAttachLock,
   conversationRecordPath,
   ensureAgyRuntimeDir,
   readConversationRecord,
@@ -197,6 +198,13 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     expect(againBody.mailbox).toBe(bodyA.mailbox);
     expect(againBody.session_id).toBe(bodyA.session_id);
     expect(againBody.sentinel_pid).toBe(bodyA.sentinel_pid);
+    const detach = () => runAgyAttachCli(["--detach", "--conversation", cidA], ATTACH_BIN, baseEnv, repoDir);
+    expect((await detach()).exitCode).toBe(0);
+    expect(readConversationRecord(rtDir, cidA)).toBeNull();
+    const replacement = await runAgyAttachCli([], ATTACH_BIN, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: cidA }, repoDir);
+    expect(replacement.exitCode).toBe(0);
+    expect(JSON.parse(replacement.stdout).sentinel_pid).not.toBe(bodyA.sentinel_pid);
+    expect((await detach()).exitCode).toBe(0);
   });
 
   it("T1.2 + T1.3 + T1.4 + T1.5: multiplexed AGY MCP isolates session_ids, rejects missing session_id without bleed, hides session_id on read tools, and restricts close_session/unregister_agent", async () => {
@@ -685,13 +693,24 @@ it("automatically attaches once across concurrent starts and retries without a m
   const env = { ...process.env, GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir,
     GPTQ_AGY_BIN: makeFakeAgyBin(dir, join(dir, "wakes")), ANTIGRAVITY_LS_ADDRESS: lsAddress,
     ANTIGRAVITY_CSRF_TOKEN: "fake-hook-token" };
+  for (const cwd of [undefined, "relative", "/invalid\0path"]) {
+    await runAgyHook(["session-start"], JSON.stringify({ conversationId: cid, cwd }), join(REPO_ROOT, "bin"), env);
+    expect(readConversationRecord(dir, cid)).toBeNull();
+  }
   const start = (overrides: NodeJS.ProcessEnv = {}) => runAgyHook(["session-start"],
-    JSON.stringify({ conversationId: cid }), join(REPO_ROOT, "bin"), { ...env, ...overrides });
+    JSON.stringify({ conversationId: cid, cwd: dir }), join(REPO_ROOT, "bin"), { ...env, ...overrides });
   for (const overrides of [{ GPTQUEUE_WORKER: "1" }, { GPTQ_AGY_WATCH: "off" },
     { ANTIGRAVITY_CONVERSATION_ID: "different" }, { ANTIGRAVITY_CSRF_TOKEN: "" }]) {
     expect((await start(overrides)).stdout).not.toMatch(/run_command|fake-hook-token/);
     expect(readConversationRecord(dir, cid)).toBeNull();
   }
+  const lock = await acquireAttachLock(dir, cid);
+  try {
+    const deadline = Date.now() + 150;
+    await expect(runAgyAttachCli([], ATTACH_BIN, { ...env, ANTIGRAVITY_CONVERSATION_ID: cid }, dir, deadline))
+      .rejects.toThrow(/Timed out acquiring attach lock/);
+    expect(Date.now()).toBeLessThan(deadline + 500);
+  } finally { lock.release(); }
   const results = await Promise.all([start(), start()]);
   const record = readConversationRecord(dir, cid);
   expect(record).toBeTruthy();
@@ -699,6 +718,11 @@ it("automatically attaches once across concurrent starts and retries without a m
     expect(result.stdout).toContain(record!.session_id);
     expect(result.stdout).not.toMatch(/run_command|fake-hook-token/);
   }
+  const replacement = await startMockLs();
+  await start({ ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress });
+  const current = readConversationRecord(dir, cid);
+  expect(current?.ls_address).toBe(replacement.lsAddress);
+  expect(current?.sentinel_pid).not.toBe(record!.sentinel_pid);
 });
 
 it("holds a registration without idle wake credentials only for a pinned owner", async () => {
@@ -723,4 +747,30 @@ it("holds a registration without idle wake credentials only for a pinned owner",
     }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it("requires a confirmed idle conversation before retiring a sentinel with an incomplete process pin", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-idle-"));
+  cleanupTasks.push(async () => rmSync(dir, { recursive: true, force: true }));
+  const { lsAddress, state } = await startMockLs({ runState: "RUN_STATE_RUNNING" });
+  const handle = await startAgySentinel({
+    config: {
+      runtimeDir: dir, conversationId: "90000000-1111-4111-8111-333333333333",
+      lsAddress, lsPid: process.pid, lsStart: null, projectId: "", cwd: dir,
+      requestedMailbox: "agy-idle-test", requestedOrigin: "explicit",
+      forceFallback: false, shared: false, redisUrl: REDIS_URL,
+      livenessIntervalMs: 100, initialSettleMs: 0, idleExitMs: 100,
+      agyBin: makeFakeAgyBin(dir, join(dir, "wakes")),
+    },
+    csrfToken: "csrf-secret-test-token",
+  });
+  cleanupTasks.push(async () => handle.stop());
+  const closed = handle.closed.then(() => true);
+  for (const runState of ["RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"]) {
+    state.runState = runState;
+    expect(await Promise.race([closed, delay(450, false)])).toBe(false);
+  }
+  expect(state.requests).toBeGreaterThan(0);
+  state.runState = "RUN_STATE_IDLE";
+  expect(await Promise.race([closed, delay(2500, false)])).toBe(true);
 });

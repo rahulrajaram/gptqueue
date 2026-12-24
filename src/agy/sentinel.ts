@@ -385,14 +385,21 @@ export const startAgySentinel = async (
       const hasPending =
         probed.snapshot.unclaimed > 0 ||
         probed.snapshot.claimed_by_session > 0 ||
-        probed.snapshot.claimed_by_others > 0;
+        probed.snapshot.claimed_by_others > 0 ||
+        probed.snapshot.expired_by_others > 0 ||
+        probed.snapshot.expiring_claim_key !== null;
       if (hasPending) {
         lastActivityMs = Date.now();
       }
       const precheck = decideSentinelWake(probed.snapshot, journal, "RUN_STATE_IDLE");
       if (precheck.kind !== "wake") {
-        if (idleExitMs > 0 && config.lsPid === null && !hasPending && Date.now() - lastActivityMs >= idleExitMs) {
-          await shutdown();
+        if (idleExitMs > 0 && (config.lsPid === null || config.lsStart === null) &&
+            !hasPending && Date.now() - lastActivityMs >= idleExitMs) {
+          const state = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
+            fetchImpl: deps.fetchImpl,
+          });
+          if (state.kind === "ok" && state.runState === "RUN_STATE_IDLE") await shutdown();
+          else lastActivityMs = Date.now();
         }
         return;
       }
@@ -421,6 +428,7 @@ export const startAgySentinel = async (
       const persisted = writeDeliveryJournal(config.runtimeDir, decision.nextJournal);
       if (!persisted) return;
 
+      lastActivityMs = Date.now();
       const sent = await sendWake({
         agyBin,
         lsAddress: validatedLs.value,
@@ -442,7 +450,7 @@ export const startAgySentinel = async (
 
   const lsCheckMs = Math.max(
     pollMs,
-    config.lsCheckIntervalMs ?? (config.lsPid === null ? 30_000 : pollMs),
+    config.lsCheckIntervalMs ?? (config.lsPid === null || config.lsStart === null ? 30_000 : pollMs),
   );
   const idleExitMs = config.idleExitMs !== undefined && config.idleExitMs > 0 ? config.idleExitMs : 0;
   let lastActivityMs = Date.now();

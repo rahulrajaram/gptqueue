@@ -629,7 +629,7 @@ export const registerAgyMcpTools = (
 };
 
 export const AGY_MCP_INSTRUCTIONS =
-  `Lifecycle hooks register each interactive conversation automatically. Do not call register_agent. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
+  `Lifecycle hooks normally register interactive conversations automatically. If no session_id is supplied and automatic attachment is disabled or unavailable, run gptqueue-agy-attach in the conversation shell or use register_agent for a standalone client. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
 
 export const startAgyStdioServer = async (
   rawEnv: NodeJS.ProcessEnv = process.env,
