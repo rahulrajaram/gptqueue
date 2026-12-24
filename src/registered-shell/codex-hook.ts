@@ -57,8 +57,8 @@ const transportCause = (error: unknown): string => {
   }
   if (!(error instanceof Error)) return "unknown_transport";
   if (error.message.startsWith("Codex RPC rejected:")) return "rpc_rejected";
-  if (/timeout/iu.test(error.message)) return "rpc_timeout";
   if (/handshake/iu.test(error.message)) return "handshake_failed";
+  if (/timeout/iu.test(error.message)) return "rpc_timeout";
   if (/disconnected/iu.test(error.message)) return "disconnected";
   return "unknown_transport";
 };
@@ -83,7 +83,7 @@ export const bindCodexHook = async (
   const input = eventSchema.parse(event);
   const log = options.log ?? noopLog;
   const baseRetryMs = options.retryMs ?? 250;
-  const maxRetryMs = Math.max(baseRetryMs, options.maxRetryMs ?? 5_000);
+  const maxRetryMs = Math.max(0, options.maxRetryMs ?? 5_000);
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   const signal = AbortSignal.timeout(options.timeoutMs ?? 30_000);
   let attempt = 0;

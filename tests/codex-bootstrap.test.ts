@@ -292,6 +292,18 @@ describe("an incomplete hook bind does not stop binding supervision (review roun
 });
 
 describe("paginated Codex discovery", () => {
+  it("requires a short final page and follows alternate cursor spellings", async () => {
+    const client = rpc({ [own]: { status: "ok", agent, runtime: null } });
+    const find = () => findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000));
+    client.request.mockImplementationOnce(async () => ({ data: Array.from({ length: 32 }, (_, i) => String(i)) }));
+    expect(await find()).toBeUndefined();
+    expect(client.request).toHaveBeenCalledExactlyOnceWith("thread/loaded/list", { limit: 32 }, expect.anything());
+    for (const key of ["next_cursor", "cursor"]) {
+      client.request.mockImplementationOnce(async () => ({ data: [], [key]: "later" }));
+      expect(await find()).toBe(own);
+      expect(client.request).toHaveBeenCalledWith("thread/loaded/list", { limit: 32, cursor: "later" }, expect.anything());
+    }
+  });
   it("finds a later matching page and rejects a second owner or a repeated cursor", async () => {
     const client = rpc({ [own]: { status: "ok", agent, runtime: null }, [other]: { status: "ok", agent, runtime: null } });
     const find = () => findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000));

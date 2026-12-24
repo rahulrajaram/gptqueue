@@ -30,7 +30,7 @@ const hook = base.extend({
 const audit = z.object({
   schema_version: z.literal(1), truncated: z.literal(false),
   coverage: z.enum(["complete", "incomplete", "unknown"]),
-  events: z.array(z.object({ runtime: client, session_tag: id, via: z.enum(["register", "adoption"]), at: time })).min(1),
+  events: z.array(z.object({ runtime: z.enum([...discoveryClients, "generic", "unknown"]), session_tag: id, via: z.enum(["register", "adoption"]), at: time })).min(1),
 });
 
 const parseEvents = (input: string) => {

@@ -26,7 +26,7 @@ it("keeps safe hook details and rejects mixed sessions or malformed data", () =>
 });
 
 it("accepts single-session registration evidence from each client", () => {
-  for (const runtime of ["claude", "agy", "pi", "codex", "opencode"]) {
+  for (const runtime of ["claude", "agy", "pi", "codex", "opencode", "generic", "unknown"]) {
     const entry = { runtime, at: base.timestamp, session_tag: "private-tag", via: "register" };
     const report = { schema_version: 1, coverage: "incomplete", truncated: false, events: [entry] };
     const result = exportAtif(JSON.stringify(report));

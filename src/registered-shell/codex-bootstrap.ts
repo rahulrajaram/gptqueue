@@ -12,21 +12,23 @@ export const findOwnCodexThread = async (
   rpc: CodexRpcClient, agent: string, cwd: string, signal: AbortSignal,
   diagnose: (reason: DiscoveryFailure) => void = () => undefined,
 ): Promise<string | undefined> => {
+  const limit = 32;
   const ids = new Set<string>();
   const cursors = new Set<string>();
   let cursor: string | undefined;
   do {
     signal.throwIfAborted();
-    const page = await rpc.request("thread/loaded/list", cursor ? { cursor } : {}, signal);
-    if (!Array.isArray(page.data) || page.data.length + ids.size > 128 ||
+    const page = await rpc.request("thread/loaded/list", cursor ? { cursor, limit } : { limit }, signal);
+    if (!Array.isArray(page.data) || page.data.length > limit || page.data.length + ids.size > 128 ||
         page.data.some(id => typeof id !== "string" || !id || ids.has(id)) ||
         new Set(page.data).size !== page.data.length) {
       diagnose("invalid_inventory");
       return undefined;
     }
     for (const id of page.data) ids.add(id);
-    const next = page.nextCursor;
-    if (next == null) break;
+    const next = page.nextCursor ?? page.next_cursor ?? page.cursor;
+    // A full page without a continuation cannot prove unique ownership.
+    if (next == null && page.data.length < limit) break;
     if (typeof next !== "string" || !next || cursors.has(next) || cursors.size >= 127) {
       diagnose("invalid_inventory");
       return undefined;

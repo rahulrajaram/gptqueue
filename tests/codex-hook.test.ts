@@ -314,15 +314,16 @@ describe("Codex runtime hook", () => {
 
 it("diagnoses changing transport failures without disclosing RPC contents and recovers automatically", async () => {
   const rpc = call([Object.assign(new Error("/private/path"), { code: "ENOENT" }),
-    new Error("Codex RPC rejected: private payload"), { structuredContent: { activation_ready: true } }]);
+    new Error("Codex RPC rejected: private payload"), new Error("Codex handshake timeout"), { structuredContent: { activation_ready: true } }]);
   const rows: unknown[] = [];
-  expect(await bindCodexHook(event(), rpc as never, { retryMs: 1, timeoutMs: 500,
+  expect(await bindCodexHook(event(), rpc as never, { retryMs: 1000, maxRetryMs: 1, timeoutMs: 500,
     log: { emit: (type, fields) => { if (type === "hook_binding_outcome") rows.push(fields); }, close: async () => {} },
   })).toBe(true);
   expect(rows).toMatchObject([
     { cause: "socket_missing", terminal: false }, { cause: "rpc_rejected", terminal: false },
+    { cause: "handshake_failed", terminal: false },
     { outcome: "ready", terminal: true },
   ]);
-  expect(rows[2]).not.toHaveProperty("cause");
+  expect(rows[3]).not.toHaveProperty("cause");
   expect(JSON.stringify(rows)).not.toContain("private");
 });
