@@ -2,15 +2,22 @@
 // Native Pi SDK lifecycle with deterministic local inference; no credentials. Redis is
 // used only with --real-sidecar: a private socket-only instance (scripts/lib/owned-redis.mjs).
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { createRegisteredPiExtension, createPiExtension, GPTQUEUE_TOOLS, RUNTIME_TOOL_NAMES } from '../dist/registered-shell/pi-extension.js';
+import { createRegisteredPiExtension, createPiExtension, GPTQUEUE_TOOLS } from '../dist/registered-shell/pi-extension.js';
+import { RUNTIME_TOOL_NAMES } from '../dist/registered-shell/tool-names.js';
 import { privateRedisEnv, startOwnedRedis } from './lib/owned-redis.mjs';
 const installed = process.env.PI_NODE_MODULES ?? join(dirname(dirname(process.execPath)), 'lib', 'node_modules');
-const moduleAt = (pkg, file) => import(pathToFileURL(join(installed, '@earendil-works', pkg, 'dist', file)).href);
+const nested = join(installed, '@earendil-works', 'pi-coding-agent', 'node_modules');
+const moduleAt = (pkg, file) => {
+  const entry = join('@earendil-works', pkg, 'dist', file);
+  const root = pkg === 'pi-ai' && existsSync(join(nested, entry)) ? nested : installed;
+  return import(pathToFileURL(join(root, entry)).href);
+};
 const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } = await moduleAt('pi-coding-agent', 'index.js');
 const { getModel } = await moduleAt('pi-ai', 'compat.js');
 const { AssistantMessageEventStream } = await moduleAt('pi-ai', 'utils/event-stream.js');
@@ -97,6 +104,10 @@ try {
   const signal = new AbortController().signal;
   assert.equal((await handler(binding, request('idle'), signal)).status, 'queued');
   await waitFor(() => receipt.turns === 1);
+  // A second activation coalesces until Pi completes the outstanding notification.
+  assert.equal((await handler(binding, request('busy'), signal)).status, 'busy');
+  await waitFor(() => !session.isStreaming);
+  await waitFor(async () => (await handler(binding, { ...request('idle'), recover_only: true }, signal)).status === 'completed');
   assert.equal((await handler(binding, request('busy'), signal)).status, 'queued');
   await waitFor(() => receipt.turns === 2 && !session.isStreaming);
   await waitFor(async () => (await handler(binding, { ...request('idle'), recover_only: true }, signal)).status === 'completed');

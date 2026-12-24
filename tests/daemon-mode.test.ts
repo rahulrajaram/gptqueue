@@ -13,7 +13,7 @@
  * probe-to-bind window is a narrow race, not a guarantee). Every child is
  * killed in a finally; nothing is left listening.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
@@ -210,6 +210,8 @@ describe("daemon mode: startup registration name follows direct mode's rule (pur
 });
 
 describe("daemon mode: tool catalog equivalence", () => {
+  // A cold TypeScript build belongs to setup, outside the catalog assertion deadline.
+  beforeAll(ensureBuilt, 120_000);
   it("the proxy advertises exactly the daemon's catalog, which is the shared TOOL_CATALOG", async () => {
     const d = await startDaemon();
     const direct = new Client({ name: "direct", version: "0" });
