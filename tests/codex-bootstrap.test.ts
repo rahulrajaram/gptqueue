@@ -332,3 +332,10 @@ it("keeps a hook binding completed during discovery", async () => {
   expect(await bootstrapCodexBinding({ bind, status }, agent, cwd, AbortSignal.timeout(1000), client)).toBe(true);
   expect(bind).not.toHaveBeenCalled();
 });
+
+it("honors a terminal nextCursor on a full page even with an echoed cursor", async () => {
+  const ids = [own, ...Array.from({ length: 31 }, (_, i) => "other" + i)];
+  const client = rpc(Object.fromEntries(ids.map(id => [id, { status: "ok", agent: id === own ? agent : "other", runtime: null }])));
+  client.request.mockImplementationOnce(async () => ({ data: ids, nextCursor: null, cursor: "echo" }));
+  expect(await findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000))).toBe(own);
+});

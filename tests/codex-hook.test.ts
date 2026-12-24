@@ -327,3 +327,13 @@ it("diagnoses changing transport failures without disclosing RPC contents and re
   expect(rows[3]).not.toHaveProperty("cause");
   expect(JSON.stringify(rows)).not.toContain("private");
 });
+
+it("attributes a deadline abort during a request to the RPC timeout", async () => {
+  const rows: unknown[] = [];
+  const rpc = { close: async () => undefined, request: async (_method: string, _input: unknown, signal: AbortSignal) =>
+    new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(new Error("Codex RPC aborted")), { once: true })) };
+  expect(await bindCodexHook(event(), rpc, { timeoutMs: 50,
+    log: { emit: (type, fields) => { if (type === "hook_binding_outcome") rows.push(fields); }, close: async () => {} },
+  })).toBe(false);
+  expect(rows.at(-1)).toMatchObject({ outcome: "timeout", terminal: true, cause: "rpc_timeout" });
+});

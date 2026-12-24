@@ -53,7 +53,7 @@ const parseEvents = (input: string) => {
       return { key: JSON.stringify(["hook", runtime, event.session_id]), runtime, timestamp,
         message: `GPTQueue ${detail.join(" ")}` };
     }
-    return { key: JSON.stringify(["shell", runtime, event.agent_name, event.pid]), runtime, timestamp,
+    return { startup: event.event === "startup_started", key: JSON.stringify(["shell", runtime, event.agent_name, event.pid]), runtime, timestamp,
       message: ["GPTQueue", event.event, event.code, event.reason].filter(Boolean).join(" ") };
   });
 };
@@ -63,7 +63,7 @@ export const exportAtif = (input: string) => {
   const events = parseEvents(input);
   const first = events[0];
   if (!first || events.some(e => e.key !== first.key) ||
-      events.filter(e => e.message === "GPTQueue startup_started").length > 1) {
+      events.filter(e => "startup" in e && e.startup).length > 1) {
     throw new Error("Expected one GPTQueue session");
   }
   return {

@@ -155,7 +155,7 @@ export const bindCodexHook = async (
       }
       outcome = "not_ready";
     } catch (error) {
-      cause = transportCause(error);
+      cause = signal.aborted ? "rpc_timeout" : transportCause(error);
       if (signal.aborted) { outcome = "timeout"; break; }
       outcome = "transport_error";
     }

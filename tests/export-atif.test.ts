@@ -18,7 +18,8 @@ it("orders system events and excludes raw metadata and credentials", () => {
 it("keeps safe hook details and rejects mixed sessions or malformed data", () => {
   const event = { event: "hook_binding_outcome", cause: "socket_missing", outcome: "transport_error", terminal: true };
   expect(exportAtif(lines(event)).steps[0]?.message).toContain("transport_error socket_missing final");
-  for (const input of ["", "{}", lines(event, { ...event, session_id: "other" }),
+  for (const input of ["", "{}",
+    lines({ event: "startup_started", code: "bound" }, { event: "startup_started", reason: "caller_abort" }), lines(event, { ...event, session_id: "other" }),
     lines({ event: "startup_started" }, { event: "registration_complete", pid: 7 }),
     lines({ ...event, cause: "secret" }), lines(event, { event: "registration_complete" })]) {
     expect(() => exportAtif(input)).toThrow();
