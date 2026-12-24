@@ -101,7 +101,11 @@ const invokeAgy = async (runtimeDir: string, redisUrl?: string) => {
     .mockResolvedValueOnce(1);
   const invoke = (event: "pre-invocation" | "stop") =>
     runAgyHook([event], JSON.stringify({ conversationId }), runtimeDir, env, { alive: () => true, deadlineMs: 1000 });
-  expect(await invoke("pre-invocation")).toEqual({ stdout: "{}", exitCode: 0 });
+  const preInvocation = await invoke("pre-invocation");
+  expect(preInvocation.exitCode).toBe(0);
+  const identity = JSON.parse(preInvocation.stdout ?? "{}").injectSteps[0].systemMessage.systemMessage;
+  expect(identity).toContain(mailbox);
+  expect(identity).toContain("agy-test-session");
   expectTurn(1, mailbox, "agy", conversationId, "running");
   expect(await invoke("stop")).toEqual({ stdout: JSON.stringify({ decision: "allow" }), exitCode: 0 });
   expectTurn(3, mailbox, "agy", conversationId, "idle");
