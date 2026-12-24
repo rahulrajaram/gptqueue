@@ -434,7 +434,11 @@ export const createOpenCodePlugin = (
     }
     if (!identity) { scheduleDeferred(sessionID, fallback); return undefined; }
     let handle: OpenCodeSessionHandle;
-    try { handle = await owner.getOrCreate(identity); }
+    try {
+      handle = await owner.getOrCreate(identity);
+      const gate = options.activationUnavailableReason;
+      if (typeof gate === "function" && !gate(identity)) await handle.enableActivation?.();
+    }
     catch (error) {
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} binding failed: ${error instanceof Error ? error.message : String(error)}`);
       scheduleDeferred(sessionID, fallback);

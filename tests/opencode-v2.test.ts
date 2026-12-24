@@ -308,3 +308,13 @@ it("does not finish setup when the wake subscription ends during tool registrati
     expect(hooks.dispose).toHaveBeenCalledOnce();
   } finally { log.mockRestore(); }
 });
+
+it("warns when only automatic enrollment is requested on an unqualified host", async () => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const dispose = await setupOpenCodeV2({ ...host.ctx, app: { version: "unqualified" } });
+    await dispose();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("2.4.2"));
+  } finally { log.mockRestore(); }
+});

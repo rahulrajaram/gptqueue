@@ -65,7 +65,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   const enrollment = z.array(z.string().regex(/^ses_[a-zA-Z0-9]+$/u)).max(BOOTSTRAP_LIMIT)
     .safeParse(ctx.options.wakeSessionIds ?? []);
   const wakeSessionIds = enrollment.success && (!enrollment.data.length || ctx.app?.version === "2.4.2") ? enrollment.data : [];
-  if (!enrollment.success || (enrollment.data.length && !wakeSessionIds.length)) {
+  if (!enrollment.success || ((enrollment.data.length || ctx.options.wakeNewSessions === true) && ctx.app?.version !== "2.4.2")) {
     console.error(`[gptqueue] OpenCode V2 wake disabled; using tools only: ${!enrollment.success ? "malformed wakeSessionIds" : "native wake requires the qualified 2.4.2 host"}`);
   }
   // Native wake is opt-in per host. Never enroll historical sessions
@@ -101,7 +101,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     if (session.id !== sessionID || !isAbsolute(session.location.directory) || resolve(session.location.directory) !== directory) {
       throw new OpenCodeSessionLocationError(CONTEXT_SCOPE);
     }
-    if (creating.has(sessionID) && session.parentID == null) fresh.add(sessionID);
+    if (creating.delete(sessionID) && session.parentID == null) fresh.add(sessionID);
     return { id: session.id, directory, parent: session.parentID };
   };
   // Only ownership operations use the legacy facade; wake uses the native V2 port.
@@ -149,13 +149,17 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
             try {
               await readSession(id, stop.signal);
             } catch (error) {
-              if (error instanceof OpenCodeSessionLocationError) continue;
-              throw error;
-            } finally {
-              creating.delete(id);
+              if (error instanceof OpenCodeSessionLocationError) {
+                creating.delete(id);
+                continue;
+              }
+              // Keep the marker for the factory's validated lookup and its
+              // bounded deferred retries. Never enroll on an unverified ID.
+              if (!creating.has(id)) throw error;
             }
             await hooks["chat.message"]({ sessionID: id });
           } else if (event.data.type === "session.deleted") {
+            creating.delete(id);
             fresh.delete(id);
             interruptedUntil.delete(id);
             await hooks.event({ event: { type: "session.deleted", properties: { info: { id, directory } } } });

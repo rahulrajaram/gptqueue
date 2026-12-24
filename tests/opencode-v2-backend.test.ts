@@ -202,3 +202,25 @@ describe("OpenCode V2 backend enrollment", () => {
     } finally { await dispose(); await sender.unregister(); await sender.shutdown(); await redis.quit(); }
   });
 });
+
+it.each([false, true])("promotes a tools-only session after creation, transient lookup failure=%s", async (failOnce) => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let announce!: () => void;
+  const creation = new Promise<void>(resolve => { announce = resolve; });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    await creation;
+    yield { type: "session.created", data: { sessionID: id } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    const before = await host.call("gptqueue_get_runtime_status", id);
+    expect(before.activation_ready).toBe(false);
+    if (failOnce) vi.mocked(host.ctx.session.get).mockRejectedValueOnce(new Error("temporary failure"));
+    announce();
+    await vi.waitFor(async () => {
+      expect(await host.call("gptqueue_get_runtime_status", id)).toMatchObject({ agent: before.agent, activation_ready: true });
+    }, { timeout: 3000 });
+  } finally { announce(); await dispose(); }
+});
