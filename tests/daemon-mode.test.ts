@@ -1123,6 +1123,16 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
     const claudeThin = (d: Daemon, name: string, claudeSessionId: string) =>
       thinClient(d.url, { GPTQ_AGENT_NAME: name, GPTQ_CLAUDE_SESSION_RECORD: "1", CLAUDE_SESSION_ID: claudeSessionId, GPTQ_CLAUDE_RUNTIME_DIR: runtimeDir });
 
+    it("preserves Claude discovery even when continuity validation drops the session ID", async () => {
+      const d = await startDaemon();
+      const name = "dm-invalid-continuity";
+      const thin = await claudeThin(d, name, "x".repeat(4097));
+      try {
+        expect(events(thin.stderr()).some(e => e.event === "runtime_identity_dropped")).toBe(true);
+        expect(await agent(thin.client, name)).toMatchObject({ client: "claude", working_directory: process.cwd() });
+      } finally { await thin.client.close(); }
+    });
+
     /** Claude registers `name` through the daemon, receives a task, then its MCP server restarts. */
     const restartedClaude = async (beforeSessionId: string, afterSessionId: string) => {
       const d = await startDaemon();

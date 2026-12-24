@@ -9,7 +9,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import { getObjectShape, type AnyObjectSchema } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import type { RedisClient } from "../mcp-server/redis-client.js";
-import { channelRuntimeIdentity, registerAgentSchema, registerAgent } from "../mcp-server/tools/register-agent.js";
+import { channelClaudeDirectory, channelRuntimeIdentity, registerAgentSchema, registerAgent } from "../mcp-server/tools/register-agent.js";
 import { sendMessageSchema, sendMessage } from "../mcp-server/tools/send-message.js";
 import { receiveMessageSchema, receiveMessage } from "../mcp-server/tools/receive-message.js";
 import { LIST_AGENTS_DESCRIPTION, listAgents, listAgentsSchema } from "../mcp-server/tools/list-agents.js";
@@ -141,7 +141,7 @@ export function registerTools(server: McpServer, redisClient: RedisClient): void
   // Same trace stages as the registered-shell runtime tools (AC-3/LT-0 parity).
   const events = new InboxEvents(redisClient.adapterConnection);
   registerCatalogTool(server, toolByName("register_agent")!, async (params, extra) =>
-    safeToolCall(() => registerAgent(redisClient, registerAgentSchema.parse(params), channelRuntimeIdentity(extra._meta)))
+    safeToolCall(() => registerAgent(redisClient, registerAgentSchema.parse(params), channelRuntimeIdentity(extra._meta), channelClaudeDirectory(extra._meta)))
   );
 
   registerCatalogTool(server, toolByName("send_message")!, async (params) => safeToolCall(async () => {

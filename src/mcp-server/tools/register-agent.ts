@@ -91,6 +91,13 @@ async function clearOutstandingWakeLease(
  * mode. Not part of the tool's input schema, so not model-visible.
  */
 export const RUNTIME_IDENTITY_META_KEY = "gptqueue/runtime_identity";
+// Discovery is advisory. A workspace alone must never confer reply continuity.
+export const CLAUDE_DIRECTORY_META_KEY = "gptqueue/claude_directory";
+export const channelClaudeDirectory = (meta: Record<string, unknown> | undefined): string | undefined => {
+  const cwd = meta?.[CLAUDE_DIRECTORY_META_KEY];
+  return typeof cwd === "string" && cwd.startsWith("/") && cwd.length <= RUNTIME_WORKING_DIRECTORY_MAX &&
+    !cwd.includes("\0") ? cwd : undefined;
+};
 
 /**
  * The host-channel identity in a register_agent request's `_meta`, or
@@ -111,7 +118,8 @@ export function channelRuntimeIdentity(meta: Record<string, unknown> | undefined
 export async function registerAgent(
   client: RedisClient,
   params: z.infer<typeof registerAgentSchema>,
-  channel?: RegistrationRuntimeIdentity
+  channel?: RegistrationRuntimeIdentity,
+  claudeDirectory?: string
 ) {
   // ID-5: adopted once the registration is published (RedisClient.register).
   // Precedence: in-process host > host channel > the caller's argument, which
@@ -123,13 +131,12 @@ export async function registerAgent(
     process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: "channel_declared", client: supplied.identity.client })}\n`);
   }
   const runtimeIdentity = channel ?? supplied;
+  const directory = channel?.identity.client === "claude" ? channel.identity.workingDirectory : claudeDirectory;
   const result = await client.register(
     params.role,
     params.name,
     params.description,
-    channel?.identity.client === "claude" && channel.identity.workingDirectory
-      ? interactiveMetadata("claude", channel.identity.workingDirectory, params.name)
-      : undefined,
+    directory ? interactiveMetadata("claude", directory, params.name) : undefined,
     {
       ...(params.shared === undefined ? {} : { shared: params.shared }),
       ...(runtimeIdentity ? { runtimeIdentity } : {}),
