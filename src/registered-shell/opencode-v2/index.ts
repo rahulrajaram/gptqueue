@@ -73,6 +73,9 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   const auto = ctx.options.wakeNewSessions === true && enrollment.success &&
     ctx.app?.version === "2.4.2" && process.env.GPTQUEUE_WORKER !== "1";
   const fresh = new Set<string>();
+  // Tool and context callbacks can outpace the creation handler. Every
+  // validated lookup must see the creation marker before binding a backend.
+  const creating = new Set<string>();
   const enrolled = (id: string) => wakeSessionIds.includes(id) || fresh.has(id);
   const probeBudget = (value: unknown, fallback: number) => z.number().int().min(1).max(5_000).catch(fallback).parse(value);
   const idleProbeMs = probeBudget(ctx.options.wakeIdleProbeMs, 250);
@@ -98,6 +101,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     if (session.id !== sessionID || !isAbsolute(session.location.directory) || resolve(session.location.directory) !== directory) {
       throw new OpenCodeSessionLocationError(CONTEXT_SCOPE);
     }
+    if (creating.has(sessionID) && session.parentID == null) fresh.add(sessionID);
     return { id: session.id, directory, parent: session.parentID };
   };
   // Only ownership operations use the legacy facade; wake uses the native V2 port.
@@ -141,13 +145,14 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
         const id = event.data.data.sessionID;
         try {
           if (event.data.type === "session.created") {
+            if (auto && /^ses_[a-zA-Z0-9]+$/u.test(id)) creating.add(id);
             try {
-              const session = await readSession(id, stop.signal);
-              if (auto && session.parent == null && /^ses_[a-zA-Z0-9]+$/u.test(id)) fresh.add(id);
-            }
-            catch (error) {
+              await readSession(id, stop.signal);
+            } catch (error) {
               if (error instanceof OpenCodeSessionLocationError) continue;
               throw error;
+            } finally {
+              creating.delete(id);
             }
             await hooks["chat.message"]({ sessionID: id });
           } else if (event.data.type === "session.deleted") {
@@ -182,10 +187,12 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
         } });
       }
     });
+    stop.signal.throwIfAborted();
     await ctx.session.hook("context", async (event) => {
       const session = await readSession(event.sessionID, stop.signal).catch(() => undefined);
       if (session) await hooks["experimental.chat.system.transform"]({ sessionID: session.id }, event);
     });
+    stop.signal.throwIfAborted();
     return dispose;
   } catch (error) {
     await dispose();

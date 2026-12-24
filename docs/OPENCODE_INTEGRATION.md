@@ -88,7 +88,7 @@ their backends. If an enrolled plugin's event subscription ends, it closes all
 owned backends and requires a reload. A tools-only plugin logs the lost stream
 and retains on-demand tools until reload; deletion events are missed meanwhile.
 
-To stop wake, set `wakeSessionIds: []` in the global entry and in **every
+To stop wake, set both `wakeNewSessions: false` and `wakeSessionIds: []` in the global entry and in **every
 project override** for this package, then reload
 through the host owner. To remove the tools too, remove the V2 entry and reload.
 Configuration edits alone do not stop an already loaded dispatcher. An input
