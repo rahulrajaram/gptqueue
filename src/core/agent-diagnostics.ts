@@ -130,7 +130,7 @@ export class AgentDiagnostics {
     return Object.freeze({ name: agent, discovery, profile, capabilities: Object.freeze({ protocol_version: typeof metadata.protocol_version === "string" || typeof metadata.protocol_version === "number" ? String(metadata.protocol_version) : null, tool_names: Object.freeze(tools), published: derived.published }), online, runtime_binding: binding, activation: Object.freeze(activation), readiness: derived.readiness, activation_ready: derived.activation_ready, queue: Object.freeze({ queued, claimed, dead_lettered }), evidence_at: at, snapshot: "bounded_non_atomic", next_action: derived.readiness === "bound_unverified" ? "probe_exact_runtime_before_relying_on_activation" : derived.readiness });
   }
 
-  async find(filters: Readonly<{ query?: string; client?: "codex" | "pi" | "opencode"; cwd?: string; working_directory?: string; kind?: AgentKind; activation_ready?: boolean; online?: boolean } & DiscoveryPaging> = {}) {
+  async find(filters: Readonly<{ query?: string; client?: NonNullable<AgentDiscoveryRecord["client"]>; cwd?: string; working_directory?: string; kind?: AgentKind; activation_ready?: boolean; online?: boolean } & DiscoveryPaging> = {}) {
     // online_only is the shared discovery spelling of online: true.
     const wantOnline = filters.online_only ? true : filters.online;
     const directory = filters.working_directory ?? filters.cwd;

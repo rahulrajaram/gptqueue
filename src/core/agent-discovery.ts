@@ -1,10 +1,24 @@
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
 import { z } from "zod";
+
+export const discoveryClients = ["codex", "pi", "opencode", "agy", "claude"] as const;
+export type DiscoveryClient = typeof discoveryClients[number];
+
+export const interactiveMetadata = (
+  client: DiscoveryClient, working_directory: string, name: string, uuid: string | null = null,
+): AgentDiscoveryMetadata => {
+  const project = basename(working_directory).toLowerCase().replace(/[^a-z0-9]+/gu, "-")
+    .slice(0, 48).replace(/^-+|-+$/gu, "") || "root";
+  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return Object.freeze({ label: `${project}-${client}-${suffix}`, client, working_directory, uuid });
+};
 
 /** Public identity metadata stored alongside a queue registration. */
 export type AgentDiscoveryMetadata = Readonly<{
   label: string;
   uuid: string | null;
-  client: "codex" | "pi" | "opencode" | null;
+  client: DiscoveryClient | null;
   working_directory: string | null;
 }>;
 
@@ -24,8 +38,8 @@ const uuid = (value: unknown): string | null =>
   typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu.test(value)
     ? value : null;
 
-const client = (value: unknown): "codex" | "pi" | "opencode" | null =>
-  value === "codex" || value === "pi" || value === "opencode" ? value : null;
+const client = (value: unknown): DiscoveryClient | null =>
+  discoveryClients.find((item) => item === value) ?? null;
 
 const directory = (value: unknown): string | null =>
   typeof value === "string" && value.startsWith("/") ? value : null;

@@ -77,7 +77,8 @@ describe("registration audit: pure parts", () => {
     expect(auditRuntime(null, { GPTQ_CLAUDE_SESSION_RECORD: "1" })).toBe("claude");
     expect(auditRuntime("codex", { GPTQ_CLAUDE_SESSION_RECORD: "1" })).toBe("codex");
     expect(auditRuntime("pi", {})).toBe("pi");
-    expect(auditRuntime("opencode", {})).toBe("unknown");
+    expect(auditRuntime("opencode", {})).toBe("opencode");
+    expect(auditRuntime("agy", {})).toBe("agy");
     const uuid = randomUUID();
     expect(auditClaudeSession("claude", { CLAUDE_SESSION_ID: uuid })).toBe(uuid);
     expect(auditClaudeSession("claude", { CLAUDE_SESSION_ID: "not-a-uuid" })).toBe("");

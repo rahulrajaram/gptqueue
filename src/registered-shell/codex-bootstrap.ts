@@ -7,30 +7,68 @@ import { RuntimeMailboxAdoptionRefused } from "./runtime-mailbox.js";
 import type { LifecycleLog } from "./lifecycle-log.js";
 import type { ContinuityState } from "./runtime-controller.js";
 
-/** Discover only a uniquely identified, native-loaded connection owned by this sidecar. */
+/** Only a complete inventory and a unique positive ownership proof permit binding. */
 export const findOwnCodexThread = async (
   rpc: CodexRpcClient, agent: string, cwd: string, signal: AbortSignal,
+  diagnose: (reason: DiscoveryFailure) => void = () => undefined,
 ): Promise<string | undefined> => {
-  const loaded = await rpc.request("thread/loaded/list", {}, signal);
-  if (!Array.isArray(loaded.data) || loaded.data.length > 128 ||
-      loaded.data.some(id => typeof id !== "string")) return undefined;
-  const matches: string[] = [];
-  for (const id of loaded.data as string[]) {
+  const ids = new Set<string>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await rpc.request("thread/loaded/list", cursor ? { cursor } : {}, signal);
+    if (!Array.isArray(page.data) || page.data.length + ids.size > 128 ||
+        page.data.some(id => typeof id !== "string" || !id || ids.has(id)) ||
+        new Set(page.data).size !== page.data.length) {
+      diagnose("invalid_inventory");
+      return undefined;
+    }
+    for (const id of page.data) ids.add(id);
+    const next = page.nextCursor;
+    if (next == null) break;
+    if (typeof next !== "string" || !next || cursors.has(next) || cursors.size >= 127) {
+      diagnose("invalid_inventory");
+      return undefined;
+    }
+    cursors.add(next);
+    cursor = next;
+  } while (cursor);
+
+  const probe = async (id: string) => {
     signal.throwIfAborted();
     const read = await rpc.request("thread/read", { threadId: id, includeTurns: false }, signal).catch(() => undefined);
     const thread = (read?.thread ?? read) as Record<string, unknown> | undefined;
-    if (thread?.id !== id || typeof thread.cwd !== "string" || resolve(thread.cwd) !== resolve(cwd)) continue;
+    if (thread?.id !== id || typeof thread.cwd !== "string") return "unavailable";
+    if (resolve(thread.cwd) !== resolve(cwd)) return "other";
     const response = await rpc.request("mcpServer/tool/call", {
       threadId: id, server: "gptqueue-shared", tool: "get_runtime_status", arguments: {},
     }, signal).catch(() => undefined);
     const status = response?.structuredContent as Record<string, unknown> | undefined;
-    if (!response?.isError && status?.status === "ok" && status.agent === agent &&
-        (status.runtime === null || (typeof status.runtime === "object" &&
-          (status.runtime as Record<string, unknown>).runtime_id === id))) matches.push(id);
-    if (matches.length > 1) return undefined;
+    if (response?.isError || status?.status !== "ok") return "unavailable";
+    return status.agent === agent && (status.runtime === null || (typeof status.runtime === "object" &&
+      (status.runtime as Record<string, unknown>).runtime_id === id)) ? "owned" : "other";
+  };
+  // Bound concurrent RPCs so a slow unrelated thread doesn't serialize every probe.
+  const inventory = [...ids];
+  let match: string | undefined;
+  let incomplete = false;
+  for (let offset = 0; offset < inventory.length; offset += 4) {
+    const batch = inventory.slice(offset, offset + 4);
+    const results = await Promise.all(batch.map(probe));
+    signal.throwIfAborted();
+    for (const [index, result] of results.entries()) {
+      if (result === "unavailable") incomplete = true;
+      if (result !== "owned") continue;
+      if (match) { diagnose("ambiguous_ownership"); return undefined; }
+      match = batch[index];
+    }
   }
-  return matches.length === 1 ? matches[0] : undefined;
+  if (incomplete) { diagnose("probe_unavailable"); return undefined; }
+  return match;
 };
+
+type DiscoveryFailure = "invalid_inventory" | "ambiguous_ownership" | "probe_unavailable";
 
 /** Truthful binding state while a sidecar is unbound (surfaced by get_runtime_status). */
 export type CodexBindingState = Readonly<{
@@ -40,7 +78,7 @@ export type CodexBindingState = Readonly<{
   /** When the last attempt finished; updated on every attempt, even when nothing is logged. */
   last_attempt_at: string | null;
   /** Why the last attempt did not bind (a stable code, never daemon text). */
-  last_binding_outcome: "no_unique_owned_thread" | "daemon_unavailable" | "bind_failed" | "adoption_refused" | "bound" | null;
+  last_binding_outcome: DiscoveryFailure | "no_unique_owned_thread" | "daemon_unavailable" | "bind_failed" | "adoption_refused" | "bound" | null;
 }>;
 
 export type CodexBootstrapOptions = Readonly<{
@@ -78,7 +116,7 @@ export const bootstrapCodexBinding = async (
   rpc: CodexRpcClient = new CodexSocketClient(), options: CodexBootstrapOptions = {},
 ): Promise<boolean> => {
   const currentAgent = typeof agent === "function" ? agent : () => agent;
-  const fastAttempts = options.fastAttempts ?? 30;
+  const fastAttempts = options.fastAttempts ?? 5;
   const fastDelay = options.fastDelayMs ?? 1_000;
   const maxBackoff = options.maxBackoffMs ?? 30_000;
   const random = options.random ?? Math.random;
@@ -108,9 +146,13 @@ export const bootstrapCodexBinding = async (
       if (alreadyBound()) { publish(Object.freeze({ ...state, readiness: "bound", next_attempt_at: null, last_binding_outcome: "bound" })); return true; }
       let outcome: NonNullable<CodexBindingState["last_binding_outcome"]>;
       try {
-        const id = await findOwnCodexThread(rpc, currentAgent(), cwd, signal);
+        let failure: DiscoveryFailure | undefined;
+        const id = await findOwnCodexThread(rpc, currentAgent(), cwd, signal, reason => { failure = reason; });
         if (signal.aborted) break;
-        if (!id) outcome = "no_unique_owned_thread";
+        // A hook can finish while the inventory RPCs are in flight. Never
+        // replace its live binding with a stale discovery result.
+        if (alreadyBound()) outcome = "bound";
+        else if (!id) outcome = failure ?? "no_unique_owned_thread";
         else {
           const result = await runtime.bind({ client: "codex", runtime_id: id, epoch: id, working_directory: cwd })
             .catch((error: unknown) => error instanceof RuntimeMailboxAdoptionRefused ? "adoption_refused" as const : undefined);

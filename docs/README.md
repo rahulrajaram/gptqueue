@@ -15,6 +15,7 @@ agents, and complete an acknowledged task.
 
 ## Runtime integrations
 
+- [Automatic registration, discovery labels and ATIF export](./REGISTRATION.md)
 - [Claude Code integration](./CLAUDE_CODE_INTEGRATION.md) — session identity, hooks and inbox watcher.
 - [Automatic shell registration](./AUTOMATIC_SHELL_REGISTRATION.md) — Codex and Pi registration, activation and recovery.
 - [OpenCode integration](./OPENCODE_INTEGRATION.md) — plugin setup and session lifecycle.

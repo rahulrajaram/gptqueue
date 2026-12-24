@@ -357,3 +357,22 @@ describe("BC-F6: the emitted watcher command uses the invoked (stable) bin path"
   });
 });
 
+
+it("auto-watch rearms for new actionable mail without repeating a wake", async () => {
+  const redis = new Redis(REDIS_URL);
+  const agent = "auto-" + randomUUID();
+  const send = (type: string) => redis.rpush(SESSION_KEYS.queue(agent),
+    JSON.stringify({ id: randomUUID(), to: agent, type, payload: { content: "fixture" } }));
+  const watch = () => watchInbox(REDIS_URL, agent, { automaticSession: agent, wakesOnly: true,
+    timeoutSec: 0.2, blockMs: 50, giveUpAfterMs: 250, retryMs: 20 });
+  try {
+    await send("status");
+    expect((await watch()).kind).toBe("timeout");
+    await send("task");
+    const outcomes = await Promise.all([watch(), watch()]);
+    expect(outcomes.map(x => x.kind).sort()).toEqual(["mail", "timeout"]);
+    await send("task");
+    expect((await watch()).kind).toBe("mail");
+    expect(await redis.llen(SESSION_KEYS.queue(agent))).toBe(3);
+  } finally { redis.disconnect(); }
+});

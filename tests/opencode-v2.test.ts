@@ -254,3 +254,22 @@ describe("OpenCode V2 setup", () => {
     } finally { await dispose(); }
   });
 });
+
+it.each([true, false])("auto-enrolls only fresh root sessions, child=%s", async (child) => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  const dispose = await setupOpenCodeV2({
+    ...host.ctx,
+    session: { ...host.ctx.session, get: async () => ({ ...exact, parentID: child ? "ses_parent" : undefined }) },
+    event: { async *subscribe({ signal }) {
+      yield { type: "session.created", data: { sessionID: exact.id } };
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    } },
+  });
+  try {
+    await vi.waitFor(() => expect(hooks["chat.message"]).toHaveBeenCalled());
+    const gate = vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.activationUnavailableReason;
+    if (typeof gate !== "function") throw new Error("missing wake gate");
+    expect(gate({ sessionID: exact.id, directory })).toBe(child ? "v2_wake_not_enabled" : undefined);
+    expect(gate({ sessionID: "ses_history", directory })).toBe("v2_wake_not_enabled");
+  } finally { await dispose(); }
+});

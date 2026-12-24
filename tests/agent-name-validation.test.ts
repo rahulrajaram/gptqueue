@@ -15,6 +15,7 @@
 import { testRedisUrl } from "./helpers/test-redis.js";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { Redis } from "ioredis";
+import { z } from "zod";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import { SessionStore } from "../src/core/session-store.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
@@ -112,5 +113,18 @@ describe("agent-name tool schemas (SEC-1)", () => {
       expect(sendMessageSchema.safeParse({ to, content: "hi" }).success).toBe(false);
     }
     expect(sendMessageSchema.safeParse({ to: dashed87, content: "hi" }).success).toBe(true);
+  });
+
+  it("exports RE2-safe JSON Schemas without lookaheads for register_agent and send_message", () => {
+    for (const schema of [registerAgentSchema, sendMessageSchema]) {
+      const json = JSON.stringify(z.toJSONSchema(schema));
+      expect(json).not.toMatch(/\(\?[=!<]/);
+    }
+    expect(z.toJSONSchema(registerAgentSchema)).toMatchObject({
+      properties: { name: { type: "string", minLength: 1 } },
+    });
+    expect(z.toJSONSchema(sendMessageSchema)).toMatchObject({
+      properties: { to: { type: "string", minLength: 1 } },
+    });
   });
 });

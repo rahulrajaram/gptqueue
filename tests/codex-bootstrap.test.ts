@@ -105,7 +105,7 @@ describe("Codex binding supervision (WK-6)", () => {
     const run = bootstrapCodexBinding({ bind, status: () => ({}) }, agent, cwd, stop.signal, client,
       { ...fast, now: () => 1_000_000, onState: (s) => { last = s; } });
     await vi.waitFor(() => expect(client.inventories()).toBeGreaterThan(5));
-    expect(last).toMatchObject({ readiness: "unbound_retrying", last_binding_outcome: "no_unique_owned_thread" });
+    expect(last).toMatchObject({ readiness: "unbound_retrying", last_binding_outcome: "ambiguous_ownership" });
     expect(Date.parse(last!.next_attempt_at!)).toBeGreaterThan(1_000_000);
     stop.abort();
     expect(await run).toBe(false);
@@ -258,4 +258,65 @@ describe("an incomplete hook bind does not stop binding supervision (review roun
     expect(withBindingState(incomplete, state)).toMatchObject({ readiness: "binding_incomplete", binding_attempts: 2,
       next_attempt_at: "2026-10-06T06:00:00.000Z", last_binding_outcome: "bind_failed" });
   });
+
+  it("defaults fastAttempts to 5 before entering exponential backoff", async () => {
+    const stop = new AbortController();
+    const observed: CodexBindingState[] = [];
+    let fakeNow = 1_000_000;
+    const client = {
+      close: vi.fn(async () => undefined),
+      request: vi.fn(async () => ({ data: [] })),
+    };
+    const pending = bootstrapCodexBinding(
+      { bind: vi.fn(async () => ({ activation_ready: false })), status: () => ({}) },
+      agent,
+      cwd,
+      stop.signal,
+      client,
+      {
+        fastDelayMs: 10,
+        maxBackoffMs: 80,
+        random: () => 1,
+        now: () => fakeNow,
+        onProgress: (s) => observed.push(s),
+      },
+    );
+    await vi.waitFor(() => expect(observed.filter((s) => s.binding_attempts > 0 && s.next_attempt_at !== null).length).toBeGreaterThanOrEqual(5));
+    const delays = observed
+      .filter((s) => s.binding_attempts > 0 && s.next_attempt_at !== null)
+      .map((s) => Date.parse(s.next_attempt_at!) - Date.parse(s.last_attempt_at!));
+    expect(delays.slice(0, 5)).toEqual([10, 10, 10, 10, 20]);
+    stop.abort();
+    await expect(pending).resolves.toBe(false);
+  });
+});
+
+describe("paginated Codex discovery", () => {
+  it("finds a later matching page and rejects a second owner or a repeated cursor", async () => {
+    const client = rpc({ [own]: { status: "ok", agent, runtime: null }, [other]: { status: "ok", agent, runtime: null } });
+    const find = () => findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000));
+    const first = async () => ({ data: [own], nextCursor: "next" });
+    client.request.mockImplementationOnce(async () => ({ data: [], nextCursor: "next" }))
+      .mockImplementationOnce(async () => ({ data: [own] }));
+    expect(await find()).toBe(own);
+    client.request.mockImplementationOnce(first).mockImplementationOnce(async () => ({ data: [other] }));
+    expect(await find()).toBeUndefined();
+    client.request.mockImplementationOnce(first).mockImplementationOnce(async () => ({ data: [], nextCursor: "next" }));
+    expect(await find()).toBeUndefined();
+  });
+});
+
+it("retries an inconclusive ownership probe instead of treating it as a negative", async () => {
+  const client = rpc({ [own]: { status: "ok", agent, runtime: null }, [other]: undefined });
+  const diagnose = vi.fn();
+  expect(await findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000), diagnose)).toBeUndefined();
+  expect(diagnose).toHaveBeenCalledWith("probe_unavailable");
+});
+
+it("keeps a hook binding completed during discovery", async () => {
+  const client = rpc({ [own]: { status: "ok", agent, runtime: null } });
+  const bind = vi.fn(async () => ({ activation_ready: false }));
+  const status = () => ({ activation_ready: client.request.mock.calls.length > 0 });
+  expect(await bootstrapCodexBinding({ bind, status }, agent, cwd, AbortSignal.timeout(1000), client)).toBe(true);
+  expect(bind).not.toHaveBeenCalled();
 });

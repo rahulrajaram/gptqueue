@@ -14,7 +14,7 @@
  * - Reports `TurnStateStore` `running` / `idle` under `runtime: "agy"` and
  *   AGY's native `conversationId` (REQ-11).
  */
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Redis } from "ioredis";
 import { probeClient } from "../claude/inbox-probe.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
@@ -45,11 +45,6 @@ export const AGY_CLI_EVENTS: readonly AgyHookEvent[] = Object.freeze([
 ]);
 
 export const DEFAULT_HOOK_DEADLINE_MS = 4_000;
-
-const shellQuote = (value: string): string => `'${value.replace(/'/gu, `'\\''`)}'`;
-
-export const attachCommandFor = (binDir: string): string =>
-  shellQuote(join(binDir, "gptqueue-agy-attach"));
 
 export const hookBinDir = (scriptPath: string): string => dirname(resolve(scriptPath));
 
@@ -112,7 +107,6 @@ export type AgyHookDecisionInput = Readonly<{
   probe: AgyProbeOutcome | null;
   journal: AgyDeliveryJournal;
   watchPolicy: "require" | "off";
-  attachCommand: string;
   nowIso?: string;
 }>;
 
@@ -138,18 +132,17 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         return Object.freeze({
           kind: "inject",
           systemMessage:
-            `gptqueue: this AGY conversation is not yet attached to a dedicated mailbox sentinel. ` +
-            `Run ${input.attachCommand} once via run_command (exits synchronously with 0 background tasks) ` +
-            `to bind a collision-free mailbox, start behind-the-scenes idle wakes, and obtain your session_id for gptqueue MCP calls.`,
+            "gptqueue: automatic attachment unavailable. A later lifecycle hook will retry.",
         });
       }
+      const wake = record.ls_address ? "" : "Idle wakes unavailable. ";
       if (probe === null || !probe.ok) {
         const detail = probe === null ? "not probed" : `${probe.code}: ${probe.message}`;
         return Object.freeze({
           kind: "inject",
           systemMessage:
             `gptqueue: conversation bound to mailbox ${quoteAgent(record.mailbox)} (sentinel pid ${record.sentinel_pid}). ` +
-            `Inbox check unavailable (${detail}). ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`,
+            `${wake}Inbox check unavailable (${detail}). ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`,
         });
       }
       const s = probe.snapshot;
@@ -158,7 +151,7 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         kind: "inject",
         systemMessage:
           `gptqueue: conversation bound to mailbox ${quoteAgent(record.mailbox)} (sentinel pid ${record.sentinel_pid}, 0 background tasks). ` +
-          `Inbox: ${formatCounts(s)}.` +
+          `${wake}Inbox: ${formatCounts(s)}.` +
           (totalActionable > 0
             ? ` ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`
             : ` Pass session_id: "${record.session_id}" on every gptqueue MCP tool call.`),
@@ -170,21 +163,7 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         return Object.freeze({ kind: "allow", nextJournal: null, recordIdle: false });
       }
 
-      // Unattached conversation: remind once if watchPolicy === "require", then allow.
       if (record === null) {
-        if (input.watchPolicy === "require" && !journal.watch_reminded) {
-          return Object.freeze({
-            kind: "continue",
-            nextJournal: Object.freeze({
-              ...journal,
-              watch_reminded: true,
-              updated_at: nowIso,
-            }),
-            reason:
-              `gptqueue: no behind-the-scenes wake sentinel is attached for this AGY conversation, so mail arriving while idle will not wake you. ` +
-              `Run ${input.attachCommand} once via run_command, then stop.`,
-          });
-        }
         return Object.freeze({ kind: "allow", nextJournal: null, recordIdle: false });
       }
 
@@ -385,6 +364,10 @@ export const runAgyHook = async (
           ? raw.conversationId
           : env.ANTIGRAVITY_CONVERSATION_ID ?? "";
       const conversationId = safeConversationKey(rawCid);
+      if ((env.ANTIGRAVITY_CONVERSATION_ID && rawCid !== env.ANTIGRAVITY_CONVERSATION_ID) ||
+          (raw.rootConversationId && raw.rootConversationId !== rawCid)) {
+        return { stdout: failOpenHookJson(event), exitCode: 0 };
+      }
       const alive = options.alive ?? processAlive;
 
       let runtimeDir: string | null = null;
@@ -398,7 +381,22 @@ export const runAgyHook = async (
         runtimeDir !== null && conversationId !== null
           ? readConversationRecord(runtimeDir, conversationId)
           : null;
-      const liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
+      let liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
+      const needsIdentity = !liveRecord;
+      // AGY runs global hooks in its config directory, not the conversation workspace.
+      const workspace = typeof raw.cwd === "string" && isAbsolute(raw.cwd) && !raw.cwd.includes("\0")
+        ? resolve(raw.cwd) : process.cwd();
+      if (!liveRecord && conversationId && runtimeDir && env.GPTQ_AGY_WATCH !== "off") {
+        const { runAgyAttachCli } = await import("./attach.js");
+        // The attach lock serializes concurrent hooks. Never relay CLI output or errors.
+        const result = await runAgyAttachCli([], join(binDir, "gptqueue-agy-attach"),
+          { ...env, ANTIGRAVITY_CONVERSATION_ID: conversationId }, workspace,
+          Date.parse(startedAtIso) + deadlineMs);
+        if (result.exitCode === 0 && !timedOut) {
+          const attached = readConversationRecord(runtimeDir, conversationId);
+          if (isConversationRecordLive(attached, alive)) liveRecord = attached;
+        }
+      }
 
       if (event === "pre-invocation") {
         if (liveRecord !== null && conversationId !== null && !timedOut) {
@@ -410,6 +408,10 @@ export const runAgyHook = async (
             redis.disconnect();
             activeRedis = null;
           }
+        }
+        if (needsIdentity && liveRecord && !timedOut) {
+          const systemMessage = `GPTQueue automatically recovered mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
+          return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }), exitCode: 0 };
         }
         return { stdout: "{}", exitCode: 0 };
       }
@@ -443,7 +445,6 @@ export const runAgyHook = async (
         probe,
         journal,
         watchPolicy: env.GPTQ_AGY_WATCH === "off" ? "off" : "require",
-        attachCommand: attachCommandFor(binDir),
         nowIso: startedAtIso,
       });
 

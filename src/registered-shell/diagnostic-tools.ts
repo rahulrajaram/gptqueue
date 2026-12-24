@@ -1,3 +1,4 @@
+import { discoveryClients } from "../core/agent-discovery.js";
 import { z } from "zod";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { RedisClient } from "../mcp-server/redis-client.js";
@@ -19,7 +20,7 @@ const agentProfileSchema = z.object({
   purpose: z.string().trim().min(1).max(500),
   kind: z.enum(["controller", "worker", "interactive", "unknown"]),
 }).strict();
-export const findAgentsSchema = z.object({ query: z.string().max(200).optional(), client: z.enum(["codex", "pi", "opencode"]).optional(),
+export const findAgentsSchema = z.object({ query: z.string().max(200).optional(), client: z.enum(discoveryClients).optional(),
   working_directory: z.string().max(4096).optional(), kind: agentProfileSchema.shape.kind.optional(),
   online: z.boolean().optional(), activation_ready: z.boolean().optional(), ...discoveryPagingShape,
 }).strict();

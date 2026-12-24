@@ -209,7 +209,24 @@ It is **opt-in and off by default**; the operator enables it by adding this entr
 "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "<bin>/gptqueue-claude-hook pre-tool-use", "timeout": 10}]}]
 ```
 
-## Watcher
+## Automatic idle activation
+
+On Claude Code builds supporting [asyncRewake](https://code.claude.com/docs/en/hooks),
+add a command hook to both SessionStart and Stop alongside the normal hooks.
+
+```json
+{"type":"command","command":"gptqueue-claude-hook auto-watch","asyncRewake":true,"timeout":86100}
+```
+
+Append `--automatic` to the synchronous `session-start` and `stop` commands
+to suppress manual watcher instructions. The asynchronous command waits for
+the registered session, filters quiet mail and exits 2 on actionable work.
+A 24-hour deduplication key prevents duplicate wakeups for the same pending
+work. Stop rearms the watcher. If the hook timeout expires during an extended
+idle period, the next Stop or SessionStart rearms it. Workers and
+`GPTQ_CLAUDE_WATCH=off` opt out. No inbox content enters the wake message.
+
+## Manual watcher
 
 `gptqueue-inbox-peek --watch --name N --session S` reads the newest `inbox-events` id, then checks
 LLEN, then waits with `XREAD BLOCK` on that stream. Every send appends to the stream in the same

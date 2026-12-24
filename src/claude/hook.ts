@@ -385,7 +385,7 @@ export const runClaudeHook = async (argv: readonly string[], stdin: string, binD
     stopHookActive: json.stop_hook_active === true,
     prior: statePath ? readPrior(statePath) : null,
     watcherRunning: dir ? watcherRunning(watcherPidPath(dir, claudeSession), identity.agent, identity.claude) : false,
-    watchPolicy: env.GPTQ_CLAUDE_WATCH === "off" ? "off" : "require",
+    watchPolicy: env.GPTQ_CLAUDE_WATCH === "off" || argv[1] === "--automatic" ? "off" : "require",
     watchCommand: watchCommandFor(binDir, claudeSession),
     seat,
   });

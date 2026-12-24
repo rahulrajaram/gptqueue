@@ -27,7 +27,9 @@ export async function startStdioServer(registerAdapterTools?: (server: McpServer
   const server = new McpServer({
     name: "gptqueue",
     version: VERSION,
-  }, { instructions: GPTQUEUE_INSTRUCTIONS });
+  }, { instructions: initialName
+    ? "This connection registers automatically. Do not call register_agent. Use claim_tasks and acknowledge_tasks for reliable delivery."
+    : GPTQUEUE_INSTRUCTIONS });
 
   registerTools(server, redisClient);
   registerAdapterTools?.(server, redisClient);

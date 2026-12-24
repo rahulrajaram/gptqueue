@@ -669,3 +669,58 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     expect(verify.ok).toBe(true);
   }, 60_000);
 });
+
+it("automatically attaches once across concurrent starts and retries without a model turn", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-hook-"));
+  const cid = "90000000-1111-4111-8111-111111111111";
+  cleanupTasks.push(async () => {
+    const record = readConversationRecord(dir, cid);
+    if (record) {
+      try { process.kill(record.sentinel_pid, "SIGTERM"); } catch { /* exited */ }
+      await delay(200);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const { lsAddress } = await startMockLs();
+  const env = { ...process.env, GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir,
+    GPTQ_AGY_BIN: makeFakeAgyBin(dir, join(dir, "wakes")), ANTIGRAVITY_LS_ADDRESS: lsAddress,
+    ANTIGRAVITY_CSRF_TOKEN: "fake-hook-token" };
+  const start = (overrides: NodeJS.ProcessEnv = {}) => runAgyHook(["session-start"],
+    JSON.stringify({ conversationId: cid }), join(REPO_ROOT, "bin"), { ...env, ...overrides });
+  for (const overrides of [{ GPTQUEUE_WORKER: "1" }, { GPTQ_AGY_WATCH: "off" },
+    { ANTIGRAVITY_CONVERSATION_ID: "different" }, { ANTIGRAVITY_CSRF_TOKEN: "" }]) {
+    expect((await start(overrides)).stdout).not.toMatch(/run_command|fake-hook-token/);
+    expect(readConversationRecord(dir, cid)).toBeNull();
+  }
+  const results = await Promise.all([start(), start()]);
+  const record = readConversationRecord(dir, cid);
+  expect(record).toBeTruthy();
+  for (const result of results) {
+    expect(result.stdout).toContain(record!.session_id);
+    expect(result.stdout).not.toMatch(/run_command|fake-hook-token/);
+  }
+});
+
+it("holds a registration without idle wake credentials only for a pinned owner", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-pin-"));
+  const cid = "90000000-1111-4111-8111-222222222222";
+  const env = { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir,
+    GPTQ_AGY_LS_PID: String(process.pid), GPTQ_AGY_BIN: makeFakeAgyBin(dir, join(dir, "wakes")) };
+  const start = () => runAgyHook(["session-start"], JSON.stringify({ conversationId: cid, cwd: dir }), join(REPO_ROOT, "bin"), env);
+  try {
+    const result = await start();
+    expect(result.stdout).toContain("Idle wakes unavailable");
+    const record = readConversationRecord(dir, cid);
+    expect(record?.cwd).toBe(dir);
+    expect(record?.ls_pid).toBe(process.pid);
+    expect(record?.ls_address).toBe("");
+    expect((await start()).stdout).toContain(record!.session_id);
+  } finally {
+    const record = readConversationRecord(dir, cid);
+    if (record) {
+      try { process.kill(record.sentinel_pid, "SIGTERM"); } catch { /* exited */ }
+      await delay(200);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

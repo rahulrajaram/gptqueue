@@ -28,7 +28,11 @@ export const sendMessageSchema = z.object({
     ),
   to: z
     .string()
-    .regex(AGENT_NAME_PATTERN, `Recipient name must have ${AGENT_NAME_RULE}.`)
+    .min(1, `Recipient name must have ${AGENT_NAME_RULE}.`)
+    .refine(
+      (value) => AGENT_NAME_PATTERN.test(value),
+      `Recipient name must have ${AGENT_NAME_RULE}.`
+    )
     .describe("Target agent name"),
   content: z.string().describe("Message content"),
   type: z

@@ -43,12 +43,21 @@ import {
 export type ParsedAttachArgs =
   | Readonly<{ kind: "daemon" }>
   | Readonly<{ kind: "help" }>
+  | Readonly<{ kind: "detach"; conversationId: string | null }>
   | Readonly<{ kind: "attach"; explicitName: string | null; redisUrl: string | null }>
   | Readonly<{ kind: "error"; message: string }>;
 
 export const parseAttachArgs = (argv: readonly string[]): ParsedAttachArgs => {
   if (argv.includes("--daemon")) return Object.freeze({ kind: "daemon" });
   if (argv.includes("--help") || argv.includes("-h")) return Object.freeze({ kind: "help" });
+  if (argv.includes("--detach")) {
+    const idx = argv.indexOf("--conversation");
+    const conv = idx >= 0 ? (argv[idx + 1] ?? null) : null;
+    if (idx >= 0 && (!conv || conv.startsWith("-"))) {
+      return Object.freeze({ kind: "error", message: "--conversation requires a conversation ID" });
+    }
+    return Object.freeze({ kind: "detach", conversationId: conv });
+  }
 
   let explicitName: string | null = null;
   let redisUrl: string | null = null;
@@ -229,13 +238,14 @@ const probeQuickSummary = async (redisUrl: string, mailbox: string, sessionId: s
 };
 
 export const ATTACH_USAGE =
-  "Usage: gptqueue-agy-attach [--name <mailbox>] [--redis-url <redis://host:port/db>]";
+  "Usage: gptqueue-agy-attach [--name <mailbox>] [--redis-url <redis://host:port/db>] | --detach [--conversation <id>]";
 
 export const runAgyAttachCli = async (
   argv: readonly string[] = process.argv.slice(2),
   scriptPath: string = resolve(process.argv[1] ?? "."),
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = resolve(process.cwd()),
+  hookDeadline?: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> => {
   const parsed = parseAttachArgs(argv);
   if (parsed.kind === "daemon") {
@@ -244,6 +254,40 @@ export const runAgyAttachCli = async (
   }
   if (parsed.kind === "help") {
     return { stdout: `${ATTACH_USAGE}\n`, stderr: "", exitCode: 0 };
+  }
+  if (parsed.kind === "detach") {
+    const targetConv = parsed.conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID ?? "";
+    if (safeConversationKey(targetConv) === null) {
+      return {
+        stdout: "",
+        stderr: `${JSON.stringify({ status: "error", code: "MISSING_CONVERSATION_ID", message: "Missing or invalid conversation ID for --detach." })}\n`,
+        exitCode: 1,
+      };
+    }
+    const runtimeDir = ensureAgyRuntimeDir(env);
+    const lock = await acquireAttachLock(runtimeDir, targetConv);
+    try {
+      const existing = readConversationRecord(runtimeDir, targetConv);
+      if (!isConversationRecordLive(existing, processAlive)) {
+        return {
+          stdout: `${JSON.stringify({ status: "not_attached", conversation_id: targetConv })}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      try {
+        process.kill(existing.sentinel_pid, "SIGTERM");
+      } catch {
+        // already gone
+      }
+      return {
+        stdout: `${JSON.stringify({ status: "detached", conversation_id: targetConv, mailbox: existing.mailbox, sentinel_pid: existing.sentinel_pid })}\n`,
+        stderr: "",
+        exitCode: 0,
+      };
+    } finally {
+      lock.release();
+    }
   }
   if (parsed.kind === "error") {
     return {
@@ -266,7 +310,14 @@ export const runAgyAttachCli = async (
     };
   }
 
-  const validatedLs = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
+  const lsPin = findAgyLanguageServerAncestor(process.pid, env);
+  // Some lifecycle hosts omit the tool shell's LS environment. A pinned
+  // interactive owner can still hold the lease and service Stop probes.
+  const registrationOnly = hookDeadline !== undefined && lsPin !== null &&
+    !env.ANTIGRAVITY_LS_ADDRESS && !env.ANTIGRAVITY_CSRF_TOKEN;
+  const validatedLs = registrationOnly
+    ? { ok: true as const, value: "" }
+    : validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
   if (!validatedLs.ok) {
     return {
       stdout: "",
@@ -280,7 +331,7 @@ export const runAgyAttachCli = async (
   }
 
   const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN ?? "";
-  if (!csrfToken) {
+  if (!csrfToken && !registrationOnly) {
     return {
       stdout: "",
       stderr: `${JSON.stringify({
@@ -320,6 +371,9 @@ export const runAgyAttachCli = async (
       // AND its LS address still matches the current LS (REQ-01, REQ-06).
       const explicitMismatch = parsed.explicitName !== null && existing.mailbox !== parsed.explicitName;
       const lsChanged = existing.ls_address !== validatedLs.value;
+      if (hookDeadline !== undefined) {
+        return { stdout: "", stderr: "", exitCode: lsChanged ? 1 : 0 };
+      }
       if (!explicitMismatch && !lsChanged) {
         const summary = await probeQuickSummary(redisUrl, existing.mailbox, existing.session_id);
         return {
@@ -353,9 +407,10 @@ export const runAgyAttachCli = async (
       (r) => r.conversation_id !== conversationId,
     );
     const heldByOtherConversation = otherLive.some((r) => r.mailbox === target.mailbox);
-    const lsPin = findAgyLanguageServerAncestor(process.pid, env);
     const pollMs = Number(env.GPTQ_AGY_POLL_MS);
 
+    const remaining = hookDeadline === undefined ? undefined : hookDeadline - Date.now() - 100;
+    if (remaining !== undefined && remaining <= 0) return { stdout: "", stderr: "", exitCode: 1 };
     const handshake = await spawnDetachedSentinel(
       scriptPath,
       {
@@ -373,12 +428,21 @@ export const runAgyAttachCli = async (
           shared,
           redisUrl,
           livenessIntervalMs: Number.isFinite(pollMs) && pollMs >= 100 ? pollMs : 1_500,
+          lsCheckIntervalMs:
+            env.GPTQ_AGY_LS_CHECK_MS !== undefined && Number.isFinite(Number(env.GPTQ_AGY_LS_CHECK_MS))
+              ? Number(env.GPTQ_AGY_LS_CHECK_MS)
+              : undefined,
+          idleExitMs:
+            env.GPTQ_AGY_IDLE_EXIT_MS !== undefined && Number.isFinite(Number(env.GPTQ_AGY_IDLE_EXIT_MS))
+              ? Number(env.GPTQ_AGY_IDLE_EXIT_MS)
+              : undefined,
           initialSettleMs: env.GPTQ_AGY_SETTLE_MS !== undefined ? Number(env.GPTQ_AGY_SETTLE_MS) : 400,
           agyBin: resolveAgyBinary(env),
         },
         csrfToken,
       },
       env,
+      remaining,
     );
 
     if (!handshake.ok) {
@@ -424,6 +488,7 @@ export const runAgyAttachCli = async (
       };
     }
 
+    if (hookDeadline !== undefined) return { stdout: "", stderr: "", exitCode: 0 };
     const summary = await probeQuickSummary(redisUrl, handshake.mailbox, handshake.session_id);
     return {
       stdout: `${JSON.stringify(

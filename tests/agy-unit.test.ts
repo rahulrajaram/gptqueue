@@ -1,4 +1,4 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,7 +23,6 @@ import {
   emptyDeliveryJournal,
   ensureAgyRuntimeDir,
   readConversationRecord,
-  readDeliveryJournal,
   safeConversationKey,
   writeConversationRecord,
   writeDeliveryJournal,
@@ -287,7 +286,6 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
       probe: probeOk,
       journal: j0,
       watchPolicy: "require",
-      attachCommand: "'gptqueue-agy-attach'",
     });
     expect(first.kind).toBe("continue");
     if (first.kind !== "continue") throw new Error("expected continue");
@@ -301,7 +299,6 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
       probe: probeOk,
       journal: first.nextJournal,
       watchPolicy: "require",
-      attachCommand: "'gptqueue-agy-attach'",
     });
     expect(second.kind).toBe("allow");
     expect(JSON.parse(renderAgyHookDecision("stop", second))).toEqual({ decision: "allow" });

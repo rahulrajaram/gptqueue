@@ -15,7 +15,7 @@ import { ActorDirectory } from "../core/actor-directory.js";
 import { WakeLeaseStore } from "../core/wake-lease.js";
 import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js";
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
-import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
+import { interactiveMetadata, discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
 import { continuityLua, continuityRecord, recordRuntimeContinuity, RUNTIME_CONTINUITY_TTL_SECONDS, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
 import { resolveRedisUrl } from "../core/redis-url.js";
@@ -945,6 +945,9 @@ export class RedisClient {
       await this.releaseIfSuperseded(previousOwned);
     }
 
+    if (!metadata && process.env.GPTQ_CLAUDE_SESSION_RECORD === "1") {
+      metadata = interactiveMetadata("claude", process.cwd(), name);
+    }
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
       name,

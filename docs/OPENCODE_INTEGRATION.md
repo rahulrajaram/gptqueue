@@ -26,7 +26,11 @@ that setting directly and requires it even when a Redis environment variable
 is present. It exposes the `gptqueue_*` tools on the native session and binds
 them to `gptqueue-opencode-<sessionID>`.
 
-Native wake is opt-in on the qualified OpenCode **2.4.2** host. Set
+Native wake is opt-in on the qualified OpenCode **2.4.2** host. For automatic
+registration and activation, set `options.wakeNewSessions` to `true` in the plugin
+above. This enrolls newly created top-level sessions in the same directory.
+Use `GPTQUEUE_WORKER=1` on worker hosts. Existing sessions can still be
+enrolled by exact ID. Set
 `options.wakeSessionIds` to an array of up to 32 exact native session IDs:
 
 ```json
@@ -40,7 +44,7 @@ Native wake is opt-in on the qualified OpenCode **2.4.2** host. Set
 ```
 
 Replace the example with IDs read from the host. Only listed sessions in the
-plugin's exact directory start a dispatcher. An omitted or empty array keeps
+plugin's exact directory start a dispatcher. With automatic enrollment off, an omitted or empty array keeps
 wake disabled (`activation_ready: false`, `v2_wake_not_enabled`); tools bind
 other sessions on demand. Historical sessions, new children, and headless
 workers are never automatically enrolled. `GPTQUEUE_WORKER=1` excludes the
@@ -75,7 +79,7 @@ tools only. A missing or invalid `redisUrl` still prevents loading.
 OpenCode resolves configuration before calling setup. For the same package,
 project configuration replaces the global **options object** on 2.4.2;
 fields are not merged. Include `redisUrl` again in any project override,
-and include `wakeSessionIds` to retain enrollment. Omitting it disables wake.
+and repeat the desired `wakeNewSessions` or `wakeSessionIds` settings.
 The adapter reads only `ctx.options`, without environment option overlays.
 
 At cutover, explicitly choose current session IDs; the plugin does not scan

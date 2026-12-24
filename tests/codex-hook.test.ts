@@ -229,4 +229,100 @@ describe("Codex runtime hook", () => {
     });
     expect(unavailable).toHaveBeenCalledWith("legacy_connection_requires_reconnect");
   });
+
+  it("backs off exponentially and deduplicates repeated transport_error retries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gptqueue-hooklog-")); dirs.push(dir);
+    const log = createHookLog("codex", session, "SessionStart", { dir });
+    const timestamps: number[] = [];
+    const t0 = Date.now();
+    const rpc = {
+      request: async () => {
+        timestamps.push(Date.now() - t0);
+        throw new Error("connect ECONNREFUSED");
+      },
+      close: async () => undefined,
+    };
+    await expect(bindCodexHook(event(), rpc as never, { retryMs: 20, maxRetryMs: 160, timeoutMs: 500, log })).resolves.toBe(false);
+    await log.close();
+    // Exponential backoff (20, 40, 80, 160, 160ms) yields far fewer attempts than flat 20ms (~25).
+    expect(timestamps.length).toBeGreaterThanOrEqual(4);
+    expect(timestamps.length).toBeLessThanOrEqual(8);
+    const { records } = await readLog(dir);
+    const attempts = records.filter((record) => record.event === "hook_binding_attempt");
+    const outcomes = records.filter((record) => record.event === "hook_binding_outcome");
+    expect(attempts).toHaveLength(1);
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes[0]).toMatchObject({ attempt: 1, outcome: "transport_error" });
+    expect(outcomes[1]).toMatchObject({ outcome: "timeout", suppressed_retries: timestamps.length - 1 });
+  });
+
+  it("logs outcome transitions with accurate suppressed_retries counts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gptqueue-hooklog-")); dirs.push(dir);
+    const log = createHookLog("codex", session, "SessionStart", { dir });
+    const rpc = call([
+      new Error("down"),
+      new Error("down"),
+      new Error("down"),
+      { isError: false, structuredContent: { activation_ready: false } },
+      { isError: false, structuredContent: { activation_ready: false } },
+      { isError: false, structuredContent: { activation_ready: true } },
+    ]);
+    await expect(bindCodexHook(event(), rpc as never, { retryMs: 1, maxRetryMs: 2, timeoutMs: 5_000, log })).resolves.toBe(true);
+    await log.close();
+    const { records } = await readLog(dir);
+    const attempts = records.filter((record) => record.event === "hook_binding_attempt");
+    const outcomes = records.filter((record) => record.event === "hook_binding_outcome");
+    expect(attempts.map((r) => r.attempt)).toEqual([1, 4, 6]);
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes[0]).toMatchObject({ attempt: 1, outcome: "transport_error" });
+    expect(outcomes[0]?.suppressed_retries).toBeUndefined();
+    expect(outcomes[1]).toMatchObject({ attempt: 4, outcome: "not_ready", suppressed_retries: 2 });
+    expect(outcomes[2]).toMatchObject({ attempt: 6, outcome: "ready", suppressed_retries: 1 });
+  });
+
+  it("skips retention directory scan when appending to an existing same-day log file", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "gptqueue-hooklog-")); dirs.push(dir);
+    const now = () => new Date("2026-11-15T10:00:00Z");
+    const first = createHookLog("codex", session, "SessionStart", { dir, now });
+    first.emit("hook_binding_started", {});
+    await first.close();
+
+    // Plant an expired file AFTER today's daily log already exists.
+    const old = new Date("2026-10-01T00:00:00Z");
+    const expired = join(dir, `hook-codex-${session}-2026-09-30.jsonl`);
+    await writeFile(expired, "{}\n"); await utimes(expired, old, old);
+
+    // Same day append: should NOT re-scan/prune.
+    const second = createHookLog("codex", session, "UserPromptSubmit", { dir, now });
+    second.emit("hook_binding_outcome", { outcome: "ready" });
+    await second.close();
+    expect((await readdir(dir)).sort()).toEqual([
+      `hook-codex-${session}-2026-09-30.jsonl`,
+      `hook-codex-${session}-2026-11-15.jsonl`,
+    ]);
+
+    // Next day's fresh log file DOES prune the expired file.
+    const nextDay = createHookLog("codex", session, "SessionStart", { dir, now: () => new Date("2026-11-16T10:00:00Z") });
+    nextDay.emit("hook_binding_started", {});
+    await nextDay.close();
+    expect((await readdir(dir)).sort()).toEqual([
+      `hook-codex-${session}-2026-11-15.jsonl`,
+      `hook-codex-${session}-2026-11-16.jsonl`,
+    ]);
+  });
+});
+
+it("diagnoses changing transport failures without disclosing RPC contents and recovers automatically", async () => {
+  const rpc = call([Object.assign(new Error("/private/path"), { code: "ENOENT" }),
+    new Error("Codex RPC rejected: private payload"), { structuredContent: { activation_ready: true } }]);
+  const rows: unknown[] = [];
+  expect(await bindCodexHook(event(), rpc as never, { retryMs: 1, timeoutMs: 500,
+    log: { emit: (type, fields) => { if (type === "hook_binding_outcome") rows.push(fields); }, close: async () => {} },
+  })).toBe(true);
+  expect(rows).toMatchObject([
+    { cause: "socket_missing", terminal: false }, { cause: "rpc_rejected", terminal: false },
+    { outcome: "ready", terminal: true },
+  ]);
+  expect(rows[2]).not.toHaveProperty("cause");
+  expect(JSON.stringify(rows)).not.toContain("private");
 });

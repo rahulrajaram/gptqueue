@@ -1,3 +1,4 @@
+import { interactiveMetadata } from "../core/agent-discovery.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { validateIdentity as validateSessionIdentity } from "./opencode-sessions.js";
@@ -131,7 +132,7 @@ export const createOpenCodeBackend = async (
       "both",
       agentName,
       `OpenCode native session ${identity.sessionID}`,
-      { label: agentName, uuid: null, client: null, working_directory: identity.directory },
+      interactiveMetadata("opencode", identity.directory, agentName),
       // The name is derived from the native session id, so only processes on
       // this same OpenCode session share it (shared-name opt-in). A second process keeps
       // its tools and waits in standby; the runtime-binding lease still admits

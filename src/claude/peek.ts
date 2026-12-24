@@ -37,7 +37,8 @@ import { Redis } from "ioredis";
 import { rmSync } from "node:fs";
 import { CLAIM_KEYS, SESSION_KEYS } from "../core/keys.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
-import { wakeScan } from "../core/inbox-events.js";
+import { createHash } from "node:crypto";
+import { InboxEvents, wakeScan } from "../core/inbox-events.js";
 import { formatListing, LIST_LIMIT, listInbox } from "./inbox-list.js";
 import { confirmLegacyLiveness, isConfirmed, probeClient, probeInbox, recordWaitMs, resolveIdentity, waitForIdentity, type Identity } from "./inbox-probe.js";
 import { resolveAgentName } from "./agent-name.js";
@@ -135,7 +136,7 @@ export type WatchOutcome =
   | Readonly<{ kind: "unavailable"; message: string }>;
 
 /** Wait for unclaimed mail. Non-consuming: only XREVRANGE, LLEN and XREAD. */
-export const watchInbox = async (url: string, agent: string, opts: Readonly<{ timeoutSec: number; blockMs: number; wakesOnly?: boolean; signal?: AbortSignal; giveUpAfterMs: number | null; retryMs: number; ownerAlive?: () => boolean; launcherAttached?: () => boolean }>): Promise<WatchOutcome> => {
+export const watchInbox = async (url: string, agent: string, opts: Readonly<{ automaticSession?: string; timeoutSec: number; blockMs: number; wakesOnly?: boolean; signal?: AbortSignal; giveUpAfterMs: number | null; retryMs: number; ownerAlive?: () => boolean; launcherAttached?: () => boolean }>): Promise<WatchOutcome> => {
   const deadline = opts.timeoutSec > 0 ? Date.now() + opts.timeoutSec * 1000 : Infinity;
   const redis = new Redis(url, { maxRetriesPerRequest: 1, connectTimeout: 2000, retryStrategy: (n) => Math.min(n * 200, 1000) });
   redis.on("error", () => undefined);
@@ -165,7 +166,20 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ ti
           // wake-eligible. The expired claim still wakes: if only expired
           // claims exist (wakeEligible 0), we still return mail.
           const scan = await wakeScan(redis, agent);
-          if (scan.wakeEligible > 0 || expired > 0) return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+          if (scan.wakeEligible > 0 || expired > 0) {
+            if (opts.automaticSession) {
+              // SessionStart and Stop may overlap. Suppress repeated wakes for
+              // the same outstanding mail while continuing to wait for new work.
+              const messages = await new InboxEvents(redis).pending(agent);
+              const newest = messages.at(-1)?.id;
+              if (newest || expired > 0) {
+                const key = createHash("sha256").update(JSON.stringify([opts.automaticSession, agent, newest, expired])).digest("hex");
+                if (await redis.set(`gptq:claude-wake:${key}`, "1", "EX", 86400, "NX")) {
+                  return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+                }
+              }
+            } else return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+          }
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return { kind: "timeout" };
@@ -186,7 +200,7 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ ti
 const ORPHANED_MESSAGE = "launched outside the session's background-task mechanism (& or disown); re-arm with run_in_background";
 const orphanedLine = (agent: string | null): string => `${JSON.stringify({ agent, error: "watcher_orphaned", message: ORPHANED_MESSAGE })}\n`;
 
-export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> => {
+export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env, automatic = false): Promise<number> => {
   const args = parsePeekArgs(argv);
   if (args === "help") { process.stdout.write(USAGE); return 0; }
   if (typeof args === "string") { process.stderr.write(`${args}\n`); return 2; }
@@ -259,9 +273,13 @@ export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = 
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   try {
-    const outcome = await watchInbox(url, identity.agent, { timeoutSec: args.timeoutSec, blockMs: args.blockMs, ...(args.wakesOnly ? { wakesOnly: true } : {}), signal: controller.signal, ...outagePolicy({ name: explicitName, intervalSec: args.intervalSec }), ...(owner ? { ownerAlive: () => processAlive(owner.pid, owner.start) } : {}), ...(launcher !== null ? { launcherAttached: () => launcherIsParent(process.pid, launcher) } : {}) });
+    const outcome = await watchInbox(url, identity.agent, { automaticSession: automatic && args.session ? args.session : undefined, timeoutSec: args.timeoutSec, blockMs: args.blockMs, ...(args.wakesOnly ? { wakesOnly: true } : {}), signal: controller.signal, ...outagePolicy({ name: explicitName, intervalSec: args.intervalSec }), ...(owner ? { ownerAlive: () => processAlive(owner.pid, owner.start) } : {}), ...(launcher !== null ? { launcherAttached: () => launcherIsParent(process.pid, launcher) } : {}) });
     switch (outcome.kind) {
-      case "mail": process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: outcome.pending, ...(outcome.wakeEligible !== outcome.pending ? { wake_eligible: outcome.wakeEligible } : {}), ...(outcome.expired > 0 ? { expired_claims: outcome.expired } : {}), at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") })}\n`); return 0;
+      case "mail": if (automatic) {
+        process.stderr.write("GPTQueue inbox has new work. Use claim_tasks and acknowledge handled messages.\n");
+        return 2;
+      }
+      process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: outcome.pending, ...(outcome.wakeEligible !== outcome.pending ? { wake_eligible: outcome.wakeEligible } : {}), ...(outcome.expired > 0 ? { expired_claims: outcome.expired } : {}), at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") })}\n`); return 0;
       case "orphaned": process.stdout.write(`${JSON.stringify({ agent: identity.agent, error: "claude_process_gone", message: `Claude process ${owner?.pid ?? "?"} that this watcher serves has exited` })}\n`); return 6;
       case "detached": process.stdout.write(orphanedLine(identity.agent)); return 7;
       case "timeout": process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: 0, timeout: true })}\n`); return 3;

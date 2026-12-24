@@ -35,7 +35,11 @@ export const runtimeIdentitySchema = z.strictObject({
 export const registerAgentSchema = z.object({
   name: z
     .string()
-    .regex(AGENT_NAME_PATTERN, `Agent name must have ${AGENT_NAME_RULE}.`)
+    .min(1, `Agent name must have ${AGENT_NAME_RULE}.`)
+    .refine(
+      (value) => AGENT_NAME_PATTERN.test(value),
+      `Agent name must have ${AGENT_NAME_RULE}.`
+    )
     .describe(
       "Name for this agent. Ask the user to choose one if not already known."
     ),

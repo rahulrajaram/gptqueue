@@ -47,7 +47,7 @@ For example, a new wrapper registration appears in the structured response as:
   "agents": [
     {
       "name": "gptqueue-shell-codex-gptqueue-c0e7d21f-a327-4eda-b12b-779ae9a44e8a",
-      "label": "gptqueue · codex · c0e7d21f",
+      "label": "gptqueue-codex-51292cdb",
       "uuid": "c0e7d21f-a327-4eda-b12b-779ae9a44e8a",
       "client": "codex",
       "working_directory": "/path/to/gptqueue",
@@ -64,7 +64,7 @@ For example, a new wrapper registration appears in the structured response as:
 This is an illustrative record, not a backfill of an existing connection. The
 text response remains a JSON array of the same agent objects; the structured
 response retains its existing `{ "status": "ok", "agents": [...] }` envelope.
-Use an object's full `name` as `send_message.to`. The label's short UUID suffix
+Use an object's full `name` as `send_message.to`. The label's short mailbox hash
 helps scanning; labels are not routing aliases or guaranteed unique keys. The
 full name and UUID distinguish concurrent connections in the same directory.
 The public UUID identifies the connection and is different from its private
