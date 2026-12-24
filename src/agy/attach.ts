@@ -288,10 +288,14 @@ export const runAgyAttachCli = async (
       };
     }
     const runtimeDir = ensureAgyRuntimeDir(env);
-    const lock = await acquireAttachLock(runtimeDir, targetConv);
+    const lock = await acquireAttachLock(runtimeDir, targetConv).catch(() => null);
+    if (!lock) {
+      return { stdout: "", stderr: '{"status":"error","code":"ATTACH_LOCK_UNAVAILABLE"}\n', exitCode: 1 };
+    }
     try {
       const existing = readConversationRecord(runtimeDir, targetConv);
-      if (!isConversationRecordLive(existing, processAlive)) {
+      // Detach owns the sentinel even if its language server exited first.
+      if (!existing || !processAlive(existing.sentinel_pid, existing.sentinel_start)) {
         return {
           stdout: `${JSON.stringify({ status: "not_attached", conversation_id: targetConv })}\n`,
           stderr: "",
@@ -416,7 +420,13 @@ export const runAgyAttachCli = async (
         };
       }
       // Tear down replaced sentinel on LS restart or explicit rename before spawning fresh one.
-      if (!await stopSentinel(existing, hookDeadline)) return stopping;
+      // Reserve time for a fresh handshake before interrupting a live owner.
+      // A late hook leaves replacement to the next lifecycle event.
+      const stopDeadline = hookDeadline === undefined ? undefined : hookDeadline - 1_000;
+      if (stopDeadline !== undefined && stopDeadline - Date.now() < 500) {
+        return { stdout: "", stderr: "", exitCode: 1 };
+      }
+      if (!await stopSentinel(existing, stopDeadline)) return stopping;
     }
 
     const shared = env.GPTQ_AGENT_SHARED === "1";

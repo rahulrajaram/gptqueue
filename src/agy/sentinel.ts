@@ -368,6 +368,9 @@ export const startAgySentinel = async (
     return true;
   };
 
+  const hasWork = (s: AgyInboxSnapshot) => s.unclaimed > 0 || s.claimed_by_session > 0 ||
+    s.claimed_by_others > 0 || s.expired_by_others > 0 || s.expiring_claim_key !== null;
+
   const evaluateOnce = async (): Promise<void> => {
     if (shuttingDown || evaluating) return;
     evaluating = true;
@@ -382,27 +385,14 @@ export const startAgySentinel = async (
 
       const journal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
       // Fast pre-check before hitting LS HTTP if nothing new is actionable:
-      const hasPending =
-        probed.snapshot.unclaimed > 0 ||
-        probed.snapshot.claimed_by_session > 0 ||
-        probed.snapshot.claimed_by_others > 0 ||
-        probed.snapshot.expired_by_others > 0 ||
-        probed.snapshot.expiring_claim_key !== null;
+      const hasPending = hasWork(probed.snapshot);
       if (hasPending) {
         lastActivityMs = Date.now();
       }
       const precheck = decideSentinelWake(probed.snapshot, journal, "RUN_STATE_IDLE");
-      if (precheck.kind !== "wake") {
-        if (idleExitMs > 0 && (config.lsPid === null || config.lsStart === null) &&
-            !hasPending && Date.now() - lastActivityMs >= idleExitMs) {
-          const state = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
-            fetchImpl: deps.fetchImpl,
-          });
-          if (state.kind === "ok" && state.runState === "RUN_STATE_IDLE") await shutdown();
-          else lastActivityMs = Date.now();
-        }
-        return;
-      }
+      const checkIdleExit = idleExitMs > 0 && (config.lsPid === null || config.lsStart === null) &&
+        !hasPending && Date.now() - lastActivityMs >= idleExitMs;
+      if (precheck.kind !== "wake" && !checkIdleExit) return;
 
       const lsOutcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
@@ -420,6 +410,13 @@ export const startAgySentinel = async (
       // Re-read journal & snapshot right at idle boundary to coordinate with Stop hook (REQ-12, REQ-17).
       const freshProbed = await probeAgyInbox(client.adapterConnection, mailbox, sessionId);
       if (!freshProbed.ok) return;
+      if (checkIdleExit) {
+        if (liveness.runState === "RUN_STATE_IDLE" && !hasWork(freshProbed.snapshot)) {
+          await shutdown();
+          return;
+        }
+        lastActivityMs = Date.now();
+      }
       const freshJournal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
       const decision = decideSentinelWake(freshProbed.snapshot, freshJournal, liveness.runState);
       if (decision.kind !== "wake") return;

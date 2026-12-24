@@ -383,10 +383,9 @@ export const runAgyHook = async (
           : null;
       let liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
       const address = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
-      if (liveRecord && address.ok && env.ANTIGRAVITY_CSRF_TOKEN && liveRecord.ls_address !== address.value) {
+      if (liveRecord && address.ok && liveRecord.ls_address !== address.value) {
         liveRecord = null;
       }
-      const needsIdentity = !liveRecord;
       // AGY runs global hooks in its config directory, not the conversation workspace.
       const workspace = typeof raw.cwd === "string" && isAbsolute(raw.cwd) && !raw.cwd.includes("\0")
         ? resolve(raw.cwd) : null;
@@ -413,8 +412,9 @@ export const runAgyHook = async (
             activeRedis = null;
           }
         }
-        if (needsIdentity && liveRecord && !timedOut) {
-          const systemMessage = `GPTQueue automatically recovered mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
+        // Stop can recover an attachment without injecting its new identity.
+        if (liveRecord && !timedOut && env.GPTQ_AGY_WATCH !== "off") {
+          const systemMessage = `GPTQueue mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
           return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }), exitCode: 0 };
         }
         return { stdout: "{}", exitCode: 0 };

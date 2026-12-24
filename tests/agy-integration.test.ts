@@ -204,7 +204,11 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     const replacement = await runAgyAttachCli([], ATTACH_BIN, { ...baseEnv, ANTIGRAVITY_CONVERSATION_ID: cidA }, repoDir);
     expect(replacement.exitCode).toBe(0);
     expect(JSON.parse(replacement.stdout).sentinel_pid).not.toBe(bodyA.sentinel_pid);
-    expect((await detach()).exitCode).toBe(0);
+    const live = readConversationRecord(rtDir, cidA)!;
+    writeConversationRecord(rtDir, { ...live, ls_pid: process.pid, ls_start: "0" });
+    const detached = await detach();
+    expect(JSON.parse(detached.stdout).status).toBe("detached");
+    expect(readConversationRecord(rtDir, cidA)).toBeNull();
   });
 
   it("T1.2 + T1.3 + T1.4 + T1.5: multiplexed AGY MCP isolates session_ids, rejects missing session_id without bleed, hides session_id on read tools, and restricts close_session/unregister_agent", async () => {
@@ -706,6 +710,9 @@ it("automatically attaches once across concurrent starts and retries without a m
   }
   const lock = await acquireAttachLock(dir, cid);
   try {
+    const blocked = await runAgyAttachCli(["--detach", "--conversation", cid], ATTACH_BIN, env, dir);
+    expect(blocked.exitCode).toBe(1);
+    expect(JSON.parse(blocked.stderr).code).toBe("ATTACH_LOCK_UNAVAILABLE");
     const deadline = Date.now() + 150;
     await expect(runAgyAttachCli([], ATTACH_BIN, { ...env, ANTIGRAVITY_CONVERSATION_ID: cid }, dir, deadline))
       .rejects.toThrow(/Timed out acquiring attach lock/);
@@ -719,6 +726,12 @@ it("automatically attaches once across concurrent starts and retries without a m
     expect(result.stdout).not.toMatch(/run_command|fake-hook-token/);
   }
   const replacement = await startMockLs();
+  const partial = await start({ ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress, ANTIGRAVITY_CSRF_TOKEN: "" });
+  expect(partial.stdout).not.toContain(record!.session_id);
+  const late = await runAgyAttachCli([], ATTACH_BIN, { ...env, ANTIGRAVITY_CONVERSATION_ID: cid,
+    ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress }, dir, Date.now() + 300);
+  expect(late.exitCode).toBe(1);
+  expect(readConversationRecord(dir, cid)?.sentinel_pid).toBe(record!.sentinel_pid);
   await start({ ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress });
   const current = readConversationRecord(dir, cid);
   expect(current?.ls_address).toBe(replacement.lsAddress);
@@ -732,6 +745,12 @@ it("holds a registration without idle wake credentials only for a pinned owner",
     GPTQ_AGY_LS_PID: String(process.pid), GPTQ_AGY_BIN: makeFakeAgyBin(dir, join(dir, "wakes")) };
   const start = () => runAgyHook(["session-start"], JSON.stringify({ conversationId: cid, cwd: dir }), join(REPO_ROOT, "bin"), env);
   try {
+    const input = JSON.stringify({ conversationId: cid, cwd: dir });
+    await runAgyHook(["stop"], input, join(REPO_ROOT, "bin"), env);
+    const recovered = readConversationRecord(dir, cid);
+    expect(recovered).toBeTruthy();
+    const pre = await runAgyHook(["pre-invocation"], input, join(REPO_ROOT, "bin"), env);
+    expect(pre.stdout).toContain(recovered!.session_id);
     const result = await start();
     expect(result.stdout).toContain("Idle wakes unavailable");
     const record = readConversationRecord(dir, cid);
@@ -773,4 +792,39 @@ it("requires a confirmed idle conversation before retiring a sentinel with an in
   expect(state.requests).toBeGreaterThan(0);
   state.runState = "RUN_STATE_IDLE";
   expect(await Promise.race([closed, delay(2500, false)])).toBe(true);
+});
+
+it.each(["gone", "mail"])("rechecks liveness and mail across the idle-exit probe (%s)", async (mode) => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-exit-"));
+  const redis = new Redis(REDIS_URL);
+  cleanupTasks.push(async () => { redis.disconnect(); rmSync(dir, { recursive: true, force: true }); });
+  const mailbox = "agy-exit-" + mode;
+  let requests = 0;
+  let notify!: () => void;
+  const woke = new Promise<void>(resolve => { notify = resolve; });
+  const handle = await startAgySentinel({
+    config: {
+      runtimeDir: dir, conversationId: "90000000-1111-4111-8111-444444444444",
+      lsAddress: "127.0.0.1:1234", lsPid: null, lsStart: null, projectId: "fixture", cwd: dir,
+      requestedMailbox: mailbox, requestedOrigin: "explicit", forceFallback: false,
+      shared: false, redisUrl: REDIS_URL, livenessIntervalMs: 100,
+      initialSettleMs: 300, idleExitMs: 200,
+    },
+    csrfToken: "fixture",
+  }, {
+    fetchImpl: async () => {
+      // First call is the periodic check. The next is the idle-exit check.
+      if (++requests === 2) {
+        if (mode === "gone") return { ok: false, status: 404, json: async () => ({}) };
+        await redis.rpush(SESSION_KEYS.queue(mailbox), JSON.stringify({
+          id: "during-check", type: "task", from: "sender", to: mailbox, payload: { content: "fixture" },
+        }));
+      }
+      return { ok: true, status: 200, json: async () => ({ state: { runState: "RUN_STATE_IDLE" } }) };
+    },
+    sendWake: async () => { notify(); return { ok: true, exitCode: 0 }; },
+  });
+  cleanupTasks.push(async () => handle.stop());
+  const outcome = await Promise.race([handle.closed.then(() => "gone"), woke.then(() => "mail"), delay(3000, "timeout")]);
+  expect(outcome).toBe(mode);
 });
