@@ -369,13 +369,15 @@ return purge_actor_claims(KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5], ARGV[1])`
   async requeue(input: RequeueInput): Promise<RequeueResult> {
     const moved = await this.redis.eval(
       this.requeueScript,
-      5,
+      6,
       DLQ_KEYS.list(input.actor_id),
       SESSION_KEYS.queue(input.actor_id),
       CLAIM_KEYS.recoverCount(input.actor_id, input.message_id),
       SESSION_KEYS.inboxEvents(input.actor_id),
       SESSION_KEYS.mailboxMeta(input.actor_id),
-      input.message_id
+      CLAIM_KEYS.requeueGeneration(input.actor_id, input.message_id),
+      input.message_id,
+      randomUUID()
     );
     if (moved !== 1) {
       return fail(

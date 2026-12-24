@@ -16,7 +16,9 @@
 -- KEYS[3] = recovery counter (gptq:rc:<actor_id>:<message_id>)
 -- KEYS[4] = inbox event stream (gptq:inbox-events:<actor_id>)
 -- KEYS[5] = mailbox metadata hash (gptq:meta:<actor_id>)
+-- KEYS[6] = per-message requeue generation
 -- ARGV[1] = message_id
+-- ARGV[2] = fresh generation ID
 --
 -- Like recovery, a requeue is not bounded by the send admission bound (the
 -- operator explicitly asked for this work back); it emits the same inbox
@@ -28,7 +30,7 @@
 for _, payload in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
   local ok, msg = pcall(cjson.decode, payload)
   if ok and type(msg) == 'table' and type(msg.id) == 'string' and msg.id == ARGV[1] then
-    for i, kind in ipairs({ 'list', 'list', 'string', 'stream', 'hash' }) do
+    for i, kind in ipairs({ 'list', 'list', 'string', 'stream', 'hash', 'string' }) do
       local found = redis.call('TYPE', KEYS[i]).ok
       if found ~= 'none' and found ~= kind then
         return redis.error_reply('WRONGTYPE requeue key ' .. KEYS[i] .. ' holds ' .. found)
@@ -41,6 +43,8 @@ for _, payload in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
     redis.call('HSET', KEYS[5], 'current_size', redis.call('LLEN', KEYS[2]))
     redis.call('LREM', KEYS[1], 1, payload)
     redis.call('DEL', KEYS[3])
+    -- Outlive every automatic wake marker from the previous generation.
+    redis.call('SET', KEYS[6], ARGV[2], 'EX', 172800)
     return 1
   end
 end

@@ -140,13 +140,15 @@ export type WatchOutcome =
 // and each expired claim has its own ID even when the count is unchanged.
 const markAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
   const messages = await new InboxEvents(redis).pending(agent);
-  const counts = messages.length ? await redis.mget(...messages.map(({ id }) => CLAIM_KEYS.recoverCount(agent, id))) : [];
+  const generations = messages.length ? await redis.mget(...messages.flatMap(({ id }) => [
+    CLAIM_KEYS.recoverCount(agent, id), CLAIM_KEYS.requeueGeneration(agent, id),
+  ])) : [];
   const claims = await redis.eval(`
     local t = redis.call('TIME')
     local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
     return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '(' .. now, 'WITHSCORES')
   `, 1, CLAIM_KEYS.index(agent)) as string[];
-  const items = messages.map(({ id }, i) => ["mail", id, counts[i] ?? "0"]);
+  const items = messages.map(({ id }, i) => ["mail", id, generations[2 * i] ?? "0", generations[2 * i + 1] ?? ""]);
   for (let i = 0; i < claims.length; i += 2) items.push(["claim", claims[i]!, claims[i + 1]!]);
   if (!items.length) return false;
   const batch = redis.multi();

@@ -216,6 +216,9 @@ export const CLAIM_KEYS = {
    */
   recoverCount: (actorId: string, messageId: string) =>
     `gptq:rc:${actorId}:${messageId}`,
+  /** Separate from the recovery budget, which resets on DLQ requeue. */
+  requeueGeneration: (actorId: string, messageId: string) =>
+    `gptq:requeue-generation:${actorId}:${messageId}`,
 } as const;
 
 /** Dead-letter queue (DLQ) key schema. Lists store RAW task payloads (newest at head). */

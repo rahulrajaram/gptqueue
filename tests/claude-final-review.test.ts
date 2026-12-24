@@ -13,7 +13,8 @@ import { basename, join, resolve } from "node:path";
 import { Redis } from "ioredis";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
-import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
+import { TaskClaimStore } from "../src/core/task-claim-store.js";
+import { CLAIM_KEYS, DLQ_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { GptQueueError } from "../src/mcp-server/errors.js";
 import { findSessionRecord, publishSessionRecord, readProcess, unsafeRuntimeDir, watcherPidPath, watcherRunning, writeWatcherPid } from "../src/claude/session-record.js";
 import { confirmLegacyLiveness, type Identity } from "../src/claude/inbox-probe.js";
@@ -379,6 +380,14 @@ it("auto-watch rearms for new actionable mail without repeating a wake", async (
     const id = JSON.parse((await redis.lindex(SESSION_KEYS.queue(agent), -1))!).id;
     await redis.incr(CLAIM_KEYS.recoverCount(agent, id));
     expect((await watch()).kind).toBe("mail");
+    const store = new TaskClaimStore(redis);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const raw = await redis.rpop(SESSION_KEYS.queue(agent));
+      await redis.rpush(DLQ_KEYS.list(agent), raw!);
+      expect(await store.requeue({ actor_id: agent, message_id: id })).toMatchObject({ ok: true });
+      expect((await watch()).kind).toBe("mail");
+      expect((await watch()).kind).toBe("timeout");
+    }
     for (const claim of ["first", "second"]) {
       await redis.zadd(CLAIM_KEYS.index(agent), 1, claim);
       expect((await watch()).kind).toBe("mail");
@@ -392,4 +401,5 @@ it("does not signal actionable mail on invalid automatic watcher configuration",
   const result = await run(join(BIN, "gptqueue-claude-hook"), ["auto-watch"],
     JSON.stringify({ session_id: randomUUID() }), { GPTQUEUE_WORKER: "0", REDIS_URL: "bogus" });
   expect(result.code).toBe(0);
+  expect(result.stdout).toBe("");
 });
