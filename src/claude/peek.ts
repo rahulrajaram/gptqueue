@@ -135,7 +135,30 @@ export type WatchOutcome =
   | Readonly<{ kind: "timeout" }>
   | Readonly<{ kind: "unavailable"; message: string }>;
 
-/** Wait for unclaimed mail. Non-consuming: only XREVRANGE, LLEN and XREAD. */
+// Mark every actionable item in one transaction so concurrent lifecycle
+// watchers cannot split a batch. A recovered message has a new generation,
+// and each expired claim has its own ID even when the count is unchanged.
+const markAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
+  const messages = await new InboxEvents(redis).pending(agent);
+  const counts = messages.length ? await redis.mget(...messages.map(({ id }) => CLAIM_KEYS.recoverCount(agent, id))) : [];
+  const claims = await redis.eval(`
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '(' .. now, 'WITHSCORES')
+  `, 1, CLAIM_KEYS.index(agent)) as string[];
+  const items = messages.map(({ id }, i) => ["mail", id, counts[i] ?? "0"]);
+  for (let i = 0; i < claims.length; i += 2) items.push(["claim", claims[i]!, claims[i + 1]!]);
+  if (!items.length) return false;
+  const batch = redis.multi();
+  for (const item of items) {
+    const key = createHash("sha256").update(JSON.stringify([session, agent, ...item])).digest("hex");
+    batch.set(`gptq:claude-wake:${key}`, "1", "EX", 86400, "NX");
+  }
+  const results = await batch.exec();
+  return results?.some(([, result]) => result === "OK") ?? false;
+};
+
+/** Wait for actionable mail without consuming it. */
 export const watchInbox = async (url: string, agent: string, opts: Readonly<{ automaticSession?: string; timeoutSec: number; blockMs: number; wakesOnly?: boolean; signal?: AbortSignal; giveUpAfterMs: number | null; retryMs: number; ownerAlive?: () => boolean; launcherAttached?: () => boolean }>): Promise<WatchOutcome> => {
   const deadline = opts.timeoutSec > 0 ? Date.now() + opts.timeoutSec * 1000 : Infinity;
   const redis = new Redis(url, { maxRetriesPerRequest: 1, connectTimeout: 2000, retryStrategy: (n) => Math.min(n * 200, 1000) });
@@ -167,18 +190,9 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ au
           // claims exist (wakeEligible 0), we still return mail.
           const scan = await wakeScan(redis, agent);
           if (scan.wakeEligible > 0 || expired > 0) {
-            if (opts.automaticSession) {
-              // SessionStart and Stop may overlap. Suppress repeated wakes for
-              // the same outstanding mail while continuing to wait for new work.
-              const messages = await new InboxEvents(redis).pending(agent);
-              const newest = messages.at(-1)?.id;
-              if (newest || expired > 0) {
-                const key = createHash("sha256").update(JSON.stringify([opts.automaticSession, agent, newest, expired])).digest("hex");
-                if (await redis.set(`gptq:claude-wake:${key}`, "1", "EX", 86400, "NX")) {
-                  return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
-                }
-              }
-            } else return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+            if (!opts.automaticSession || await markAutomaticWake(redis, agent, opts.automaticSession)) {
+              return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+            }
           }
         }
         const remaining = deadline - Date.now();
@@ -203,9 +217,9 @@ const orphanedLine = (agent: string | null): string => `${JSON.stringify({ agent
 export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env, automatic = false): Promise<number> => {
   const args = parsePeekArgs(argv);
   if (args === "help") { process.stdout.write(USAGE); return 0; }
-  if (typeof args === "string") { process.stderr.write(`${args}\n`); return 2; }
+  if (typeof args === "string") { process.stderr.write(`${args}\n`); return automatic ? 1 : 2; }
   const resolvedUrl = checkResolvedRedisUrl(undefined, env, "redis://127.0.0.1:6379/0");
-  if (!resolvedUrl.ok) { process.stderr.write(`${resolvedUrl.reason}\n`); return 2; }
+  if (!resolvedUrl.ok) { process.stderr.write(`${resolvedUrl.reason}\n`); return automatic ? 1 : 2; }
   const url = resolvedUrl.url;
   // A session watcher records its launcher before anything slow (the record
   // wait can take 40 s): the launching shell of `cmd &` may exit at any moment.

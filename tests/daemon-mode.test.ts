@@ -1128,6 +1128,7 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
       const d = await startDaemon();
       const name = `dm-claude-${Math.random().toString(36).slice(2, 10)}`;
       const before = await claudeThin(d, name, beforeSessionId);
+      expect(await agent(before.client, name)).toMatchObject({ client: "claude", working_directory: process.cwd() });
       expect(events(before.stderr()).find((e) => e.event === "startup_registered")?.name).toBe(name);
       const { requester, name: requesterName, taskId } = await requestFrom(d, name);
       await before.client.close(); // graceful: the daemon frees the name at once

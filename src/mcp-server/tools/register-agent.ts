@@ -1,3 +1,4 @@
+import { interactiveMetadata } from "../../core/agent-discovery.js";
 import { z } from "zod";
 import type { RedisClient } from "../redis-client.js";
 import { toolResult } from "../tool-result.js";
@@ -126,7 +127,9 @@ export async function registerAgent(
     params.role,
     params.name,
     params.description,
-    undefined,
+    channel?.identity.client === "claude" && channel.identity.workingDirectory
+      ? interactiveMetadata("claude", channel.identity.workingDirectory, params.name)
+      : undefined,
     {
       ...(params.shared === undefined ? {} : { shared: params.shared }),
       ...(runtimeIdentity ? { runtimeIdentity } : {}),
