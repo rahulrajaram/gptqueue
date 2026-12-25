@@ -160,6 +160,8 @@ Or set `GPTQ_AGENT_NAME` in the environment.
 
 ### HTTP (shared, multi-client)
 
+For planned upgrades with long-lived clients, see [Hot swapping two local releases](docs/HOT_SWAP.md).
+
 For shared hosting without bridges like supergateway:
 
 ```bash
