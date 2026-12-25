@@ -1,5 +1,10 @@
+import { createRouter, configSchema } from "../src/transports/hot-swap.js";
+import { createServer as relayServer, createConnection } from "node:net";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { privateRedisEnv, REDIS_ENDPOINT_ENV, testRedisUrl } from "./helpers/test-redis.js";
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from "vitest";
 import type { AddressInfo } from "node:net";
 import { createServer, type Server } from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -1041,4 +1046,111 @@ describe("HTTP transport --help / -h / --version (exit 0, no Redis, no listener)
     expect(stdout).toBe(HTTP_USAGE);
     expect(stderr).not.toContain("REFUSING TO START");
   });
+});
+
+it("keeps MCP claims, live waits and relay sockets on their owners across switch and rollback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gq-swap-"));
+  const bearer = randomUUID();
+  const env = { GPTQUEUE_HTTP_TOKEN: bearer, GPTQUEUE_HOST: "127.0.0.1" };
+  const cleanup: (() => Promise<unknown> | void)[] = [];
+  try {
+    const backend = async (slot: string) => {
+      const server = await spawnHttpServer(env);
+      cleanup.push(() => killChild(server));
+      const relay = join(dir, slot);
+      const listener = relayServer(socket => {
+        socket.on("error", () => socket.destroy());
+        socket.on("data", data => socket.write(slot + ":" + data));
+      }).listen(relay);
+      await once(listener, "listening");
+      cleanup.push(() => { listener.close(); });
+      return { port: server.port, relay };
+    };
+    const blue = await backend("blue");
+    const green = await backend("green");
+    const listen = { port: 0, relay: join(dir, "front") };
+    expect(() => configSchema.parse({ listen: blue, blue, green })).toThrow();
+    const router = createRouter({ blue, green, listen }, bearer);
+    await router.select("blue");
+    router.http.listen(0, "127.0.0.1");
+    await once(router.http, "listening");
+    cleanup.push(() => { router.http.close(); router.http.closeAllConnections(); });
+    router.relay.listen(listen.relay);
+    await once(router.relay, "listening");
+    cleanup.push(() => { router.relay.close(); });
+    const endpoint = new URL(`http://127.0.0.1:${(router.http.address() as AddressInfo).port}/mcp`);
+    const connect = async (slot: string) => {
+      const client = new Client({ name: "swap-test", version: "1" });
+      const transport = new StreamableHTTPClientTransport(endpoint, {
+        requestInit: { headers: { authorization: "Bearer " + bearer } },
+      });
+      await client.connect(transport);
+      cleanup.push(() => client.close());
+      expect(transport.sessionId?.startsWith(slot + ".")).toBe(true);
+      const call = async (name: string, args: Record<string, unknown>) => {
+        const result = await client.callTool({ name, arguments: args });
+        expect(result.isError).not.toBe(true);
+        return JSON.parse((result.content as { text: string }[])[0]!.text);
+      };
+      const agent = "swap-" + randomUUID();
+      expect((await call("register_agent", { name: agent, role: "both", description: "swap" })).status).toBe("registered");
+      return { agent, call, transport };
+    };
+    const open = async () => {
+      const socket = createConnection(listen.relay);
+      cleanup.push(() => { socket.destroy(); });
+      await once(socket, "connect");
+      const echo = async () => {
+        const reply = once(socket, "data");
+        socket.write("echo");
+        return String((await reply)[0]);
+      };
+      return Object.assign(echo, { close: () => socket.end() });
+    };
+    const original = await open();
+    expect(await original()).toBe("blue:echo");
+    const a = await connect("blue");
+    await a.call("send_message", { to: a.agent, type: "task", content: "held" });
+    const held = await a.call("claim_tasks", {});
+    expect(held.claimed).toBe(true);
+    const baseline = await router.status("blue");
+    const waiting = a.call("receive_message", { timeout: 10 });
+    await vi.waitFor(async () => expect((await router.status("blue")).requests).toBeGreaterThan(baseline.requests));
+    await router.select("green");
+    expect((await router.status("blue")).drained).toBe(false);
+    expect(await original()).toBe("blue:echo");
+    const recent = await open();
+    expect(await recent()).toBe("green:echo");
+    const b = await connect("green");
+    await b.call("send_message", { to: a.agent, type: "task", content: "across" });
+    expect((await waiting).payload.content).toBe("across");
+    expect((await a.call("acknowledge_tasks", { claim_id: held.claim.claim_id })).status).toBe("ok");
+    expect((await a.call("claim_tasks", {})).claimed).toBe(false);
+    await router.select("blue");
+    expect(await recent()).toBe("green:echo");
+    await connect("blue");
+    expect((await b.call("claim_tasks", {})).claimed).toBe(false);
+    rmSync(green.relay);
+    await expect(router.select("green")).rejects.toThrow();
+    expect((await router.status("blue")).active).toBe(true);
+    expect(await recent()).toBe("green:echo");
+    await b.transport.terminateSession();
+    expect((await router.status("green")).drained).toBe(false);
+    recent.close();
+    await vi.waitFor(async () => expect((await router.status("green")).drained).toBe(true), { timeout: 3000 });
+  } finally {
+    for (const close of cleanup.reverse()) await close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60000);
+
+it("releases a failed health probe before reporting a rejected switch", async () => {
+  const cancel = vi.fn();
+  const failed = new Response(new ReadableStream({ cancel }), { status: 503 });
+  const fetchProbe = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(failed);
+  try {
+    const router = createRouter({ listen: { port: 8101 }, blue: { port: 18101 }, green: { port: 18102 } });
+    await expect(router.select("green")).rejects.toThrow("health check failed");
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally { fetchProbe.mockRestore(); }
 });
