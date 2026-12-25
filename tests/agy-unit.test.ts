@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyAgyArgv,
   deriveConversationFallbackName,
@@ -188,6 +188,22 @@ describe("Loopback LS validation & mailbox naming (REQ-01, REQ-15, REQ-18, REQ-2
 });
 
 describe("State file safety, O_NOFOLLOW symlink refusal, and attach locks (REQ-06)", () => {
+  it("tries a zero-timeout lock once even if the clock advances", async () => {
+    const dir = makeTempDir();
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => ++now);
+    try {
+      const lock = await acquireAttachLock(dir, "expiry", { timeoutMs: 0 });
+      try {
+        await expect(acquireAttachLock(dir, "expiry", { timeoutMs: 0 })).rejects.toThrow("Timed out");
+      } finally {
+        lock.release();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("creates 0700 runtime dir, writes 0600 records, and refuses symlinks or traversal keys", async () => {
     const base = makeTempDir();
     const rtDir = ensureAgyRuntimeDir({ GPTQ_AGY_RUNTIME_DIR: join(base, "rt") });

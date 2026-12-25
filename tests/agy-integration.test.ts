@@ -19,6 +19,7 @@ import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
 import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
 import {
   acquireAttachLock,
+  attachLockPath,
   conversationRecordPath,
   ensureAgyRuntimeDir,
   readConversationRecord,
@@ -746,6 +747,38 @@ it("automatically attaches once across concurrent starts and retries without a m
   const current = readConversationRecord(dir, cid);
   expect(current?.ls_address).toBe(replacement.lsAddress);
   expect(current?.sentinel_pid).not.toBe(record!.sentinel_pid);
+});
+
+it("recovers in the same hook when owner shutdown removes the record during renewal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-renew-"));
+  const cid = "shutdown-during-renewal";
+  const env = { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir, GPTQ_AGY_LS_PID: String(process.pid) };
+  const stale = { version: 1 as const, conversation_id: cid, mailbox: "agy-old", session_id: "retired-session",
+    name_origin: "default" as const, sentinel_pid: 999999, sentinel_start: "1", ls_pid: null, ls_start: null,
+    ls_address: "", cwd: dir, started_at: new Date().toISOString() };
+  try {
+    expect(writeConversationRecord(dir, stale)).toBe(true);
+    let removed = false;
+    const result = await runAgyHook(["pre-invocation"], JSON.stringify({ conversationId: cid, cwd: dir }),
+      join(REPO_ROOT, "bin"), env, { alive: (pid) => {
+        if (pid === stale.sentinel_pid && existsSync(attachLockPath(dir, cid))) {
+          rmSync(conversationRecordPath(dir, cid));
+          removed = true;
+        }
+        return true;
+      } });
+    expect(removed).toBe(true);
+    const current = readConversationRecord(dir, cid);
+    expect(current).toBeTruthy();
+    expect(current!.session_id).not.toBe(stale.session_id);
+    expect(result.stdout).toContain(current!.session_id);
+  } finally {
+    const current = readConversationRecord(dir, cid);
+    if (current && current.session_id !== stale.session_id) {
+      await runAgyAttachCli(["--detach", "--conversation", cid], ATTACH_BIN, env, dir);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 it("holds a registration without idle wake credentials only for a pinned owner", async () => {

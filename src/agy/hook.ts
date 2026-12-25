@@ -409,7 +409,14 @@ export const runAgyHook = async (
           liveRecord = isConversationRecordLive(current, alive) ? current : null;
           if (liveRecord && !liveRecord.ls_address && liveRecord.cwd === workspace) {
             const now = new Date();
-            lutimesSync(conversationRecordPath(runtimeDir, conversationId), now, now);
+            try {
+              lutimesSync(conversationRecordPath(runtimeDir, conversationId), now, now);
+            } catch (error) {
+              // Signal and owner-exit cleanup can remove the file even under
+              // the attach lock. Discard the stale identity and retry below.
+              if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+              liveRecord = null;
+            }
           }
         } finally {
           lock.release();
