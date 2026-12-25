@@ -11,6 +11,7 @@
  *   `conv-<conversationId>.json` (`0600`, no CSRF token), and exits `0`
  *   synchronously so `0` background `/tasks` remain open in AGY.
  */
+import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -43,10 +44,24 @@ import {
 export type ParsedAttachArgs =
   | Readonly<{ kind: "daemon" }>
   | Readonly<{ kind: "help" }>
+  | Readonly<{ kind: "detach"; conversationId: string | null }>
   | Readonly<{ kind: "attach"; explicitName: string | null; redisUrl: string | null }>
   | Readonly<{ kind: "error"; message: string }>;
 
 export const parseAttachArgs = (argv: readonly string[]): ParsedAttachArgs => {
+  if (argv.includes("--detach")) {
+    const rest = argv.filter((token) => token !== "--detach");
+    const index = rest.indexOf("--conversation");
+    const conversationId = index < 0 ? null : rest[index + 1];
+    if (index >= 0) rest.splice(index, 2);
+    if (argv.length !== rest.length + (index < 0 ? 1 : 3) ||
+        (index >= 0 && (!conversationId || conversationId.startsWith("-"))) ||
+        !(rest.length === 0 || (rest.length === 1 && rest[0] === "--client=agy") ||
+          (rest.length === 2 && rest[0] === "--client" && rest[1] === "agy"))) {
+      return Object.freeze({ kind: "error", message: "Expected --detach [--conversation <id>] [--client=agy]" });
+    }
+    return Object.freeze({ kind: "detach", conversationId: conversationId ?? null });
+  }
   if (argv.includes("--daemon")) return Object.freeze({ kind: "daemon" });
   if (argv.includes("--help") || argv.includes("-h")) return Object.freeze({ kind: "help" });
 
@@ -228,14 +243,32 @@ const probeQuickSummary = async (redisUrl: string, mailbox: string, sessionId: s
   }
 };
 
+// Keep the attach lock until the old owner has finished releasing its lease.
+const stopSentinel = async (record: AgyConversationRecord, deadline = Date.now() + 3_000): Promise<boolean> => {
+  const alive = () => processAlive(record.sentinel_pid, record.sentinel_start);
+  if (!alive()) return true;
+  if (Date.now() >= deadline) return false;
+  try { process.kill(record.sentinel_pid, "SIGTERM"); }
+  catch { return !alive(); }
+  while (alive()) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return false;
+    await delay(Math.min(25, remaining));
+  }
+  return true;
+};
+
+const stopping = { stdout: "", stderr: '{"status":"error","code":"SENTINEL_STILL_RUNNING"}\n', exitCode: 1 };
+
 export const ATTACH_USAGE =
-  "Usage: gptqueue-agy-attach [--name <mailbox>] [--redis-url <redis://host:port/db>]";
+  "Usage: gptqueue-agy-attach [--name <mailbox>] [--redis-url <redis://host:port/db>] | --detach [--conversation <id>]";
 
 export const runAgyAttachCli = async (
   argv: readonly string[] = process.argv.slice(2),
   scriptPath: string = resolve(process.argv[1] ?? "."),
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = resolve(process.cwd()),
+  hookDeadline?: number,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> => {
   const parsed = parseAttachArgs(argv);
   if (parsed.kind === "daemon") {
@@ -244,6 +277,40 @@ export const runAgyAttachCli = async (
   }
   if (parsed.kind === "help") {
     return { stdout: `${ATTACH_USAGE}\n`, stderr: "", exitCode: 0 };
+  }
+  if (parsed.kind === "detach") {
+    const targetConv = parsed.conversationId ?? env.ANTIGRAVITY_CONVERSATION_ID ?? "";
+    if (safeConversationKey(targetConv) === null) {
+      return {
+        stdout: "",
+        stderr: `${JSON.stringify({ status: "error", code: "MISSING_CONVERSATION_ID", message: "Missing or invalid conversation ID for --detach." })}\n`,
+        exitCode: 1,
+      };
+    }
+    const runtimeDir = ensureAgyRuntimeDir(env);
+    const lock = await acquireAttachLock(runtimeDir, targetConv).catch(() => null);
+    if (!lock) {
+      return { stdout: "", stderr: '{"status":"error","code":"ATTACH_LOCK_UNAVAILABLE"}\n', exitCode: 1 };
+    }
+    try {
+      const existing = readConversationRecord(runtimeDir, targetConv);
+      // Detach owns the sentinel even if its language server exited first.
+      if (!existing || !processAlive(existing.sentinel_pid, existing.sentinel_start)) {
+        return {
+          stdout: `${JSON.stringify({ status: "not_attached", conversation_id: targetConv })}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (!await stopSentinel(existing)) return stopping;
+      return {
+        stdout: `${JSON.stringify({ status: "detached", conversation_id: targetConv, mailbox: existing.mailbox, sentinel_pid: existing.sentinel_pid })}\n`,
+        stderr: "",
+        exitCode: 0,
+      };
+    } finally {
+      lock.release();
+    }
   }
   if (parsed.kind === "error") {
     return {
@@ -266,7 +333,14 @@ export const runAgyAttachCli = async (
     };
   }
 
-  const validatedLs = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
+  const lsPin = findAgyLanguageServerAncestor(process.pid, env);
+  // Some lifecycle hosts omit the tool shell's LS environment. A pinned
+  // interactive owner can still hold the lease and service Stop probes.
+  const registrationOnly = hookDeadline !== undefined && lsPin !== null &&
+    !env.ANTIGRAVITY_LS_ADDRESS && !env.ANTIGRAVITY_CSRF_TOKEN;
+  const validatedLs = registrationOnly
+    ? { ok: true as const, value: "" }
+    : validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
   if (!validatedLs.ok) {
     return {
       stdout: "",
@@ -280,7 +354,7 @@ export const runAgyAttachCli = async (
   }
 
   const csrfToken = env.ANTIGRAVITY_CSRF_TOKEN ?? "";
-  if (!csrfToken) {
+  if (!csrfToken && !registrationOnly) {
     return {
       stdout: "",
       stderr: `${JSON.stringify({
@@ -311,7 +385,9 @@ export const runAgyAttachCli = async (
   }
   const redisUrl = resolvedUrl.url;
   const runtimeDir = ensureAgyRuntimeDir(env);
-  const lock = await acquireAttachLock(runtimeDir, conversationId);
+  const lockBudget = Math.min(3_000, (hookDeadline ?? Infinity) - Date.now());
+  if (lockBudget <= 0) return { stdout: "", stderr: "", exitCode: 1 };
+  const lock = await acquireAttachLock(runtimeDir, conversationId, { timeoutMs: lockBudget });
 
   try {
     const existing = readConversationRecord(runtimeDir, conversationId);
@@ -320,6 +396,9 @@ export const runAgyAttachCli = async (
       // AND its LS address still matches the current LS (REQ-01, REQ-06).
       const explicitMismatch = parsed.explicitName !== null && existing.mailbox !== parsed.explicitName;
       const lsChanged = existing.ls_address !== validatedLs.value;
+      if (hookDeadline !== undefined && !explicitMismatch && (!lsChanged || registrationOnly)) {
+        return { stdout: "", stderr: "", exitCode: 0 };
+      }
       if (!explicitMismatch && !lsChanged) {
         const summary = await probeQuickSummary(redisUrl, existing.mailbox, existing.session_id);
         return {
@@ -341,11 +420,13 @@ export const runAgyAttachCli = async (
         };
       }
       // Tear down replaced sentinel on LS restart or explicit rename before spawning fresh one.
-      try {
-        process.kill(existing.sentinel_pid, "SIGTERM");
-      } catch {
-        // already gone
+      // Reserve time for a fresh handshake before interrupting a live owner.
+      // A late hook leaves replacement to the next lifecycle event.
+      const stopDeadline = hookDeadline === undefined ? undefined : hookDeadline - 1_000;
+      if (stopDeadline !== undefined && stopDeadline - Date.now() < 500) {
+        return { stdout: "", stderr: "", exitCode: 1 };
       }
+      if (!await stopSentinel(existing, stopDeadline)) return stopping;
     }
 
     const shared = env.GPTQ_AGENT_SHARED === "1";
@@ -353,9 +434,10 @@ export const runAgyAttachCli = async (
       (r) => r.conversation_id !== conversationId,
     );
     const heldByOtherConversation = otherLive.some((r) => r.mailbox === target.mailbox);
-    const lsPin = findAgyLanguageServerAncestor(process.pid, env);
     const pollMs = Number(env.GPTQ_AGY_POLL_MS);
 
+    const remaining = hookDeadline === undefined ? undefined : hookDeadline - Date.now() - 100;
+    if (remaining !== undefined && remaining <= 0) return { stdout: "", stderr: "", exitCode: 1 };
     const handshake = await spawnDetachedSentinel(
       scriptPath,
       {
@@ -373,12 +455,21 @@ export const runAgyAttachCli = async (
           shared,
           redisUrl,
           livenessIntervalMs: Number.isFinite(pollMs) && pollMs >= 100 ? pollMs : 1_500,
+          lsCheckIntervalMs:
+            env.GPTQ_AGY_LS_CHECK_MS?.trim() && Number(env.GPTQ_AGY_LS_CHECK_MS) > 0 && Number.isFinite(Number(env.GPTQ_AGY_LS_CHECK_MS))
+              ? Number(env.GPTQ_AGY_LS_CHECK_MS)
+              : undefined,
+          idleExitMs:
+            env.GPTQ_AGY_IDLE_EXIT_MS !== undefined && Number.isFinite(Number(env.GPTQ_AGY_IDLE_EXIT_MS))
+              ? Number(env.GPTQ_AGY_IDLE_EXIT_MS)
+              : undefined,
           initialSettleMs: env.GPTQ_AGY_SETTLE_MS !== undefined ? Number(env.GPTQ_AGY_SETTLE_MS) : 400,
           agyBin: resolveAgyBinary(env),
         },
         csrfToken,
       },
       env,
+      remaining,
     );
 
     if (!handshake.ok) {
@@ -424,6 +515,7 @@ export const runAgyAttachCli = async (
       };
     }
 
+    if (hookDeadline !== undefined) return { stdout: "", stderr: "", exitCode: 0 };
     const summary = await probeQuickSummary(redisUrl, handshake.mailbox, handshake.session_id);
     return {
       stdout: `${JSON.stringify(

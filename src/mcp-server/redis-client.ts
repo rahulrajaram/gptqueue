@@ -15,7 +15,7 @@ import { ActorDirectory } from "../core/actor-directory.js";
 import { WakeLeaseStore } from "../core/wake-lease.js";
 import { TaskClaimStore, purgeActorClaimsLua } from "../core/task-claim-store.js";
 import { tryNotifyDeadLetters } from "../core/dlq-notice.js";
-import { discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
+import { interactiveMetadata, discoveryNames, discoveryPage, discoveryRecord, type AgentDiscoveryMetadata, type AgentDiscoveryRecord, type DiscoveryPage, type DiscoveryPaging } from "../core/agent-discovery.js";
 import { GptQueueError } from "./errors.js";
 import { continuityLua, continuityRecord, recordRuntimeContinuity, RUNTIME_CONTINUITY_TTL_SECONDS, type ContinuityRecord, type RuntimeContinuityIdentity } from "../core/runtime-continuity.js";
 import { resolveRedisUrl } from "../core/redis-url.js";
@@ -400,13 +400,15 @@ export class RedisClient {
   }
 
   private readonly backgroundRefresh: boolean;
+  private readonly claudeDirectory?: string;
 
   constructor(
     agentName: string | null,
     redisUrl?: string,
-    options: { readonly backgroundRefresh?: boolean } = {},
+    options: { readonly backgroundRefresh?: boolean; readonly claudeDirectory?: string } = {},
   ) {
     this.binding = initialBinding(agentName);
+    this.claudeDirectory = options.claudeDirectory;
     this.backgroundRefresh = options.backgroundRefresh ?? true;
     this.queueBound = parseInt(
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
@@ -530,7 +532,7 @@ export class RedisClient {
       -- Registration audit (F3): the session now holds the target name.
       local client = type(sourceReg.metadata) == 'table' and sourceReg.metadata.client or nil
       local runtime = ARGV[6]
-      if client == 'codex' or client == 'pi' or client == 'claude' then runtime = client
+      if client == 'codex' or client == 'pi' or client == 'claude' or client == 'agy' or client == 'opencode' then runtime = client
       elseif type(client) == 'string' and client ~= '' then runtime = 'unknown' end
       local cwd = ARGV[8]
       if type(sourceReg.metadata) == 'table' and type(sourceReg.metadata.working_directory) == 'string' then cwd = sourceReg.metadata.working_directory end
@@ -945,6 +947,9 @@ export class RedisClient {
       await this.releaseIfSuperseded(previousOwned);
     }
 
+    if (!metadata && this.claudeDirectory) {
+      metadata = interactiveMetadata("claude", this.claudeDirectory, name);
+    }
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {
       name,

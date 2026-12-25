@@ -1,3 +1,4 @@
+import { interactiveMetadata } from "../core/agent-discovery.js";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -75,12 +76,13 @@ export const shellIdentity = (client: ShellClient, cwd = process.cwd(), uuid = r
   const directory = basename(working_directory) || working_directory;
   const safe = directory.replace(/[^a-zA-Z0-9_-]/gu, "-").slice(0, 32) || "shell";
   const fixed = fixedShellName(env);
+  const name = fixed ?? `gptqueue-shell-${client}-${safe}-${uuid}`;
   return Object.freeze({
-    name: fixed ?? `gptqueue-shell-${client}-${safe}-${uuid}`,
-    label: fixed ? `${directory} · ${client} · ${fixed}` : `${directory} · ${client} · ${uuid.slice(0, 8)}`,
+    name,
+    label: interactiveMetadata(client, working_directory, name).label,
+    working_directory,
     uuid,
     client,
-    working_directory,
     fixed: fixed !== null,
   });
 };

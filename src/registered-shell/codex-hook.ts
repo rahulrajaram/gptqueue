@@ -47,42 +47,87 @@ export type HookBindingOutcome =
   | "ready" | "not_ready" | "legacy_connection_requires_reconnect"
   | "timeout" | "transport_error" | "awaiting_adoption";
 
+// Classify without persisting paths, RPC payloads or exception messages.
+const transportCause = (error: unknown): string => {
+  switch ((error as NodeJS.ErrnoException | null)?.code) {
+    case "ENOENT": return "socket_missing";
+    case "ECONNREFUSED": return "connection_refused";
+    case "EACCES": case "EPERM": return "permission_denied";
+    case "ECONNRESET": case "EPIPE": return "disconnected";
+  }
+  if (!(error instanceof Error)) return "unknown_transport";
+  if (error.message.startsWith("Codex RPC rejected:")) return "rpc_rejected";
+  if (/handshake/iu.test(error.message)) return "handshake_failed";
+  if (/timeout/iu.test(error.message)) return "rpc_timeout";
+  if (error.message === "Codex app-server closed" || /disconnected/iu.test(error.message)) return "disconnected";
+  return "unknown_transport";
+};
+
 /** A null logger keeps the binding path unchanged when diagnostics are disabled. */
 const noopLog: HookBindingLog = { emit: () => undefined, close: async () => undefined };
 
 /**
  * The daemon routes this call through the exact thread's own MCP connection.
- * Each attempt and terminal outcome is emitted to the durable hook log with
- * safe codes only; logging failures never interrupt binding.
+ * Retries use capped exponential backoff and emit durable hook logs on the
+ * first attempt, outcome transitions, and terminal outcomes (counting any
+ * suppressed identical retries) with safe codes only. Logging failures never
+ * interrupt binding.
  */
 export const bindCodexHook = async (
   event: unknown, rpc: CodexRpcClient,
   options: Readonly<{
-    server?: string; timeoutMs?: number; retryMs?: number;
+    server?: string; timeoutMs?: number; retryMs?: number; maxRetryMs?: number;
     onUnavailable?: (code: string) => void; log?: HookBindingLog;
   }> = {},
 ): Promise<boolean> => {
   const input = eventSchema.parse(event);
   const log = options.log ?? noopLog;
+  const baseRetryMs = options.retryMs ?? 250;
+  const maxRetryMs = Math.max(0, options.maxRetryMs ?? 5_000);
   const deadline = Date.now() + (options.timeoutMs ?? 30_000);
   const signal = AbortSignal.timeout(options.timeoutMs ?? 30_000);
   let attempt = 0;
   let outcome: HookBindingOutcome = "timeout";
+  let lastLoggedOutcome: HookBindingOutcome | null = null;
+  let suppressedRetries = 0;
+  let cause: string | undefined;
+  let lastCause: string | undefined;
+  let requestTimedOut = false;
+  const emitOutcome = (attemptNum: number, nextOutcome: HookBindingOutcome, terminal: boolean): void => {
+    if (attemptNum === 1 || terminal || nextOutcome !== lastLoggedOutcome || cause !== lastCause) {
+      if (attemptNum > 1 && (nextOutcome !== "timeout" || requestTimedOut)) {
+        log.emit("hook_binding_attempt", { attempt: attemptNum });
+      }
+      log.emit("hook_binding_outcome", {
+        attempt: attemptNum,
+        outcome: nextOutcome,
+        terminal,
+        ...(cause ? { cause } : {}),
+        ...(suppressedRetries > 0 ? { suppressed_retries: suppressedRetries } : {}),
+      });
+      lastLoggedOutcome = nextOutcome;
+      lastCause = cause;
+      suppressedRetries = 0;
+    } else {
+      suppressedRetries += 1;
+    }
+  };
   while (!signal.aborted) {
     if (Date.now() >= deadline) { outcome = "timeout"; break; }
     attempt += 1;
-    log.emit("hook_binding_attempt", { attempt });
+    if (attempt === 1) log.emit("hook_binding_attempt", { attempt });
     try {
       const result = await rpc.request("mcpServer/tool/call", {
         threadId: input.session_id, server: options.server ?? "gptqueue-shared", tool: "bind_runtime",
         arguments: { client: "codex", runtime_id: input.session_id, epoch: input.session_id, working_directory: input.cwd },
       }, signal);
+      cause = undefined;
       const content = Array.isArray(result.content) ? result.content : [];
       if (result.isError && content.some(item => item?.type === "text" &&
           typeof item.text === "string" && /Tool bind_runtime not found/u.test(item.text))) {
         options.onUnavailable?.("legacy_connection_requires_reconnect");
         outcome = "legacy_connection_requires_reconnect";
-        log.emit("hook_binding_outcome", { attempt, outcome });
+        emitOutcome(attempt, outcome, true);
         return false;
       }
       const status = result.structuredContent as Record<string, unknown> | undefined;
@@ -100,25 +145,28 @@ export const bindCodexHook = async (
         }).safeParse(probe.structuredContent);
         if (!probe.isError && waiting.success) {
           options.onUnavailable?.("awaiting_adoption");
-          log.emit("hook_binding_outcome", { attempt, outcome: "awaiting_adoption" });
+          emitOutcome(attempt, "awaiting_adoption", true);
           return false;
         }
       }
       if (!result.isError && status?.activation_ready === true) {
         outcome = "ready";
-        log.emit("hook_binding_outcome", { attempt, outcome });
+        emitOutcome(attempt, outcome, true);
         return true;
       }
       outcome = "not_ready";
-    } catch {
-      if (signal.aborted) { outcome = "timeout"; break; }
+    } catch (error) {
+      cause = signal.aborted ? "rpc_timeout" : transportCause(error);
+      if (signal.aborted) { requestTimedOut = true; outcome = "timeout"; break; }
       outcome = "transport_error";
     }
-    log.emit("hook_binding_outcome", { attempt, outcome });
-    await delay(options.retryMs ?? 250, undefined, { signal }).catch(() => undefined);
+    emitOutcome(attempt, outcome, false);
+    const retryDelayMs = Math.min(maxRetryMs, baseRetryMs * 2 ** Math.min(attempt - 1, 10));
+    await delay(retryDelayMs, undefined, { signal }).catch(() => undefined);
   }
   if (signal.aborted || Date.now() >= deadline) outcome = "timeout";
-  log.emit("hook_binding_outcome", { attempt, outcome });
+  if (outcome === "timeout" && !requestTimedOut) cause = undefined;
+  emitOutcome(attempt, outcome, true);
   return false;
 };
 

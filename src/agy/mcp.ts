@@ -351,7 +351,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "send_message",
-    "[safety: writable] Send a message to another GPTQueue inbox. Pass session_id from gptqueue-agy-attach.",
+    "[safety: writable] Send a message to another GPTQueue inbox. Pass session_id from the conversation hook.",
     sendMessageSchema.shape,
     WRITABLE,
     async (params) =>
@@ -489,7 +489,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "claim_tasks",
-    "[safety: writable] Atomically claim a batch of pending messages for at-least-once processing, waking mail (tasks, owned replies) before quiet mail, FIFO within each. Pass session_id from gptqueue-agy-attach.",
+    "[safety: writable] Atomically claim a batch of pending messages for at-least-once processing, waking mail (tasks, owned replies) before quiet mail, FIFO within each. Pass session_id from the conversation hook.",
     claimTasksSchema.shape,
     WRITABLE,
     async (params) =>
@@ -511,7 +511,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "acknowledge_tasks",
-    "[safety: writable] Acknowledge a previously claimed batch by claim_id. Pass session_id from gptqueue-agy-attach.",
+    "[safety: writable] Acknowledge a previously claimed batch by claim_id. Pass session_id from the conversation hook.",
     acknowledgeTasksSchema.shape,
     WRITABLE,
     async (params) =>
@@ -532,7 +532,7 @@ export const registerAgyMcpTools = (
     "acknowledge_messages",
     {
       description:
-        "[safety: writable] Selectively acknowledge individual message_ids within a held claim_id. Pass session_id from gptqueue-agy-attach.",
+        "[safety: writable] Selectively acknowledge individual message_ids within a held claim_id. Pass session_id from the conversation hook.",
       inputSchema: acknowledgeMessagesSchema,
       annotations: WRITABLE,
     },
@@ -552,7 +552,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "renew_claim",
-    "[safety: writable] Extend an active claim_id lease by ttl_seconds. Pass session_id from gptqueue-agy-attach.",
+    "[safety: writable] Extend an active claim_id lease by ttl_seconds. Pass session_id from the conversation hook.",
     renewClaimSchema.shape,
     IDEMPOTENT_WRITE,
     async (params) =>
@@ -630,7 +630,7 @@ export const registerAgyMcpTools = (
 };
 
 export const AGY_MCP_INSTRUCTIONS =
-  `${GPTQUEUE_INSTRUCTIONS} Under Antigravity CLI (agy), run gptqueue-agy-attach once per conversation and pass the returned session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
+  `${GPTQUEUE_INSTRUCTIONS}\n\nLifecycle hooks normally register interactive conversations automatically. If no session_id is supplied and automatic attachment is disabled or unavailable, run gptqueue-agy-attach in the conversation shell or use register_agent for a standalone client. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
 
 export const startAgyStdioServer = async (
   rawEnv: NodeJS.ProcessEnv = process.env,

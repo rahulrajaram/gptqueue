@@ -202,3 +202,101 @@ describe("OpenCode V2 backend enrollment", () => {
     } finally { await dispose(); await sender.unregister(); await sender.shutdown(); await redis.quit(); }
   });
 });
+
+it.each([false, true])("promotes a tools-only session after creation, transient lookup failure=%s", async (failOnce) => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let announce!: () => void;
+  const creation = new Promise<void>(resolve => { announce = resolve; });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    await creation;
+    yield { type: "session.created", data: { sessionID: id } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    const before = await host.call("gptqueue_get_runtime_status", id);
+    expect(before.activation_ready).toBe(false);
+    if (failOnce) vi.mocked(host.ctx.session.get).mockRejectedValueOnce(new Error("temporary failure"));
+    const sender = new RedisClient(null, testRedisUrl());
+    try {
+      await sender.register("both", `test-ocwake-${randomUUID()}`);
+      announce();
+      await sender.sendMessage({ id: randomUUID(), from: sender.agentName!, to: before.agent,
+        type: "task", timestamp: new Date().toISOString(), payload: { content: "wake without a tool call" } });
+      await vi.waitFor(() => expect(host.ctx.session.prompt).toHaveBeenCalled(), { timeout: 5000 });
+    } finally { await sender.unregister(); await sender.shutdown(); }
+  } finally { announce(); await dispose(); }
+});
+
+it.each([false, true])("leaves a definitively rejected session unenrolled after initial validation=%s", async validated => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let complete!: () => void;
+  const handled = new Promise<void>(resolve => { complete = resolve; });
+  if (validated) vi.mocked(host.ctx.session.get).mockResolvedValueOnce({ id, location: host.ctx.location });
+  vi.mocked(host.ctx.session.get).mockRejectedValueOnce({ status: 404 });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    yield { type: "session.created", data: { sessionID: id } };
+    complete();
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    await handled;
+    expect((await host.call("gptqueue_get_runtime_status", id)).activation_ready).toBe(false);
+  } finally { await dispose(); }
+});
+
+it("does not retry a creation lookup after plugin disposal", async () => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let started!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  host.ctx.event.subscribe = async function* () {
+    yield { type: "session.created", data: { sessionID: id } };
+  };
+  vi.mocked(host.ctx.session.get).mockImplementationOnce(async (_, options) => {
+    started();
+    return new Promise<never>((_, reject) => {
+      options!.signal!.addEventListener("abort", () => reject(new Error("disposed")), { once: true });
+    });
+  });
+  const dispose = await setupOpenCodeV2(host.ctx);
+  await pending;
+  await dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(host.ctx.session.get).toHaveBeenCalledTimes(1);
+});
+
+it("recovers a verified new session on the next execution event after lookup retries expire", async () => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let resume!: () => void;
+  const restored = new Promise<void>(resolve => { resume = resolve; });
+  let created!: () => void;
+  const processed = new Promise<void>(resolve => { created = resolve; });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    yield { type: "session.created", data: { sessionID: id } };
+    created();
+    await restored;
+    yield { type: "session.execution.succeeded", data: { sessionID: id } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const get = vi.mocked(host.ctx.session.get);
+  get.mockRejectedValue(new Error("temporary outage"));
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const redis = new Redis(testRedisUrl());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    await processed;
+    await vi.advanceTimersByTimeAsync(32_000);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("failed after 5 attempts"));
+    vi.useRealTimers();
+    get.mockResolvedValue({ id, location: host.ctx.location });
+    resume();
+    const key = SESSION_KEYS.runtimeBinding(`gptqueue-opencode-${id}`);
+    await vi.waitFor(async () => expect(await redis.get(key)).not.toBeNull(), { timeout: 4000 });
+  } finally { vi.useRealTimers(); resume(); await dispose(); log.mockRestore(); await redis.quit(); }
+});

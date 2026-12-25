@@ -13,7 +13,7 @@
  * probe-to-bind window is a narrow race, not a guarantee). Every child is
  * killed in a finally; nothing is left listening.
  */
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
@@ -108,7 +108,7 @@ function thinEnv(daemonUrl: URL, extra: Record<string, string> = {}): Record<str
   const env: Record<string, string | undefined> = { ...process.env, [DAEMON_URL_ENV]: daemonUrl.toString(), ...extra };
   for (const name of REDIS_ENDPOINT_ENV) delete env[name];
   // The vitest config strips these for workers; keep them stripped for children too.
-  delete env.GPTQUEUE_WORKER;
+  if (extra.GPTQUEUE_WORKER === undefined) delete env.GPTQUEUE_WORKER;
   delete env.CLAUDE_CODE_ENTRYPOINT;
   return env as Record<string, string>;
 }
@@ -210,6 +210,8 @@ describe("daemon mode: startup registration name follows direct mode's rule (pur
 });
 
 describe("daemon mode: tool catalog equivalence", () => {
+  // A cold TypeScript build belongs to setup, outside the catalog assertion deadline.
+  beforeAll(ensureBuilt, 120_000);
   it("the proxy advertises exactly the daemon's catalog, which is the shared TOOL_CATALOG", async () => {
     const d = await startDaemon();
     const direct = new Client({ name: "direct", version: "0" });
@@ -948,6 +950,16 @@ describe("daemon mode: daemon restart recovery (F2)", () => {
 });
 
 describe("daemon mode: shared instructions parity (initialize result)", () => {
+  it("does not inherit a daemon process's Claude directory", async () => {
+    const d = await startDaemon({ GPTQ_CLAUDE_SESSION_RECORD: "1" });
+    const thin = await thinClient(d.url, { GPTQUEUE_WORKER: "1", GPTQ_CLAUDE_SESSION_RECORD: "1", GPTQ_AGENT_NAME: "" });
+    try {
+      const name = "dm-worker-discovery";
+      await thin.client.callTool({ name: "register_agent", arguments: { name, role: "both", description: "worker" } });
+      expect(await agent(thin.client, name)).toMatchObject({ client: null, working_directory: null });
+    } finally { await thin.client.close(); }
+  });
+
   it("advertises the same GPTQUEUE_INSTRUCTIONS on the proxy, the daemon and direct stdio", async () => {
     // Instructions travel in the initialize result, not as a tool, so parity is
     // observable through getInstructions() on each surface.
@@ -971,6 +983,15 @@ describe("daemon mode: shared instructions parity (initialize result)", () => {
     thinPids.add(transport.pid as number);
     const stdioInstructions = stdio.getInstructions();
     await stdio.close();
+
+    const named = new Client({ name: "named-direct", version: "0" });
+    await named.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/mcp-server/index.js", "named-direct"],
+      cwd: ROOT, env: { ...env, GPTQUEUE_WORKER: "1", GPTQ_CLAUDE_SESSION_RECORD: "1" }, stderr: "pipe" }));
+    try {
+      expect(await agent(named, "named-direct")).toMatchObject({ client: "claude", working_directory: ROOT.replace(/\/$/u, "") });
+      expect(named.getInstructions()).toContain(GPTQUEUE_INSTRUCTIONS);
+      expect(named.getInstructions()).toContain("registers automatically");
+    } finally { await named.close(); }
 
     expect(proxyInstructions, "the proxy advertises instructions at all").toBeTruthy();
     expect(proxyInstructions).toBe(GPTQUEUE_INSTRUCTIONS);
@@ -1121,11 +1142,22 @@ describe("ID-5 runtime_identity: daemon-mode Claude and HTTP clients can prove c
     const claudeThin = (d: Daemon, name: string, claudeSessionId: string) =>
       thinClient(d.url, { GPTQ_AGENT_NAME: name, GPTQ_CLAUDE_SESSION_RECORD: "1", CLAUDE_SESSION_ID: claudeSessionId, GPTQ_CLAUDE_RUNTIME_DIR: runtimeDir });
 
+    it("preserves Claude discovery even when continuity validation drops the session ID", async () => {
+      const d = await startDaemon();
+      const name = "dm-invalid-continuity";
+      const thin = await claudeThin(d, name, "x".repeat(4097));
+      try {
+        expect(events(thin.stderr()).some(e => e.event === "runtime_identity_dropped")).toBe(true);
+        expect(await agent(thin.client, name)).toMatchObject({ client: "claude", working_directory: process.cwd() });
+      } finally { await thin.client.close(); }
+    });
+
     /** Claude registers `name` through the daemon, receives a task, then its MCP server restarts. */
     const restartedClaude = async (beforeSessionId: string, afterSessionId: string) => {
       const d = await startDaemon();
       const name = `dm-claude-${Math.random().toString(36).slice(2, 10)}`;
       const before = await claudeThin(d, name, beforeSessionId);
+      expect(await agent(before.client, name)).toMatchObject({ client: "claude", working_directory: process.cwd() });
       expect(events(before.stderr()).find((e) => e.event === "startup_registered")?.name).toBe(name);
       const { requester, name: requesterName, taskId } = await requestFrom(d, name);
       await before.client.close(); // graceful: the daemon frees the name at once

@@ -114,6 +114,7 @@ export const GPTQUEUE_USAGE = [
   "usage: gptqueue <command> [options]",
   "",
   "commands:",
+  "  export-atif            export one GPTQueue session as a redacted ATIF trajectory",
   "  retire-thread          retire one idle Codex daemon thread",
   "  inspect-codex-sidecar  map an unbound sidecar PID and mailbox to its loaded thread",
 ].join("\n");

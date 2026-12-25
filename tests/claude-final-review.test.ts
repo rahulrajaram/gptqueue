@@ -11,9 +11,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { Redis } from "ioredis";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { InboxEvents } from "../src/core/inbox-events.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
-import { SESSION_KEYS } from "../src/core/keys.js";
+import { TaskClaimStore } from "../src/core/task-claim-store.js";
+import { CLAIM_KEYS, DLQ_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { GptQueueError } from "../src/mcp-server/errors.js";
 import { findSessionRecord, publishSessionRecord, readProcess, unsafeRuntimeDir, watcherPidPath, watcherRunning, writeWatcherPid } from "../src/claude/session-record.js";
 import { confirmLegacyLiveness, type Identity } from "../src/claude/inbox-probe.js";
@@ -357,3 +359,81 @@ describe("BC-F6: the emitted watcher command uses the invoked (stable) bin path"
   });
 });
 
+
+it("auto-watch rearms for new actionable mail without repeating a wake", async () => {
+  const redis = new Redis(REDIS_URL);
+  const agent = "auto-" + randomUUID();
+  const send = (type: string) => redis.rpush(SESSION_KEYS.queue(agent),
+    JSON.stringify({ id: randomUUID(), to: agent, type, payload: { content: "fixture" } }));
+  const watch = () => watchInbox(REDIS_URL, agent, { automaticSession: agent,
+    timeoutSec: 0.2, blockMs: 50, giveUpAfterMs: 250, retryMs: 20 });
+  try {
+    await send("status");
+    expect((await watch()).kind).toBe("timeout");
+    await send("task");
+    const outcomes = await Promise.all([watch(), watch()]);
+    expect(outcomes.map(x => x.kind).sort()).toEqual(["mail", "timeout"]);
+    await send("task");
+    expect((await watch()).kind).toBe("mail");
+    expect(await redis.llen(SESSION_KEYS.queue(agent))).toBe(3);
+    await redis.rpop(SESSION_KEYS.queue(agent));
+    expect((await watch()).kind).toBe("timeout");
+    const id = JSON.parse((await redis.lindex(SESSION_KEYS.queue(agent), -1))!).id;
+    await redis.incr(CLAIM_KEYS.recoverCount(agent, id));
+    expect((await watch()).kind).toBe("mail");
+    const store = new TaskClaimStore(redis);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const raw = await redis.rpop(SESSION_KEYS.queue(agent));
+      await redis.rpush(DLQ_KEYS.list(agent), raw!);
+      expect(await store.requeue({ actor_id: agent, message_id: id })).toMatchObject({ ok: true });
+      expect((await watch()).kind).toBe("mail");
+      expect((await watch()).kind).toBe("timeout");
+    }
+    for (const claim of ["first", "second"]) {
+      await redis.zadd(CLAIM_KEYS.index(agent), 1, claim);
+      expect((await watch()).kind).toBe("mail");
+      expect((await watch()).kind).toBe("timeout");
+      await redis.zrem(CLAIM_KEYS.index(agent), claim);
+    }
+  } finally { redis.disconnect(); }
+});
+
+it("does not signal actionable mail on invalid automatic watcher configuration", async () => {
+  const result = await run(join(BIN, "gptqueue-claude-hook"), ["auto-watch"],
+    JSON.stringify({ session_id: randomUUID() }), { GPTQUEUE_WORKER: "0", REDIS_URL: "bogus" });
+  expect(result.code).toBe(0);
+  expect(result.stdout).toBe("");
+});
+
+it("does not announce mail claimed between the wake snapshot and marker commit", async () => {
+  const redis = new Redis(REDIS_URL);
+  const agent = "auto-" + randomUUID();
+  const queue = SESSION_KEYS.queue(agent);
+  const pending = InboxEvents.prototype.pending;
+  const snapshot = vi.spyOn(InboxEvents.prototype, "pending").mockImplementationOnce(async function (this: InboxEvents, name) {
+    const items = await pending.call(this, name);
+    await redis.lpop(queue);
+    return items;
+  });
+  try {
+    await redis.rpush(queue, JSON.stringify({ id: randomUUID(), to: agent, type: "task", payload: { content: "sample" } }));
+    const outcome = await watchInbox(REDIS_URL, agent, { automaticSession: agent, timeoutSec: 0.3,
+      blockMs: 50, giveUpAfterMs: 250, retryMs: 20 });
+    expect(snapshot).toHaveBeenCalledOnce();
+    expect(outcome.kind).toBe("timeout");
+  } finally { snapshot.mockRestore(); await redis.quit(); }
+});
+
+it("reports a committed automatic wake without relying on another Redis command", async () => {
+  const redis = new Redis(REDIS_URL);
+  const agent = "auto-" + randomUUID();
+  const queue = SESSION_KEYS.queue(agent);
+  const unwatch = vi.spyOn(Redis.prototype, "unwatch").mockRejectedValue(new Error("connection lost after EXEC"));
+  try {
+    await redis.rpush(queue, JSON.stringify({ id: randomUUID(), to: agent, type: "task", payload: { content: "sample" } }));
+    const outcome = await watchInbox(REDIS_URL, agent, { automaticSession: agent, timeoutSec: 0.3,
+      blockMs: 50, giveUpAfterMs: 120, retryMs: 20 });
+    expect(outcome.kind).toBe("mail");
+    expect(unwatch).not.toHaveBeenCalled();
+  } finally { unwatch.mockRestore(); await redis.del(queue); await redis.quit(); }
+});

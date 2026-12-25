@@ -38,6 +38,7 @@ local function purge_actor_claims(claims, index, dlq, events, trace, actor)
   local function track(payload)
     local ok, msg = pcall(cjson.decode, payload)
     if ok and type(msg) == 'table' and type(msg.id) == 'string' and #msg.id > 0 then
+      counters['gptq:requeue-generation:' .. actor .. ':' .. msg.id] = true
       counters['gptq:rc:' .. actor .. ':' .. msg.id] = true
     end
   end
@@ -63,6 +64,14 @@ local function purge_actor_claims(claims, index, dlq, events, trace, actor)
   if holds(dlq, 'list') then
     for _, payload in ipairs(redis.call('LRANGE', dlq, 0, -1)) do track(payload) end
   end
+  -- Requeued messages can already have been acknowledged at retirement.
+  local generations = 'gptq:requeue-index:' .. actor
+  if holds(generations, 'zset') then
+    for _, id in ipairs(redis.call('ZRANGE', generations, 0, -1)) do
+      counters['gptq:requeue-generation:' .. actor .. ':' .. id] = true
+    end
+  end
+  redis.call('DEL', generations)
   for key in pairs(counters) do redis.call('DEL', key) end
   redis.call('DEL', index, dlq, events, trace, 'gptq:dlq-dropped:' .. actor,
     'gptq:dlq-notice-pending:' .. actor, 'gptq:dlq-notice-overflow:' .. actor,

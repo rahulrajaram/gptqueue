@@ -53,7 +53,7 @@ describe("registered agent discovery metadata", () => {
     // Bounded discovery extends the structured result with paging fields; the text stays the agent array.
     expect(response.structuredContent).toMatchObject({ status: "ok", agents: listed, total: expect.any(Number), truncated: expect.any(Boolean) });
     const agent = listed.find((entry: any) => entry.name === shell.agentName);
-    expect(agent.label).toBe(`Readable Workspace Ω · codex · ${agent.uuid.slice(0, 8)}`);
+    expect(agent.label).toMatch(/^readable-workspace-codex-[0-9a-f]{8}$/u);
     expect(agent.uuid).toBe(shell.agentName.slice(-36));
     expect(agent.uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
     expect(agent.working_directory).toBe("/tmp/Readable Workspace Ω");
@@ -107,7 +107,7 @@ describe("registered agent discovery metadata", () => {
 
   it("uses root as the readable directory label", () => {
     const identity = shellIdentity("pi", "/");
-    expect(identity.label).toMatch(/^\/ · pi · [0-9a-f]{8}$/u);
+    expect(identity.label).toMatch(/^root-pi-[0-9a-f]{8}$/u);
     expect(identity.working_directory).toBe("/");
   });
 });
@@ -140,4 +140,14 @@ describe("additive discovery tools", () => {
     expect(JSON.stringify(inspected)).not.toContain("private fixture content");
     expect(await redis.lrange(SESSION_KEYS.queue(shell.agentName), 0, -1)).toEqual([raw]);
   });
+});
+
+it("uses stable discovery labels on every interactive adapter", async () => {
+  const { interactiveMetadata, discoveryClients } = await import("../src/core/agent-discovery.js");
+  for (const client of discoveryClients) {
+    const label = (name: string) => interactiveMetadata(client, "/workspace/Example Repo", name).label;
+    expect(label("mailbox")).toMatch(new RegExp(`^example-repo-${client}-[0-9a-f]{8}$`));
+    expect(label("mailbox")).toBe(label("mailbox"));
+    expect(label("another")).not.toBe(label("mailbox"));
+  }
 });

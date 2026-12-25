@@ -1,3 +1,4 @@
+import { interactiveMetadata } from "../core/agent-discovery.js";
 /**
  * Detached behind-the-scenes GPTQueue wake sentinel for one Antigravity CLI
  * (`agy`) conversation.
@@ -61,6 +62,8 @@ export type SentinelConfig = Readonly<{
   shared: boolean;
   redisUrl: string;
   livenessIntervalMs?: number;
+  lsCheckIntervalMs?: number;
+  idleExitMs?: number;
   maxConsecutiveFailures?: number;
   initialSettleMs?: number;
   agyBin?: string;
@@ -222,11 +225,16 @@ export const startAgySentinel = async (
   onReady?: (handshake: Extract<SentinelHandshake, { ok: true }>) => void,
 ): Promise<SentinelHandle> => {
   const { config, csrfToken } = payload;
-  const validatedLs = validateLoopbackAddress(config.lsAddress);
+  const registrationOnly = config.lsAddress === "" && csrfToken === "" &&
+    config.lsPid !== null && config.lsStart !== null &&
+    (deps.alive ?? processAlive)(config.lsPid, config.lsStart);
+  const validatedLs = registrationOnly
+    ? { ok: true as const, value: "" }
+    : validateLoopbackAddress(config.lsAddress);
   if (!validatedLs.ok) {
     throw Object.assign(new Error(validatedLs.error), { code: "INVALID_LS_ADDRESS" });
   }
-  if (!csrfToken) {
+  if (!csrfToken && !registrationOnly) {
     throw Object.assign(new Error("Missing ANTIGRAVITY_CSRF_TOKEN"), { code: "MISSING_CSRF_TOKEN" });
   }
 
@@ -261,7 +269,7 @@ export const startAgySentinel = async (
         "both",
         fallback,
         `agy interactive session in ${config.cwd}`,
-        undefined,
+        interactiveMetadata("agy", config.cwd, fallback),
         { shared: false, provisional: false },
       );
       mailbox = reg.name;
@@ -273,7 +281,7 @@ export const startAgySentinel = async (
           "both",
           config.requestedMailbox,
           `agy interactive session in ${config.cwd}`,
-          undefined,
+          interactiveMetadata("agy", config.cwd, config.requestedMailbox),
           { shared: config.shared, provisional: false },
         );
         mailbox = reg.name;
@@ -290,7 +298,7 @@ export const startAgySentinel = async (
           "both",
           fallback,
           `agy interactive session in ${config.cwd}`,
-          undefined,
+          interactiveMetadata("agy", config.cwd, fallback),
           { shared: false, provisional: false },
         );
         mailbox = reg.name;
@@ -360,6 +368,9 @@ export const startAgySentinel = async (
     return true;
   };
 
+  const hasWork = (s: AgyInboxSnapshot) => s.unclaimed > 0 || s.claimed_by_session > 0 ||
+    s.claimed_by_others > 0 || s.expired_by_others > 0 || s.expiring_claim_key !== null;
+
   const evaluateOnce = async (): Promise<void> => {
     if (shuttingDown || evaluating) return;
     evaluating = true;
@@ -368,13 +379,20 @@ export const startAgySentinel = async (
         await shutdown();
         return;
       }
+      if (registrationOnly) return;
       const probed = await probeAgyInbox(client.adapterConnection, mailbox, sessionId);
       if (!probed.ok) return;
 
       const journal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
       // Fast pre-check before hitting LS HTTP if nothing new is actionable:
+      const hasPending = hasWork(probed.snapshot);
+      if (hasPending) {
+        lastActivityMs = Date.now();
+      }
       const precheck = decideSentinelWake(probed.snapshot, journal, "RUN_STATE_IDLE");
-      if (precheck.kind !== "wake") return;
+      const checkIdleExit = idleExitMs > 0 && (config.lsPid === null || config.lsStart === null) &&
+        !hasPending && Date.now() - lastActivityMs >= idleExitMs;
+      if (precheck.kind !== "wake" && !checkIdleExit) return;
 
       const lsOutcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
@@ -392,6 +410,13 @@ export const startAgySentinel = async (
       // Re-read journal & snapshot right at idle boundary to coordinate with Stop hook (REQ-12, REQ-17).
       const freshProbed = await probeAgyInbox(client.adapterConnection, mailbox, sessionId);
       if (!freshProbed.ok) return;
+      if (checkIdleExit) {
+        if (liveness.runState === "RUN_STATE_IDLE" && !hasWork(freshProbed.snapshot)) {
+          await shutdown();
+          return;
+        }
+        lastActivityMs = Date.now();
+      }
       const freshJournal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
       const decision = decideSentinelWake(freshProbed.snapshot, freshJournal, liveness.runState);
       if (decision.kind !== "wake") return;
@@ -400,6 +425,7 @@ export const startAgySentinel = async (
       const persisted = writeDeliveryJournal(config.runtimeDir, decision.nextJournal);
       if (!persisted) return;
 
+      lastActivityMs = Date.now();
       const sent = await sendWake({
         agyBin,
         lsAddress: validatedLs.value,
@@ -419,6 +445,14 @@ export const startAgySentinel = async (
     }
   };
 
+  const lsCheckMs = Math.max(
+    pollMs,
+    config.lsCheckIntervalMs ?? (config.lsPid === null || config.lsStart === null ? 30_000 : pollMs),
+  );
+  const idleExitMs = config.idleExitMs !== undefined && config.idleExitMs > 0 ? config.idleExitMs : 0;
+  let lastActivityMs = Date.now();
+  let lastLsCheckMs = 0;
+
   const livenessTimer = setInterval(() => {
     void (async () => {
       if (shuttingDown) return;
@@ -426,6 +460,11 @@ export const startAgySentinel = async (
         await shutdown();
         return;
       }
+      const now = Date.now();
+      if (registrationOnly || (lsCheckMs > pollMs && now - lastLsCheckMs < lsCheckMs)) {
+        return;
+      }
+      lastLsCheckMs = now;
       const outcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
       });

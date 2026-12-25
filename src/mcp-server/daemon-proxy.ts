@@ -46,7 +46,7 @@ import {
 } from "./identity-channel.js";
 import { stableToolError } from "./tool-result.js";
 import { runtimeIdentityArgument, type RuntimeIdentityArgument } from "../core/runtime-continuity.js";
-import { RUNTIME_IDENTITY_META_KEY, runtimeIdentitySchema } from "./tools/register-agent.js";
+import { CLAUDE_DIRECTORY_META_KEY, RUNTIME_IDENTITY_META_KEY, runtimeIdentitySchema } from "./tools/register-agent.js";
 
 export { daemonModeFromEnv, resolveDaemonUrl, DAEMON_URL_ENV } from "./daemon-mode.js";
 
@@ -428,8 +428,10 @@ export function registerProxiedTools(server: McpServer, forward: ToolForwarder):
  * model-supplied `runtime_identity`. Undefined for every other tool and when
  * this client knows no runtime.
  */
-export function runtimeIdentityMeta(name: string, runtime: RuntimeIdentityArgument | null): Record<string, unknown> | undefined {
-  return name === "register_agent" && runtime ? { [RUNTIME_IDENTITY_META_KEY]: runtime } : undefined;
+export function runtimeIdentityMeta(name: string, runtime: RuntimeIdentityArgument | null, claudeDirectory?: string): Record<string, unknown> | undefined {
+  if (name !== "register_agent") return undefined;
+  if (runtime) return { [RUNTIME_IDENTITY_META_KEY]: runtime };
+  return claudeDirectory ? { [CLAUDE_DIRECTORY_META_KEY]: claudeDirectory } : undefined;
 }
 
 /**
@@ -497,7 +499,7 @@ export function createDaemonRegistrar(
   const shared = env.GPTQ_AGENT_SHARED === "1";
   return {
     async register(role: string, name: string): Promise<{ name: string; session_id: string }> {
-      const _meta = runtimeIdentityMeta("register_agent", runtime);
+      const _meta = runtimeIdentityMeta("register_agent", runtime, env.GPTQ_CLAUDE_SESSION_RECORD === "1" ? process.cwd() : undefined);
       const result = (await client.callTool(
         { name: "register_agent", arguments: { name, role, description: "", ...(shared ? { shared: true } : {}) }, ...(_meta ? { _meta } : {}) },
         undefined,
@@ -745,7 +747,7 @@ export async function startStdioServerInDaemonMode(
     // exceptions, and pass through unchanged so the agent sees exactly what
     // direct mode returns.
     const signal = chainSignals(callerSignal, shutdownController.signal);
-    const _meta = runtimeIdentityMeta(name, runtime);
+    const _meta = runtimeIdentityMeta(name, runtime, !workerSession && env.GPTQ_CLAUDE_SESSION_RECORD === "1" ? process.cwd() : undefined);
     // The daemon owns channel_declared logging; forward the original args
     // unchanged so that it remains the single emitter.
     try {

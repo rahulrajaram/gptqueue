@@ -37,7 +37,8 @@ import { Redis } from "ioredis";
 import { rmSync } from "node:fs";
 import { CLAIM_KEYS, SESSION_KEYS } from "../core/keys.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
-import { wakeScan } from "../core/inbox-events.js";
+import { createHash } from "node:crypto";
+import { InboxEvents, wakeScan } from "../core/inbox-events.js";
 import { formatListing, LIST_LIMIT, listInbox } from "./inbox-list.js";
 import { confirmLegacyLiveness, isConfirmed, probeClient, probeInbox, recordWaitMs, resolveIdentity, waitForIdentity, type Identity } from "./inbox-probe.js";
 import { resolveAgentName } from "./agent-name.js";
@@ -134,8 +135,47 @@ export type WatchOutcome =
   | Readonly<{ kind: "timeout" }>
   | Readonly<{ kind: "unavailable"; message: string }>;
 
-/** Wait for unclaimed mail. Non-consuming: only XREVRANGE, LLEN and XREAD. */
-export const watchInbox = async (url: string, agent: string, opts: Readonly<{ timeoutSec: number; blockMs: number; wakesOnly?: boolean; signal?: AbortSignal; giveUpAfterMs: number | null; retryMs: number; ownerAlive?: () => boolean; launcherAttached?: () => boolean }>): Promise<WatchOutcome> => {
+// Mark every actionable item in one transaction so concurrent lifecycle
+// watchers cannot split a batch. A recovered message has a new generation,
+// and each expired claim has its own ID even when the count is unchanged.
+const markAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
+  // This connection belongs to one watcher. If another process consumes or
+  // recovers work during the snapshot, EXEC aborts and the watcher rescans.
+  await redis.watch(SESSION_KEYS.queue(agent), CLAIM_KEYS.index(agent));
+  try {
+    return await commitAutomaticWake(redis, agent, session);
+  } catch (error) {
+    await redis.unwatch().catch(() => undefined);
+    throw error;
+  }
+};
+
+const commitAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
+  const messages = await new InboxEvents(redis).pending(agent);
+  const generations = messages.length ? await redis.mget(...messages.flatMap(({ id }) => [
+    CLAIM_KEYS.recoverCount(agent, id), CLAIM_KEYS.requeueGeneration(agent, id),
+  ])) : [];
+  const claims = await redis.eval(`
+    local t = redis.call('TIME')
+    local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+    return redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', '(' .. now, 'WITHSCORES')
+  `, 1, CLAIM_KEYS.index(agent)) as string[];
+  const items = messages.map(({ id }, i) => ["mail", id, generations[2 * i] ?? "0", generations[2 * i + 1] ?? ""]);
+  for (let i = 0; i < claims.length; i += 2) items.push(["claim", claims[i]!, claims[i + 1]!]);
+  // EXEC clears WATCH even on contention. Never issue a fallible cleanup
+  // command between committing the markers and reporting the wake.
+  if (!items.length) { await redis.unwatch(); return false; }
+  const batch = redis.multi();
+  for (const item of items) {
+    const key = createHash("sha256").update(JSON.stringify([session, agent, ...item])).digest("hex");
+    batch.set(SESSION_KEYS.claudeWake(key), "1", "EX", 86400, "NX");
+  }
+  const results = await batch.exec();
+  return results?.some(([, result]) => result === "OK") ?? false;
+};
+
+/** Wait for actionable mail without consuming it. */
+export const watchInbox = async (url: string, agent: string, opts: Readonly<{ automaticSession?: string; timeoutSec: number; blockMs: number; wakesOnly?: boolean; signal?: AbortSignal; giveUpAfterMs: number | null; retryMs: number; ownerAlive?: () => boolean; launcherAttached?: () => boolean }>): Promise<WatchOutcome> => {
   const deadline = opts.timeoutSec > 0 ? Date.now() + opts.timeoutSec * 1000 : Infinity;
   const redis = new Redis(url, { maxRetriesPerRequest: 1, connectTimeout: 2000, retryStrategy: (n) => Math.min(n * 200, 1000) });
   redis.on("error", () => undefined);
@@ -158,14 +198,18 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ ti
         // (COR-F3): nothing else recovers a replaced session's expired claims
         // while this session is idle, so ignoring them would strand the task.
         if (pending > 0 || expired > 0) {
-          if (!opts.wakesOnly) return { kind: "mail", pending, expired, wakeEligible: pending };
+          if (!opts.wakesOnly && !opts.automaticSession) return { kind: "mail", pending, expired, wakeEligible: pending };
           // Report the true wake-eligible count even when an expired claim
           // triggered the wake (COR-F3): run wakeScan first instead of
           // reporting wakeEligible=pending, which would mark status mail as
           // wake-eligible. The expired claim still wakes: if only expired
           // claims exist (wakeEligible 0), we still return mail.
           const scan = await wakeScan(redis, agent);
-          if (scan.wakeEligible > 0 || expired > 0) return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+          if (scan.wakeEligible > 0 || expired > 0) {
+            if (!opts.automaticSession || await markAutomaticWake(redis, agent, opts.automaticSession)) {
+              return { kind: "mail", pending: scan.unclaimed, expired, wakeEligible: scan.wakeEligible };
+            }
+          }
         }
         const remaining = deadline - Date.now();
         if (remaining <= 0) return { kind: "timeout" };
@@ -186,12 +230,12 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ ti
 const ORPHANED_MESSAGE = "launched outside the session's background-task mechanism (& or disown); re-arm with run_in_background";
 const orphanedLine = (agent: string | null): string => `${JSON.stringify({ agent, error: "watcher_orphaned", message: ORPHANED_MESSAGE })}\n`;
 
-export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<number> => {
+export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = process.env, automatic = false): Promise<number> => {
   const args = parsePeekArgs(argv);
   if (args === "help") { process.stdout.write(USAGE); return 0; }
-  if (typeof args === "string") { process.stderr.write(`${args}\n`); return 2; }
+  if (typeof args === "string") { process.stderr.write(`${args}\n`); return automatic ? 1 : 2; }
   const resolvedUrl = checkResolvedRedisUrl(undefined, env, "redis://127.0.0.1:6379/0");
-  if (!resolvedUrl.ok) { process.stderr.write(`${resolvedUrl.reason}\n`); return 2; }
+  if (!resolvedUrl.ok) { process.stderr.write(`${resolvedUrl.reason}\n`); return automatic ? 1 : 2; }
   const url = resolvedUrl.url;
   // A session watcher records its launcher before anything slow (the record
   // wait can take 40 s): the launching shell of `cmd &` may exit at any moment.
@@ -259,9 +303,13 @@ export const runPeek = async (argv: readonly string[], env: NodeJS.ProcessEnv = 
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
   try {
-    const outcome = await watchInbox(url, identity.agent, { timeoutSec: args.timeoutSec, blockMs: args.blockMs, ...(args.wakesOnly ? { wakesOnly: true } : {}), signal: controller.signal, ...outagePolicy({ name: explicitName, intervalSec: args.intervalSec }), ...(owner ? { ownerAlive: () => processAlive(owner.pid, owner.start) } : {}), ...(launcher !== null ? { launcherAttached: () => launcherIsParent(process.pid, launcher) } : {}) });
+    const outcome = await watchInbox(url, identity.agent, { automaticSession: automatic && args.session ? args.session : undefined, timeoutSec: args.timeoutSec, blockMs: args.blockMs, ...(args.wakesOnly ? { wakesOnly: true } : {}), signal: controller.signal, ...outagePolicy({ name: explicitName, intervalSec: args.intervalSec }), ...(owner ? { ownerAlive: () => processAlive(owner.pid, owner.start) } : {}), ...(launcher !== null ? { launcherAttached: () => launcherIsParent(process.pid, launcher) } : {}) });
     switch (outcome.kind) {
-      case "mail": process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: outcome.pending, ...(outcome.wakeEligible !== outcome.pending ? { wake_eligible: outcome.wakeEligible } : {}), ...(outcome.expired > 0 ? { expired_claims: outcome.expired } : {}), at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") })}\n`); return 0;
+      case "mail": if (automatic) {
+        process.stderr.write("GPTQueue inbox has new work. Use claim_tasks and acknowledge handled messages.\n");
+        return 2;
+      }
+      process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: outcome.pending, ...(outcome.wakeEligible !== outcome.pending ? { wake_eligible: outcome.wakeEligible } : {}), ...(outcome.expired > 0 ? { expired_claims: outcome.expired } : {}), at: new Date().toISOString().replace(/\.\d{3}Z$/, "Z") })}\n`); return 0;
       case "orphaned": process.stdout.write(`${JSON.stringify({ agent: identity.agent, error: "claude_process_gone", message: `Claude process ${owner?.pid ?? "?"} that this watcher serves has exited` })}\n`); return 6;
       case "detached": process.stdout.write(orphanedLine(identity.agent)); return 7;
       case "timeout": process.stdout.write(`${JSON.stringify({ agent: identity.agent, pending: 0, timeout: true })}\n`); return 3;

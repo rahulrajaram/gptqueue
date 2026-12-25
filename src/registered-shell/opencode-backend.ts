@@ -1,3 +1,4 @@
+import { interactiveMetadata } from "../core/agent-discovery.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { validateIdentity as validateSessionIdentity } from "./opencode-sessions.js";
@@ -131,7 +132,7 @@ export const createOpenCodeBackend = async (
       "both",
       agentName,
       `OpenCode native session ${identity.sessionID}`,
-      { label: agentName, uuid: null, client: null, working_directory: identity.directory },
+      interactiveMetadata("opencode", identity.directory, agentName),
       // The name is derived from the native session id, so only processes on
       // this same OpenCode session share it (shared-name opt-in). A second process keeps
       // its tools and waits in standby; the runtime-binding lease still admits
@@ -152,6 +153,7 @@ export const createOpenCodeBackend = async (
     // (e.g. lease lost) must not close it, or every restarted dispatcher would
     // activate through a closed adapter while status reports ready.
     const dispatcherRuntime: RuntimeAdapter = Object.freeze({ ...createdRuntime, close: async () => undefined });
+    let unavailable = options.activationUnavailableReason;
     let runtimeTools: RuntimeTools;
     runtimeTools = {
       bind: async () => ({ status: "error", code: "runtime_binding_host_owned" }),
@@ -161,8 +163,8 @@ export const createOpenCodeBackend = async (
           status: "ok",
           agent: agentName,
           activation_ready: ready,
-          ...(options.activationUnavailableReason ? {
-            activation_state: "unsupported", activation_error_code: options.activationUnavailableReason,
+          ...(unavailable ? {
+            activation_state: "unsupported", activation_error_code: unavailable,
           } : ready ? {} : { activation_state: "standby", activation_error: activationError ?? "activation dispatcher is not running",
             ...(activationErrorCode ? { activation_error_code: activationErrorCode } : {}) }),
           runtime: createdRuntime.binding,
@@ -206,10 +208,20 @@ export const createOpenCodeBackend = async (
       retryTimer = setTimeout(() => { void superviseActivation(); }, retryMs);
       retryTimer.unref?.();
     };
-    if (!options.activationUnavailableReason) await superviseActivation();
+    if (!unavailable) await superviseActivation();
 
+    let promotion: Promise<void> | undefined;
     const boundClient = client;
     return Object.freeze({
+      // The first tool call can create this backend before session.created.
+      // Promote in place to preserve the mailbox and any outstanding claims.
+      enableActivation: async () => {
+        if (promotion) return promotion;
+        if (!unavailable || stopping.signal.aborted) return;
+        unavailable = undefined;
+        promotion = superviseActivation();
+        await promotion;
+      },
       callTool: (name: string, args: Readonly<Record<string, unknown>>, signal?: AbortSignal) =>
         boundClient.callTool({ name, arguments: { ...args } }, undefined, signal ? { signal } : undefined),
       close: () => {

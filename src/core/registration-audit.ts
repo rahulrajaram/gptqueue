@@ -28,7 +28,7 @@ export const REGISTRATIONS_MAX_EVENTS = 500;
 const SCAN_PAGE = 1_000;
 const SCAN_CAP = 4 * REGISTRATION_AUDIT_MAXLEN;
 
-export type AuditRuntime = "claude" | "codex" | "pi" | "generic" | "unknown";
+export type AuditRuntime = "agy" | "opencode" | "claude" | "codex" | "pi" | "generic" | "unknown";
 
 export type RegistrationAuditEvent = Readonly<{
   name: string;
@@ -51,6 +51,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  */
 export const auditRuntime = (client: string | null | undefined, env: NodeJS.ProcessEnv): AuditRuntime => {
   switch (client) {
+    case "agy": case "opencode": return client;
     case "codex": return "codex";
     case "pi": return "pi";
     case "claude": return "claude";

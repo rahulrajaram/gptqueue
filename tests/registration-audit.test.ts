@@ -77,7 +77,8 @@ describe("registration audit: pure parts", () => {
     expect(auditRuntime(null, { GPTQ_CLAUDE_SESSION_RECORD: "1" })).toBe("claude");
     expect(auditRuntime("codex", { GPTQ_CLAUDE_SESSION_RECORD: "1" })).toBe("codex");
     expect(auditRuntime("pi", {})).toBe("pi");
-    expect(auditRuntime("opencode", {})).toBe("unknown");
+    expect(auditRuntime("opencode", {})).toBe("opencode");
+    expect(auditRuntime("agy", {})).toBe("agy");
     const uuid = randomUUID();
     expect(auditClaudeSession("claude", { CLAUDE_SESSION_ID: uuid })).toBe(uuid);
     expect(auditClaudeSession("claude", { CLAUDE_SESSION_ID: "not-a-uuid" })).toBe("");
@@ -360,7 +361,7 @@ describe("registration audit against Redis", { timeout: 300_000 }, () => {
     }
   });
 
-  const adoptionSetup = async () => {
+  const adoptionSetup = async (runtime: "codex" | "agy" | "opencode" = "codex") => {
     const target = `audit-target-${randomUUID().slice(0, 8)}`;
     const source = `audit-source-${randomUUID().slice(0, 8)}`;
     const binding = { client: "codex" as const, runtime_id: randomUUID(), epoch: "one", working_directory: "/workspace/project" };
@@ -371,9 +372,17 @@ describe("registration audit against Redis", { timeout: 300_000 }, () => {
     await redis.set(key, mapping);
     const client = new RedisClient(null, REDIS_URL);
     clients.push(client);
-    await client.register("both", source, undefined, { label: "l", uuid: null, client: "codex", working_directory: "/workspace/project" });
+    await client.register("both", source, undefined, { label: "l", uuid: null, client: runtime, working_directory: "/workspace/project" });
     return { client, source, target, binding, key, mapping };
   };
+
+  it.each(["agy", "opencode"] as const)("preserves %s discovery metadata in the adoption audit", async runtime => {
+    const sinceMs = Date.now() - 1000;
+    const ok = await adoptionSetup(runtime);
+    await ok.client.adoptIdentity(ok.source, ok.target, ok.key, ok.mapping, ok.binding.runtime_id);
+    const report = await queryRegistrations(redis, { sinceMs, untilMs: Date.now() + 1000, name: ok.target });
+    expect(report.events).toMatchObject([{ runtime, via: "adoption" }]);
+  });
 
   it("F3: a runtime continuity adoption appends a tagged via=adoption event for the target; a refusal appends none", async () => {
     const since = Date.now() - 1_000;
@@ -498,4 +507,3 @@ describe("registration audit against Redis", { timeout: 300_000 }, () => {
     expect(Date.parse(afterTrim.complete_from!)).toBeGreaterThan(window.sinceMs);
   });
 });
-

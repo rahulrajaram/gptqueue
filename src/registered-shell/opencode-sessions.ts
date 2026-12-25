@@ -22,12 +22,14 @@ export type OpenCodeSessionBackend = Readonly<{
     args: Readonly<Record<string, unknown>>,
     signal?: AbortSignal,
   ) => Promise<unknown>;
+  enableActivation?: () => Promise<void>;
   close: () => Promise<void>;
 }>;
 
 export type OpenCodeSessionHandle = OpenCodeSessionIdentity &
   Readonly<{
     callTool: OpenCodeSessionBackend["callTool"];
+    enableActivation?: () => Promise<void>;
     close: () => Promise<void>;
   }>;
 
@@ -149,6 +151,9 @@ export class OpenCodeSessionOwner {
         let closeResult: Promise<void> | undefined;
         const handle: OpenCodeSessionHandle = Object.freeze({
           ...identity,
+          ...(backend.enableActivation ? { enableActivation: async () => {
+            if (!closing && !closed) await backend.enableActivation?.();
+          } } : {}),
           callTool: (name, args, signal) => {
             if (closing || closed) {
               return Promise.reject(

@@ -254,3 +254,67 @@ describe("OpenCode V2 setup", () => {
     } finally { await dispose(); }
   });
 });
+
+it.each([true, false])("auto-enrolls only fresh root sessions, child=%s", async (child) => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  const dispose = await setupOpenCodeV2({
+    ...host.ctx,
+    session: { ...host.ctx.session, get: async () => ({ ...exact, parentID: child ? "ses_parent" : undefined }) },
+    event: { async *subscribe({ signal }) {
+      yield { type: "session.created", data: { sessionID: exact.id } };
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    } },
+  });
+  try {
+    await vi.waitFor(() => expect(hooks["chat.message"]).toHaveBeenCalled());
+    const gate = vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.activationUnavailableReason;
+    if (typeof gate !== "function") throw new Error("missing wake gate");
+    expect(gate({ sessionID: exact.id, directory })).toBe(child ? "v2_wake_not_enabled" : undefined);
+    expect(gate({ sessionID: "ses_history", directory })).toBe("v2_wake_not_enabled");
+  } finally { await dispose(); }
+});
+
+it("enrolls a validated tool lookup that overtakes the creation lookup", async () => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  let finish!: (value: typeof exact) => void;
+  const pending = new Promise<typeof exact>(resolve => { finish = resolve; });
+  const get = vi.fn(async () => exact).mockReturnValueOnce(pending);
+  const dispose = await setupOpenCodeV2({
+    ...host.ctx, session: { ...host.ctx.session, get },
+    event: { async *subscribe({ signal }) {
+      yield { type: "session.created", data: { sessionID: exact.id } };
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    } },
+  });
+  try {
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(1));
+    await host.tools[0]!.execute({ value: "fixture" }, { sessionID: exact.id, signal: new AbortController().signal });
+    const gate = vi.mocked(createOpenCodePlugin).mock.calls[0]![1]!.activationUnavailableReason;
+    if (typeof gate !== "function") throw new Error("missing wake gate");
+    expect(gate({ sessionID: exact.id, directory })).toBeUndefined();
+  } finally { finish(exact); await dispose(); }
+});
+
+it("does not finish setup when the wake subscription ends during tool registration", async () => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    await expect(setupOpenCodeV2({
+      ...host.ctx,
+      event: { async *subscribe() { yield* []; } },
+      tool: { transform: async () => { await vi.waitFor(() => expect(hooks.dispose).toHaveBeenCalled()); } },
+    })).rejects.toThrow();
+    expect(host.ctx.session.hook).not.toHaveBeenCalled();
+    expect(hooks.dispose).toHaveBeenCalledOnce();
+  } finally { log.mockRestore(); }
+});
+
+it("warns when only automatic enrollment is requested on an unqualified host", async () => {
+  const host = fakeHost({ redisUrl, wakeNewSessions: true });
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    const dispose = await setupOpenCodeV2({ ...host.ctx, app: { version: "unqualified" } });
+    await dispose();
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("2.4.2"));
+  } finally { log.mockRestore(); }
+});

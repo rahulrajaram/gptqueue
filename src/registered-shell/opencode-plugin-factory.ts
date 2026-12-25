@@ -65,6 +65,8 @@ export interface OpenCodePluginOptions {
   readonly bootstrapLimit?: number;
   /** Exact native IDs to look up and bind, with deferred retry on transient failure. */
   readonly bootstrapSessionIds?: readonly string[];
+  readonly needsSessionValidation?: (sessionID: string) => boolean;
+  readonly onBindingAbandoned?: (sessionID: string, reason: "exhausted" | "rejected") => void;
   /** Base delay of the bounded retry for a session whose directory lookup failed transiently. */
   readonly deferredRetryMs?: number;
   /** Observes the load-time binding of pre-existing sessions (tests, diagnostics). */
@@ -369,7 +371,7 @@ export const createOpenCodePlugin = (
    */
   const sessionIdentity = async (sessionID: string, fallback: string): Promise<OpenCodeSessionIdentity | undefined> => {
     const owned = owner.directoryOf(sessionID);
-    if (owned) return { sessionID, directory: owned };
+    if (owned && !options.needsSessionValidation?.(sessionID)) return { sessionID, directory: owned };
     try {
       const native = nativeSessionIdentity(data(await input.client.session.get({
         path: { id: sessionID }, throwOnError: true, responseStyle: "data",
@@ -392,6 +394,7 @@ export const createOpenCodePlugin = (
     if (deferred.get(sessionID)) clearTimeout(deferred.get(sessionID)!.timer);
     if (disposed) { deferred.delete(sessionID); return; }
     if (attempts > deferredLimit) {
+      if (task === "bind") options.onBindingAbandoned?.(sessionID, "exhausted");
       deferred.delete(sessionID);
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} ${task === "close" ? "cleanup" : "left unbound: binding"} failed after ${deferredLimit} attempts; ${task === "close" ? "disposal retries cleanup" : "the next hook for it retries"}`);
       return;
@@ -426,6 +429,7 @@ export const createOpenCodePlugin = (
     catch (error) {
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} dropped: ${error instanceof Error ? error.message : String(error)}`);
       if (error instanceof OpenCodeSessionLookupError) {
+        options.onBindingAbandoned?.(sessionID, "rejected");
         const pending = deferred.get(sessionID);
         if (pending) clearTimeout(pending.timer);
         deferred.delete(sessionID);
@@ -434,7 +438,11 @@ export const createOpenCodePlugin = (
     }
     if (!identity) { scheduleDeferred(sessionID, fallback); return undefined; }
     let handle: OpenCodeSessionHandle;
-    try { handle = await owner.getOrCreate(identity); }
+    try {
+      handle = await owner.getOrCreate(identity);
+      const gate = options.activationUnavailableReason;
+      if (typeof gate === "function" && !gate(identity)) await handle.enableActivation?.();
+    }
     catch (error) {
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} binding failed: ${error instanceof Error ? error.message : String(error)}`);
       scheduleDeferred(sessionID, fallback);

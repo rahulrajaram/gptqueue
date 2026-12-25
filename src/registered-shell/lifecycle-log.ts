@@ -153,7 +153,10 @@ export const createHookLog = (
   };
   const ensureFile = (): Promise<FileHandle> => fileReady ??= (async () => {
     await mkdir(stateRoot, { recursive: true, mode: 0o700 });
-    await pruneExpiredHookLogs(stateRoot, client, now().getTime() - HOOK_LOG_RETENTION_MS);
+    const alreadyExists = (await stat(path).catch(() => null)) !== null;
+    if (!alreadyExists) {
+      await pruneExpiredHookLogs(stateRoot, client, now().getTime() - HOOK_LOG_RETENTION_MS);
+    }
     // One file per client/session/day: same-day invocations append. Never follow a symlink.
     return open(path, constants.O_APPEND | constants.O_CREAT | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
   })();
