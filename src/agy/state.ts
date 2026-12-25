@@ -326,7 +326,8 @@ export const acquireAttachLock = async (
   const selfStart = readProcess(process.pid)?.start ?? "unknown";
   const deadline = Date.now() + timeoutMs;
 
-  while (Date.now() <= deadline) {
+  // A zero timeout means exactly one attempt without sleeping.
+  do {
     try {
       const fd = openSync(
         path,
@@ -378,9 +379,11 @@ export const acquireAttachLock = async (
       } catch {
         // lock is mid-write by concurrent process; wait briefly
       }
-      await new Promise<void>((r) => setTimeout(r, Math.min(retryMs, Math.max(0, deadline - Date.now()))));
+      const remaining = deadline - Date.now();
+      if (timeoutMs <= 0 || remaining <= 0) break;
+      await new Promise<void>((r) => setTimeout(r, Math.min(retryMs, remaining)));
     }
-  }
+  } while (timeoutMs > 0 && Date.now() <= deadline);
   throw new Error(`Timed out acquiring attach lock for conversation ${key}`);
 };
 

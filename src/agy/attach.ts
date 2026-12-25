@@ -445,6 +445,7 @@ export const runAgyAttachCli = async (
           runtimeDir,
           conversationId,
           lsAddress: validatedLs.value,
+          sharedServer: lsPin?.sharedServer,
           lsPid: lsPin?.pid ?? null,
           lsStart: lsPin?.startTicks ?? null,
           projectId: env.ANTIGRAVITY_PROJECT_ID ?? "",

@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -17,6 +19,7 @@ import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
 import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
 import {
   acquireAttachLock,
+  attachLockPath,
   conversationRecordPath,
   ensureAgyRuntimeDir,
   readConversationRecord,
@@ -746,6 +749,38 @@ it("automatically attaches once across concurrent starts and retries without a m
   expect(current?.sentinel_pid).not.toBe(record!.sentinel_pid);
 });
 
+it("recovers in the same hook when owner shutdown removes the record during renewal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-renew-"));
+  const cid = "shutdown-during-renewal";
+  const env = { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir, GPTQ_AGY_LS_PID: String(process.pid) };
+  const stale = { version: 1 as const, conversation_id: cid, mailbox: "agy-old", session_id: "retired-session",
+    name_origin: "default" as const, sentinel_pid: 999999, sentinel_start: "1", ls_pid: null, ls_start: null,
+    ls_address: "", cwd: dir, started_at: new Date().toISOString() };
+  try {
+    expect(writeConversationRecord(dir, stale)).toBe(true);
+    let removed = false;
+    const result = await runAgyHook(["pre-invocation"], JSON.stringify({ conversationId: cid, cwd: dir }),
+      join(REPO_ROOT, "bin"), env, { alive: (pid) => {
+        if (pid === stale.sentinel_pid && existsSync(attachLockPath(dir, cid))) {
+          rmSync(conversationRecordPath(dir, cid));
+          removed = true;
+        }
+        return true;
+      } });
+    expect(removed).toBe(true);
+    const current = readConversationRecord(dir, cid);
+    expect(current).toBeTruthy();
+    expect(current!.session_id).not.toBe(stale.session_id);
+    expect(result.stdout).toContain(current!.session_id);
+  } finally {
+    const current = readConversationRecord(dir, cid);
+    if (current && current.session_id !== stale.session_id) {
+      await runAgyAttachCli(["--detach", "--conversation", cid], ATTACH_BIN, env, dir);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("holds a registration without idle wake credentials only for a pinned owner", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gptq-pin-"));
   const cid = "90000000-1111-4111-8111-222222222222";
@@ -856,3 +891,64 @@ it("retires a stale attachment receipt when the conversation record is replaced"
     expect(noteIdentityDelivery(dir, record)).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+it.runIf(process.platform === "linux")("registers a shared daemon hook and retires inactive conversations independently", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-server-"));
+  // Match Chasm's argv exactly, with no PID override or model involved.
+  writeFileSync(join(dir, "remote-control"), `
+    const { execFileSync } = require("node:child_process");
+    process.on("message", ({ event, id, watch }) => {
+      const input = JSON.stringify({ conversationId: id, rootConversationId: id, cwd: process.cwd() });
+      execFileSync(process.execPath, [process.env.HOOK, event], { input, env: { ...process.env, GPTQ_AGY_WATCH: watch } });
+      process.send("done");
+    });
+  `);
+  const host = spawn(process.execPath, ["remote-control", "serve", "--help"], {
+    argv0: "agy", cwd: dir, stdio: ["ignore", "ignore", "inherit", "ipc"],
+    env: { PATH: process.env.PATH, HOME: dir, HOOK: join(REPO_ROOT, "bin/gptqueue-agy-hook"),
+      GPTQ_AGY_RUNTIME_DIR: dir, REDIS_URL, GPTQ_AGY_IDLE_EXIT_MS: "2500", GPTQ_AGY_POLL_MS: "100" },
+  });
+  const hook = async (id: string, event = "session-start", watch = "on") => {
+    const done = once(host, "message");
+    host.send({ id, event, watch });
+    await done;
+  };
+  const first = "shared-first";
+  const second = "shared-second";
+  try {
+    await hook(first);
+    const a = readConversationRecord(dir, first);
+    expect(a?.ls_pid).toBe(host.pid);
+    expect(a?.ls_address).toBe("");
+    await hook(second);
+    const b = readConversationRecord(dir, second);
+    expect(b).toBeTruthy();
+    expect(b?.mailbox).not.toBe(a?.mailbox);
+    const before = lstatSync(conversationRecordPath(dir, second)).mtimeMs;
+    await delay(1300);
+    await hook(second, "pre-invocation", "off");
+    expect(lstatSync(conversationRecordPath(dir, second)).mtimeMs).toBeGreaterThan(before);
+    await waitUntil(() => !readConversationRecord(dir, first));
+    expect(readConversationRecord(dir, second)?.session_id).toBe(b?.session_id);
+    const renewal = await acquireAttachLock(dir, second);
+    try {
+      // Simulate a hook holding the lock through the original idle deadline.
+      await delay(2700);
+      expect(readConversationRecord(dir, second)?.session_id).toBe(b?.session_id);
+    } finally {
+      renewal.release();
+    }
+    await waitUntil(() => !readConversationRecord(dir, second));
+    await hook(first, "pre-invocation", "off");
+    expect(readConversationRecord(dir, first)).toBeNull();
+    await hook(first, "pre-invocation");
+    const recovered = readConversationRecord(dir, first);
+    expect(recovered?.ls_pid).toBe(host.pid);
+    expect(recovered?.session_id).not.toBe(a?.session_id);
+  } finally {
+    host.kill();
+    await waitUntil(() => !readConversationRecord(dir, first) && !readConversationRecord(dir, second));
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 25000);

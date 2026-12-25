@@ -1,7 +1,7 @@
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   classifyAgyArgv,
   deriveConversationFallbackName,
@@ -76,6 +76,22 @@ describe("AGY Go flag argv & ancestor classification", () => {
         headless: false,
         nonChatSubcommand: true,
       });
+    }
+  });
+
+  it("recognizes shared hook hosts but never walks past a nested worker", () => {
+    const daemon = { pid: 201, ppid: 1, start: "55" };
+    const child = { pid: 303, ppid: 201, start: "66" };
+    for (const argv of [["agy", "remote-control", "serve", "--help"], ["agy", "server", "run"]]) {
+      expect(detectAgyWorkerAncestor(201, () => argv, () => [daemon])).toBe(false);
+      expect(findAgyLanguageServerAncestor(201, {}, () => argv, () => [daemon]))
+        .toEqual({ pid: 201, startTicks: "55", sharedServer: true });
+      for (const command of [["agy", "-p", "job"], ["agy", "remote-control", "start"],
+        ["agy", "server", "status"], ["agy", "server", "restart"], ["agy", "agentapi", "send-message"]]) {
+        const read = (pid: number) => pid === 303 ? command : argv;
+        expect(detectAgyWorkerAncestor(303, read, () => [child, daemon])).toBe(true);
+        expect(findAgyLanguageServerAncestor(303, {}, read, () => [child, daemon])).toBeNull();
+      }
     }
   });
 
@@ -172,6 +188,22 @@ describe("Loopback LS validation & mailbox naming (REQ-01, REQ-15, REQ-18, REQ-2
 });
 
 describe("State file safety, O_NOFOLLOW symlink refusal, and attach locks (REQ-06)", () => {
+  it("tries a zero-timeout lock once even if the clock advances", async () => {
+    const dir = makeTempDir();
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => ++now);
+    try {
+      const lock = await acquireAttachLock(dir, "expiry", { timeoutMs: 0 });
+      try {
+        await expect(acquireAttachLock(dir, "expiry", { timeoutMs: 0 })).rejects.toThrow("Timed out");
+      } finally {
+        lock.release();
+      }
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("creates 0700 runtime dir, writes 0600 records, and refuses symlinks or traversal keys", async () => {
     const base = makeTempDir();
     const rtDir = ensureAgyRuntimeDir({ GPTQ_AGY_RUNTIME_DIR: join(base, "rt") });

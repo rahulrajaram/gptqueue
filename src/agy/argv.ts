@@ -40,11 +40,13 @@ export type AgyArgvClassification = Readonly<{
   isAgy: boolean;
   headless: boolean;
   nonChatSubcommand: boolean;
+  sharedServer?: true;
 }>;
 
 export type PinnedProcess = Readonly<{
   pid: number;
   startTicks: string;
+  sharedServer?: true;
 }>;
 
 export type ValidationResult<T> =
@@ -80,6 +82,12 @@ export const classifyAgyArgv = (argv: readonly string[]): AgyArgvClassification 
     const token = argv[i] ?? "";
     if (token === "--") break;
     if (!token.startsWith("-") || token === "-") {
+      // The long-lived daemon runs conversation hooks itself. Management
+      // commands (including "remote-control start") are still non-chat.
+      if (!headless && ((token === "remote-control" && argv[i + 1] === "serve") ||
+          (token === "server" && argv[i + 1] === "run"))) {
+        return Object.freeze({ isAgy: true, headless: false, nonChatSubcommand: false, sharedServer: true });
+      }
       nonChatSubcommand = true;
       break;
     }
@@ -148,9 +156,13 @@ export const findAgyLanguageServerAncestor = (
   const chain = walkAncestry(startPid).slice(0, 12);
   for (const proc of chain) {
     const classified = classifyAgyArgv(readCmdline(proc.pid));
-    if (classified.isAgy && !classified.headless && !classified.nonChatSubcommand) {
-      return Object.freeze({ pid: proc.pid, startTicks: proc.start });
+    if (!classified.isAgy) continue;
+    // A worker nested under a server must never inherit the daemon's pin.
+    if (classified.headless || classified.nonChatSubcommand) return null;
+    if (classified.sharedServer) {
+      return Object.freeze({ pid: proc.pid, startTicks: proc.start, sharedServer: true });
     }
+    return Object.freeze({ pid: proc.pid, startTicks: proc.start });
   }
   return null;
 };
