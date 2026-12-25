@@ -231,13 +231,21 @@ export const writeConversationRecord = (
 ): boolean => {
   const key = safeConversationKey(record.conversation_id);
   if (key === null) return false;
-  return writeSecureAtomic(conversationRecordPath(dir, key), `${JSON.stringify(record, null, 2)}\n`);
+  const previous = readConversationRecord(dir, key);
+  const written = writeSecureAtomic(conversationRecordPath(dir, key), `${JSON.stringify(record, null, 2)}\n`);
+  // A killed sentinel could not remove its own receipt.
+  if (written && previous && previous.session_id !== record.session_id) forgetIdentityDelivery(dir, previous);
+  return written;
 };
 
 // One private, empty receipt per attachment. Concurrent hooks cannot both
 // announce the same recovery. Never put the mailbox session ID in a path.
 const identityReceipt = (dir: string, record: AgyConversationRecord) =>
   join(dir, "announced-" + createHash("sha256").update(record.session_id).digest("hex"));
+
+const forgetIdentityDelivery = (dir: string, record: AgyConversationRecord): void => {
+  try { rmSync(identityReceipt(dir, record), { force: true }); } catch { /* best effort after record commit */ }
+};
 
 export const noteIdentityDelivery = (dir: string, record: AgyConversationRecord): boolean => {
   try {
@@ -261,7 +269,7 @@ export const removeOwnConversationRecord = (
   const current = readConversationRecord(dir, conversationId);
   if (current !== null && current.sentinel_pid === pid && current.sentinel_start === startTicks) {
     rmSync(conversationRecordPath(dir, key), { force: true });
-    rmSync(identityReceipt(dir, current), { force: true });
+    forgetIdentityDelivery(dir, current);
   }
 };
 

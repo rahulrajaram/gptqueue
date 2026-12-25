@@ -59,7 +59,7 @@ const transportCause = (error: unknown): string => {
   if (error.message.startsWith("Codex RPC rejected:")) return "rpc_rejected";
   if (/handshake/iu.test(error.message)) return "handshake_failed";
   if (/timeout/iu.test(error.message)) return "rpc_timeout";
-  if (/disconnected/iu.test(error.message)) return "disconnected";
+  if (error.message === "Codex app-server closed" || /disconnected/iu.test(error.message)) return "disconnected";
   return "unknown_transport";
 };
 

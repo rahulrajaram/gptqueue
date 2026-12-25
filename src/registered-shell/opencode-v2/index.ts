@@ -72,6 +72,8 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   // simply because a tool, history view or context transform references them.
   const auto = ctx.options.wakeNewSessions === true && enrollment.success &&
     ctx.app?.version === "2.4.2" && process.env.GPTQUEUE_WORKER !== "1";
+  // Eligibility follows verified native creation until deletion. A failed
+  // bind has no idle listener but a later hook must still be able to retry.
   const fresh = new Set<string>();
   // Tool and context callbacks can outpace the creation handler. Every
   // validated lookup must see the creation marker before binding a backend.
@@ -153,7 +155,8 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
             } catch (error) {
               if (error instanceof OpenCodeSessionLookupError) {
                 creating.delete(id);
-                continue;
+                if (error instanceof OpenCodeSessionLocationError) continue;
+                throw error;
               }
               // Keep the marker for the factory's validated lookup and its
               // bounded deferred retries. Never enroll on an unverified ID.

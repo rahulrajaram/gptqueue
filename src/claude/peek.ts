@@ -139,6 +139,15 @@ export type WatchOutcome =
 // watchers cannot split a batch. A recovered message has a new generation,
 // and each expired claim has its own ID even when the count is unchanged.
 const markAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
+  // This connection belongs to one watcher. If another process consumes or
+  // recovers work during the snapshot, EXEC aborts and the watcher rescans.
+  await redis.watch(SESSION_KEYS.queue(agent), CLAIM_KEYS.index(agent));
+  try {
+    return await commitAutomaticWake(redis, agent, session);
+  } finally { await redis.unwatch(); }
+};
+
+const commitAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
   const messages = await new InboxEvents(redis).pending(agent);
   const generations = messages.length ? await redis.mget(...messages.flatMap(({ id }) => [
     CLAIM_KEYS.recoverCount(agent, id), CLAIM_KEYS.requeueGeneration(agent, id),

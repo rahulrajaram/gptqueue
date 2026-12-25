@@ -418,7 +418,7 @@ export const runAgyHook = async (
           }
         }
         // Stop can recover an attachment without injecting its new identity.
-        if (liveRecord && runtimeDir && !timedOut && env.GPTQ_AGY_WATCH !== "off" && noteIdentityDelivery(runtimeDir, liveRecord)) {
+        if (liveRecord && runtimeDir && !timedOut && noteIdentityDelivery(runtimeDir, liveRecord)) {
           const systemMessage = `GPTQueue mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
           return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }), exitCode: 0 };
         }

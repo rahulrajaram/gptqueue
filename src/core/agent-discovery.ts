@@ -41,8 +41,11 @@ const uuid = (value: unknown): string | null =>
 const client = (value: unknown): DiscoveryClient | null =>
   discoveryClients.find((item) => item === value) ?? null;
 
-const directory = (value: unknown): string | null =>
-  typeof value === "string" && win32.isAbsolute(value) ? value : null;
+// Project cross-host metadata without treating a drive-relative Windows
+// path such as \folder as an absolute directory on a POSIX reader.
+export const isDiscoveryDirectory = (value: unknown): value is string =>
+  typeof value === "string" && (value.startsWith("/") ||
+    /^[a-z]:[\\/]/iu.test(value) || /^\\\\[^\\/]+[\\/][^\\/]+/u.test(value));
 
 const discoveryMetadata = (
   name: string,
@@ -54,7 +57,7 @@ const discoveryMetadata = (
     label: nonblank(values.label) ?? name,
     uuid: uuid(values.uuid),
     client: client(values.client),
-    working_directory: directory(values.working_directory),
+    working_directory: isDiscoveryDirectory(values.working_directory) ? values.working_directory : null,
   });
 };
 

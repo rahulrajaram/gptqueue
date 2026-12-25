@@ -952,7 +952,7 @@ describe("daemon mode: daemon restart recovery (F2)", () => {
 describe("daemon mode: shared instructions parity (initialize result)", () => {
   it("does not inherit a daemon process's Claude directory", async () => {
     const d = await startDaemon({ GPTQ_CLAUDE_SESSION_RECORD: "1" });
-    const thin = await thinClient(d.url, { GPTQUEUE_WORKER: "1", GPTQ_AGENT_NAME: "" });
+    const thin = await thinClient(d.url, { GPTQUEUE_WORKER: "1", GPTQ_CLAUDE_SESSION_RECORD: "1", GPTQ_AGENT_NAME: "" });
     try {
       const name = "dm-worker-discovery";
       await thin.client.callTool({ name: "register_agent", arguments: { name, role: "both", description: "worker" } });
@@ -986,8 +986,9 @@ describe("daemon mode: shared instructions parity (initialize result)", () => {
 
     const named = new Client({ name: "named-direct", version: "0" });
     await named.connect(new StdioClientTransport({ command: process.execPath, args: ["dist/mcp-server/index.js", "named-direct"],
-      cwd: ROOT, env, stderr: "pipe" }));
+      cwd: ROOT, env: { ...env, GPTQUEUE_WORKER: "1", GPTQ_CLAUDE_SESSION_RECORD: "1" }, stderr: "pipe" }));
     try {
+      expect(await agent(named, "named-direct")).toMatchObject({ client: "claude", working_directory: ROOT.replace(/\/$/u, "") });
       expect(named.getInstructions()).toContain(GPTQUEUE_INSTRUCTIONS);
       expect(named.getInstructions()).toContain("registers automatically");
     } finally { await named.close(); }

@@ -20,6 +20,7 @@ import {
   conversationRecordPath,
   ensureAgyRuntimeDir,
   readConversationRecord,
+  noteIdentityDelivery,
   writeConversationRecord,
 } from "../src/agy/state.js";
 import { SESSION_KEYS } from "../src/core/keys.js";
@@ -840,4 +841,18 @@ it.each(["gone", "mail"])("rechecks liveness and mail across the idle-exit probe
 it("retains shared coordination guidance alongside AGY attachment instructions", () => {
   expect(AGY_MCP_INSTRUCTIONS).toContain(GPTQUEUE_INSTRUCTIONS);
   expect(AGY_MCP_INSTRUCTIONS).toContain("gptqueue-agy-attach");
+});
+
+it("retires a stale attachment receipt when the conversation record is replaced", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gq-receipt-"));
+  const record = { version: 1 as const, conversation_id: "test-receipt", mailbox: "test-actor", session_id: "old",
+    name_origin: "default" as const, sentinel_pid: 123, sentinel_start: "1", ls_pid: null, ls_start: null,
+    ls_address: "127.0.0.1:40000", cwd: dir, started_at: new Date().toISOString() };
+  try {
+    expect(writeConversationRecord(dir, record)).toBe(true);
+    expect(noteIdentityDelivery(dir, record)).toBe(true);
+    expect(noteIdentityDelivery(dir, record)).toBe(false);
+    expect(writeConversationRecord(dir, { ...record, session_id: "replacement" })).toBe(true);
+    expect(noteIdentityDelivery(dir, record)).toBe(true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

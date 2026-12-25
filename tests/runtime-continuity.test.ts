@@ -179,7 +179,7 @@ describe("runtime continuity across a restart (ID-5)", () => {
       expect(discoveryRecord({ name: "example", role: "both", online: true, metadata }))
         .toMatchObject({ working_directory: windows, label: expect.stringMatching(/^repo-claude-/u) });
       const parse = (path: string) => channelClaudeDirectory({ [CLAUDE_DIRECTORY_META_KEY]: path });
-      for (const path of ["relative", "/a\nb", "/a\u0085b", "/a\u2028b", "/a\u202eb"]) expect(parse(path)).toBeUndefined();
+      for (const path of ["relative", "\\relative", "C:relative", "/a\nb", "/a\u0085b", "/a\u2028b", "/a\u202eb"]) expect(parse(path)).toBeUndefined();
       for (const path of ["/repo", "C:\\repo", "\\\\host\\share"]) expect(parse(path)).toBe(path);
       const client = actor();
       const spy = vi.spyOn(client, "register");

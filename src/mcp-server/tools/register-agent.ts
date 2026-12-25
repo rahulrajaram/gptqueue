@@ -1,5 +1,4 @@
-import { win32 } from "node:path";
-import { interactiveMetadata } from "../../core/agent-discovery.js";
+import { interactiveMetadata, isDiscoveryDirectory } from "../../core/agent-discovery.js";
 import { z } from "zod";
 import type { RedisClient } from "../redis-client.js";
 import { toolResult } from "../tool-result.js";
@@ -96,7 +95,7 @@ export const RUNTIME_IDENTITY_META_KEY = "gptqueue/runtime_identity";
 export const CLAUDE_DIRECTORY_META_KEY = "gptqueue/claude_directory";
 export const channelClaudeDirectory = (meta: Record<string, unknown> | undefined): string | undefined => {
   const cwd = meta?.[CLAUDE_DIRECTORY_META_KEY];
-  return typeof cwd === "string" && win32.isAbsolute(cwd) && cwd.length <= RUNTIME_WORKING_DIRECTORY_MAX &&
+  return isDiscoveryDirectory(cwd) && cwd.length <= RUNTIME_WORKING_DIRECTORY_MAX &&
     RUNTIME_WORKING_DIRECTORY_PATTERN.test(cwd) ? cwd : undefined;
 };
 

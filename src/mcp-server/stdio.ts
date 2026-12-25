@@ -23,7 +23,7 @@ export async function startStdioServer(registerAdapterTools?: (server: McpServer
   const initialName = process.argv[2] || (workerSession ? null : process.env.GPTQ_AGENT_NAME) || null;
 
   const redisClient = new RedisClient(null, undefined, {
-    claudeDirectory: !isWorkerSession(process.env) && process.env.GPTQ_CLAUDE_SESSION_RECORD === "1"
+    claudeDirectory: !workerSession && process.env.GPTQ_CLAUDE_SESSION_RECORD === "1"
       ? process.cwd() : undefined,
   });
 
