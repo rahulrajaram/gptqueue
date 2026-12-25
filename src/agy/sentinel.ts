@@ -39,6 +39,7 @@ import {
   type WakeSendResult,
 } from "./ls-client.js";
 import {
+  acquireAttachLock,
   conversationRecordPath,
   probeAgyInbox,
   readDeliveryJournal,
@@ -467,13 +468,23 @@ export const startAgySentinel = async (
       }
       const now = Date.now();
       if (sharedIdleMs && now - lastActivityMs >= sharedIdleMs) {
+        // Never queue expiry behind an active hook. The next tick retries.
+        const lock = await acquireAttachLock(config.runtimeDir, config.conversationId,
+          { timeoutMs: 0 }).catch(() => null);
+        if (!lock) return;
         try {
-          const record = lstatSync(conversationRecordPath(config.runtimeDir, config.conversationId));
-          if (record.isFile()) lastActivityMs = Math.max(lastActivityMs, record.mtimeMs);
-        } catch { /* Missing record cannot renew the lease. */ }
-        if (now - lastActivityMs >= sharedIdleMs) {
-          await shutdown();
-          return;
+          if (shuttingDown) return;
+          const path = conversationRecordPath(config.runtimeDir, config.conversationId);
+          const record = lstatSync(path, { throwIfNoEntry: false });
+          if (record?.isFile()) lastActivityMs = Math.max(lastActivityMs, record.mtimeMs);
+          if (Date.now() - lastActivityMs >= sharedIdleMs) {
+            await shutdown();
+            return;
+          }
+        } catch {
+          // A transient filesystem error is not proof of inactivity.
+        } finally {
+          lock.release();
         }
       }
       if (registrationOnly || (lsCheckMs > pollMs && now - lastLsCheckMs < lsCheckMs)) {

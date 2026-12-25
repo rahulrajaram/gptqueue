@@ -24,6 +24,7 @@ import { isExplicitWorker } from "../claude/worker-mode.js";
 import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
 import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
 import {
+  acquireAttachLock,
   conversationRecordPath,
   noteIdentityDelivery,
   emptyDeliveryJournal,
@@ -396,6 +397,24 @@ export const runAgyHook = async (
       // AGY runs global hooks in its config directory, not the conversation workspace.
       const workspace = typeof raw.cwd === "string" && isAbsolute(raw.cwd) && !raw.cwd.includes("\0")
         ? resolve(raw.cwd) : null;
+      // WATCH=off prevents new attachments only. Serialize renewal with
+      // retirement, then retry normal attachment if expiry won the lock.
+      if (liveRecord && !liveRecord.ls_address && runtimeDir && conversationId && workspace) {
+        const remaining = Date.parse(startedAtIso) + deadlineMs - Date.now();
+        if (remaining <= 0) return { stdout: failOpenHookJson(event), exitCode: 0 };
+        const lock = await acquireAttachLock(runtimeDir, conversationId, { timeoutMs: remaining });
+        try {
+          if (timedOut) return { stdout: failOpenHookJson(event), exitCode: 0 };
+          const current = readConversationRecord(runtimeDir, conversationId);
+          liveRecord = isConversationRecordLive(current, alive) ? current : null;
+          if (liveRecord && !liveRecord.ls_address && liveRecord.cwd === workspace) {
+            const now = new Date();
+            lutimesSync(conversationRecordPath(runtimeDir, conversationId), now, now);
+          }
+        } finally {
+          lock.release();
+        }
+      }
       if (workspace && !liveRecord && conversationId && runtimeDir && env.GPTQ_AGY_WATCH !== "off") {
         const { runAgyAttachCli } = await import("./attach.js");
         // The attach lock serializes concurrent hooks. Never relay CLI output or errors.
@@ -406,13 +425,6 @@ export const runAgyHook = async (
           const attached = readConversationRecord(runtimeDir, conversationId);
           if (isConversationRecordLive(attached, alive)) liveRecord = attached;
         }
-      }
-
-      if (liveRecord && !liveRecord.ls_address && runtimeDir && conversationId && workspace &&
-          liveRecord.cwd === workspace && env.GPTQ_AGY_WATCH !== "off") {
-        const now = new Date();
-        try { lutimesSync(conversationRecordPath(runtimeDir, conversationId), now, now); }
-        catch { /* A retiring sentinel may already have removed its record. */ }
       }
 
       if (event === "pre-invocation") {

@@ -865,9 +865,9 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
   // Match Chasm's argv exactly, with no PID override or model involved.
   writeFileSync(join(dir, "remote-control"), `
     const { execFileSync } = require("node:child_process");
-    process.on("message", ({ event, id }) => {
+    process.on("message", ({ event, id, watch }) => {
       const input = JSON.stringify({ conversationId: id, rootConversationId: id, cwd: process.cwd() });
-      execFileSync(process.execPath, [process.env.HOOK, event], { input });
+      execFileSync(process.execPath, [process.env.HOOK, event], { input, env: { ...process.env, GPTQ_AGY_WATCH: watch } });
       process.send("done");
     });
   `);
@@ -876,9 +876,9 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
     env: { PATH: process.env.PATH, HOME: dir, HOOK: join(REPO_ROOT, "bin/gptqueue-agy-hook"),
       GPTQ_AGY_RUNTIME_DIR: dir, REDIS_URL, GPTQ_AGY_IDLE_EXIT_MS: "2500", GPTQ_AGY_POLL_MS: "100" },
   });
-  const hook = async (id: string, event = "session-start") => {
+  const hook = async (id: string, event = "session-start", watch = "on") => {
     const done = once(host, "message");
-    host.send({ id, event });
+    host.send({ id, event, watch });
     await done;
   };
   const first = "shared-first";
@@ -894,11 +894,21 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
     expect(b?.mailbox).not.toBe(a?.mailbox);
     const before = lstatSync(conversationRecordPath(dir, second)).mtimeMs;
     await delay(1300);
-    await hook(second, "pre-invocation");
+    await hook(second, "pre-invocation", "off");
     expect(lstatSync(conversationRecordPath(dir, second)).mtimeMs).toBeGreaterThan(before);
     await waitUntil(() => !readConversationRecord(dir, first));
     expect(readConversationRecord(dir, second)?.session_id).toBe(b?.session_id);
+    const renewal = await acquireAttachLock(dir, second);
+    try {
+      // Simulate a hook holding the lock through the original idle deadline.
+      await delay(2700);
+      expect(readConversationRecord(dir, second)?.session_id).toBe(b?.session_id);
+    } finally {
+      renewal.release();
+    }
     await waitUntil(() => !readConversationRecord(dir, second));
+    await hook(first, "pre-invocation", "off");
+    expect(readConversationRecord(dir, first)).toBeNull();
     await hook(first, "pre-invocation");
     const recovered = readConversationRecord(dir, first);
     expect(recovered?.ls_pid).toBe(host.pid);
