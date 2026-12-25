@@ -218,9 +218,31 @@ it.each([false, true])("promotes a tools-only session after creation, transient 
     const before = await host.call("gptqueue_get_runtime_status", id);
     expect(before.activation_ready).toBe(false);
     if (failOnce) vi.mocked(host.ctx.session.get).mockRejectedValueOnce(new Error("temporary failure"));
-    announce();
-    await vi.waitFor(async () => {
-      expect(await host.call("gptqueue_get_runtime_status", id)).toMatchObject({ agent: before.agent, activation_ready: true });
-    }, { timeout: 3000 });
+    const sender = new RedisClient(null, testRedisUrl());
+    try {
+      await sender.register("both", `test-ocwake-${randomUUID()}`);
+      announce();
+      await sender.sendMessage({ id: randomUUID(), from: sender.agentName!, to: before.agent,
+        type: "task", timestamp: new Date().toISOString(), payload: { content: "wake without a tool call" } });
+      await vi.waitFor(() => expect(host.ctx.session.prompt).toHaveBeenCalled(), { timeout: 5000 });
+    } finally { await sender.unregister(); await sender.shutdown(); }
   } finally { announce(); await dispose(); }
+});
+
+it("does not enroll a missing creation record on a later tool lookup", async () => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let complete!: () => void;
+  const handled = new Promise<void>(resolve => { complete = resolve; });
+  vi.mocked(host.ctx.session.get).mockRejectedValueOnce({ status: 404 });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    yield { type: "session.created", data: { sessionID: id } };
+    complete();
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    await handled;
+    expect((await host.call("gptqueue_get_runtime_status", id)).activation_ready).toBe(false);
+  } finally { await dispose(); }
 });

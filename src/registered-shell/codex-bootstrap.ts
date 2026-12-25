@@ -27,8 +27,9 @@ export const findOwnCodexThread = async (
     }
     for (const id of page.data) ids.add(id);
     // The native field is authoritative, even on a full page with an echoed cursor.
-    if (page.nextCursor === null) break;
-    const next = page.nextCursor ?? page.next_cursor ?? page.cursor;
+    const next = page.nextCursor !== undefined ? page.nextCursor :
+      page.next_cursor !== undefined ? page.next_cursor : page.cursor;
+    if (next === null) break;
     // A full page without a continuation cannot prove unique ownership.
     if (next == null && page.data.length < limit) break;
     if (typeof next !== "string" || !next || cursors.has(next) || cursors.size >= 127) {

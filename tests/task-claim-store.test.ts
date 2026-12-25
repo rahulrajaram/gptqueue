@@ -1261,6 +1261,16 @@ describe("dead-letter queue (tranche 2)", () => {
     expect(await redis.get(CLAIM_KEYS.recoverCount(actorId, "m1"))).toBeNull();
   });
 
+  it("purges requeue generations even after the inbox is empty", async () => {
+    await deadletterOnce("m1", "2030-01-01T00:00:02.000Z", 1000);
+    expectOk(await store.requeue({ actor_id: actorId, message_id: "m1" }));
+    await redis.lpop(SESSION_KEYS.queue(actorId));
+    const generation = CLAIM_KEYS.requeueGeneration(actorId, "m1");
+    expect(await redis.exists(generation)).toBe(1);
+    await store.purgeActor(actorId);
+    expect(await redis.exists(generation, CLAIM_KEYS.requeueIndex(actorId))).toBe(0);
+  });
+
   it("deadLetterEntries lists DLQ entries with decoded ids and timestamps; requeue returns a fresh budget", async () => {
     await deadletterOnce("m1", "2030-01-01T00:00:02.000Z", 1000);
 

@@ -154,7 +154,7 @@ const markAutomaticWake = async (redis: Redis, agent: string, session: string): 
   const batch = redis.multi();
   for (const item of items) {
     const key = createHash("sha256").update(JSON.stringify([session, agent, ...item])).digest("hex");
-    batch.set(`gptq:claude-wake:${key}`, "1", "EX", 86400, "NX");
+    batch.set(SESSION_KEYS.claudeWake(key), "1", "EX", 86400, "NX");
   }
   const results = await batch.exec();
   return results?.some(([, result]) => result === "OK") ?? false;

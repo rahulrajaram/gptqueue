@@ -115,6 +115,8 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   } };
   const hooks = createOpenCodePlugin({ client, directory }, {
     redisUrl,
+    needsSessionValidation: id => creating.has(id),
+    onBindingAbandoned: id => { creating.delete(id); },
     bootstrapLimit: BOOTSTRAP_LIMIT,
     bootstrapSessionIds: wakeSessionIds,
     runtimeOptions: { acceptedIdleTicks },
@@ -149,7 +151,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
             try {
               await readSession(id, stop.signal);
             } catch (error) {
-              if (error instanceof OpenCodeSessionLocationError) {
+              if (error instanceof OpenCodeSessionLookupError) {
                 creating.delete(id);
                 continue;
               }

@@ -11,6 +11,7 @@ const sha256 = (value: string): string => createHash("sha256").update(value).dig
 
 /** Session-aware key schema. */
 export const SESSION_KEYS = {
+  claudeWake: (digest: string) => `gptq:claude-wake:${digest}`,
   /** Canonical agent metadata (hash). */
   agent: (name: string) => `gptq:agent:${name}`,
 
@@ -217,6 +218,7 @@ export const CLAIM_KEYS = {
   recoverCount: (actorId: string, messageId: string) =>
     `gptq:rc:${actorId}:${messageId}`,
   /** Separate from the recovery budget, which resets on DLQ requeue. */
+  requeueIndex: (actorId: string) => `gptq:requeue-index:${actorId}`,
   requeueGeneration: (actorId: string, messageId: string) =>
     `gptq:requeue-generation:${actorId}:${messageId}`,
 } as const;

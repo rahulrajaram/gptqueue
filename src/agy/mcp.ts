@@ -50,6 +50,7 @@ import { renewClaim, renewClaimSchema } from "../mcp-server/tools/renew-claim.js
 import { sendMessage, sendMessageSchema } from "../mcp-server/tools/send-message.js";
 import { unregisterAgent, unregisterAgentSchema } from "../mcp-server/tools/unregister-agent.js";
 import {
+  GPTQUEUE_INSTRUCTIONS,
   RECEIVE_MESSAGE_DESCRIPTION,
   REGISTER_AGENT_DESCRIPTION,
 } from "../transports/setup-tools.js";
@@ -629,7 +630,7 @@ export const registerAgyMcpTools = (
 };
 
 export const AGY_MCP_INSTRUCTIONS =
-  `Lifecycle hooks normally register interactive conversations automatically. If no session_id is supplied and automatic attachment is disabled or unavailable, run gptqueue-agy-attach in the conversation shell or use register_agent for a standalone client. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
+  `${GPTQUEUE_INSTRUCTIONS}\n\nLifecycle hooks normally register interactive conversations automatically. If no session_id is supplied and automatic attachment is disabled or unavailable, run gptqueue-agy-attach in the conversation shell or use register_agent for a standalone client. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
 
 export const startAgyStdioServer = async (
   rawEnv: NodeJS.ProcessEnv = process.env,

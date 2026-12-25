@@ -9,6 +9,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { Redis } from "ioredis";
 import { afterEach, describe, expect, it } from "vitest";
+import { AGY_MCP_INSTRUCTIONS } from "../src/agy/mcp.js";
+import { GPTQUEUE_INSTRUCTIONS } from "../src/transports/setup-tools.js";
 import { runAgyAttachCli } from "../src/agy/attach.js";
 import { runAgyHook } from "../src/agy/hook.js";
 import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
@@ -728,6 +730,9 @@ it("automatically attaches once across concurrent starts and retries without a m
   const replacement = await startMockLs();
   const partial = await start({ ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress, ANTIGRAVITY_CSRF_TOKEN: "" });
   expect(partial.stdout).not.toContain(record!.session_id);
+  const rename = await runAgyAttachCli(["--name", "agy-renamed"], ATTACH_BIN,
+    { ...env, ANTIGRAVITY_CONVERSATION_ID: cid }, dir, Date.now() + 300);
+  expect(rename.exitCode).toBe(1);
   const late = await runAgyAttachCli([], ATTACH_BIN, { ...env, ANTIGRAVITY_CONVERSATION_ID: cid,
     ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress }, dir, Date.now() + 300);
   expect(late.exitCode).toBe(1);
@@ -827,4 +832,9 @@ it.each(["gone", "mail"])("rechecks liveness and mail across the idle-exit probe
   cleanupTasks.push(async () => handle.stop());
   const outcome = await Promise.race([handle.closed.then(() => "gone"), woke.then(() => "mail"), delay(3000, "timeout")]);
   expect(outcome).toBe(mode);
+});
+
+it("retains shared coordination guidance alongside AGY attachment instructions", () => {
+  expect(AGY_MCP_INSTRUCTIONS).toContain(GPTQUEUE_INSTRUCTIONS);
+  expect(AGY_MCP_INSTRUCTIONS).toContain("gptqueue-agy-attach");
 });

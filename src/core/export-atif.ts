@@ -80,7 +80,7 @@ export const exportAtifMain = async (args: string[]): Promise<number> => {
   const usage = "usage: gptqueue export-atif <lifecycle.jsonl|hook.jsonl|registrations.json|->";
   if (args.length !== 1 || args[0] === "--help") {
     process.stderr.write(usage + "\n");
-    return args[0] === "--help" ? 0 : 2;
+    return args.length === 1 && args[0] === "--help" ? 0 : 2;
   }
   try {
     const source = args[0] === "-" ? process.stdin : createReadStream(args[0]!);

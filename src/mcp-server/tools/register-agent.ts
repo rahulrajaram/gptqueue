@@ -1,3 +1,4 @@
+import { win32 } from "node:path";
 import { interactiveMetadata } from "../../core/agent-discovery.js";
 import { z } from "zod";
 import type { RedisClient } from "../redis-client.js";
@@ -95,8 +96,8 @@ export const RUNTIME_IDENTITY_META_KEY = "gptqueue/runtime_identity";
 export const CLAUDE_DIRECTORY_META_KEY = "gptqueue/claude_directory";
 export const channelClaudeDirectory = (meta: Record<string, unknown> | undefined): string | undefined => {
   const cwd = meta?.[CLAUDE_DIRECTORY_META_KEY];
-  return typeof cwd === "string" && cwd.startsWith("/") && cwd.length <= RUNTIME_WORKING_DIRECTORY_MAX &&
-    !cwd.includes("\0") ? cwd : undefined;
+  return typeof cwd === "string" && win32.isAbsolute(cwd) && cwd.length <= RUNTIME_WORKING_DIRECTORY_MAX &&
+    RUNTIME_WORKING_DIRECTORY_PATTERN.test(cwd) ? cwd : undefined;
 };
 
 /**
@@ -131,7 +132,7 @@ export async function registerAgent(
     process.stderr.write(`${JSON.stringify({ event: "runtime_identity_ignored", reason: "channel_declared", client: supplied.identity.client })}\n`);
   }
   const runtimeIdentity = channel ?? supplied;
-  const directory = channel?.identity.client === "claude" ? channel.identity.workingDirectory : claudeDirectory;
+  const directory = channel?.identity.client === "claude" ? channel.identity.workingDirectory || claudeDirectory : claudeDirectory;
   const result = await client.register(
     params.role,
     params.name,

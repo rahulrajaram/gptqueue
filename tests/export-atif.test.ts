@@ -1,5 +1,10 @@
 import { expect, it } from "vitest";
-import { exportAtif } from "../src/core/export-atif.js";
+import { exportAtif, exportAtifMain } from "../src/core/export-atif.js";
+
+it("accepts help only by itself", async () => {
+  expect(await exportAtifMain(["--help"])).toBe(0);
+  expect(await exportAtifMain(["--help", "extra"])).toBe(2);
+});
 
 const base = { schema_version: 1, client: "codex", timestamp: "2026-12-24T00:00:00Z",
   agent_name: "private-name", session_id: "private-token", pid: 8, cwd: "private-directory" };

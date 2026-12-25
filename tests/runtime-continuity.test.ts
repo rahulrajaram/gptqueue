@@ -13,7 +13,7 @@ import { runtimeContinuityKey, type RuntimeContinuityIdentity } from "../src/cor
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { sendMessage, sendMessageSchema } from "../src/mcp-server/tools/send-message.js";
 import { claudeRuntimeContinuity } from "../src/claude/mcp-record.js";
-import { channelRuntimeIdentity, registerAgent, registerAgentSchema, RUNTIME_IDENTITY_META_KEY } from "../src/mcp-server/tools/register-agent.js";
+import { channelClaudeDirectory, CLAUDE_DIRECTORY_META_KEY, channelRuntimeIdentity, registerAgent, registerAgentSchema, RUNTIME_IDENTITY_META_KEY } from "../src/mcp-server/tools/register-agent.js";
 import { localRuntimeIdentity, runtimeIdentityMeta } from "../src/mcp-server/daemon-proxy.js";
 import { flushTestKeys } from "./helpers/redis-test-utils.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
@@ -172,6 +172,17 @@ describe("runtime continuity across a restart (ID-5)", () => {
   describe("register_agent runtime_identity (clients that cannot declare a host identity)", () => {
     const register = (client: RedisClient, name: string, runtime_identity?: Record<string, unknown>, meta?: Record<string, unknown>) =>
       registerAgent(client, registerAgentSchema.parse({ name, role: "both", description: "d", ...(runtime_identity ? { runtime_identity } : {}) }), channelRuntimeIdentity(meta));
+    it("validates discovery paths and falls back when Claude omits its directory", async () => {
+      const parse = (path: string) => channelClaudeDirectory({ [CLAUDE_DIRECTORY_META_KEY]: path });
+      for (const path of ["relative", "/a\nb", "/a\u0085b", "/a\u2028b", "/a\u202eb"]) expect(parse(path)).toBeUndefined();
+      for (const path of ["/repo", "C:\\repo", "\\\\host\\share"]) expect(parse(path)).toBe(path);
+      const client = actor();
+      const spy = vi.spyOn(client, "register");
+      await registerAgent(client, registerAgentSchema.parse({ role: "both", name: "fallback-dir", description: "d" }),
+        channelRuntimeIdentity({ [RUNTIME_IDENTITY_META_KEY]: { client: "claude", runtime_id: "session:abc" } }), "/repo");
+      expect(spy.mock.calls[0]?.[3]).toMatchObject({ working_directory: "/repo" });
+    });
+
     const captureStderr = async (run: () => Promise<void>): Promise<string> => {
       const writes: string[] = [];
       const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { writes.push(String(chunk)); return true; });

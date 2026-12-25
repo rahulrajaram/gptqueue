@@ -333,9 +333,10 @@ it("keeps a hook binding completed during discovery", async () => {
   expect(bind).not.toHaveBeenCalled();
 });
 
-it("honors a terminal nextCursor on a full page even with an echoed cursor", async () => {
+it.each([{ nextCursor: null, cursor: "echo" }, { next_cursor: null, cursor: "echo" }, { cursor: null }])(
+  "honors terminal pagination on a full page %j", async (terminal) => {
   const ids = [own, ...Array.from({ length: 31 }, (_, i) => "other" + i)];
   const client = rpc(Object.fromEntries(ids.map(id => [id, { status: "ok", agent: id === own ? agent : "other", runtime: null }])));
-  client.request.mockImplementationOnce(async () => ({ data: ids, nextCursor: null, cursor: "echo" }));
+  client.request.mockImplementationOnce(async () => ({ data: ids, ...terminal }));
   expect(await findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000))).toBe(own);
 });

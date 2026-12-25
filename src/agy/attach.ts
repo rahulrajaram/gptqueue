@@ -396,7 +396,7 @@ export const runAgyAttachCli = async (
       // AND its LS address still matches the current LS (REQ-01, REQ-06).
       const explicitMismatch = parsed.explicitName !== null && existing.mailbox !== parsed.explicitName;
       const lsChanged = existing.ls_address !== validatedLs.value;
-      if (hookDeadline !== undefined && (!lsChanged || registrationOnly)) {
+      if (hookDeadline !== undefined && !explicitMismatch && (!lsChanged || registrationOnly)) {
         return { stdout: "", stderr: "", exitCode: 0 };
       }
       if (!explicitMismatch && !lsChanged) {
