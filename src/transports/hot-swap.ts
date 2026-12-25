@@ -38,7 +38,10 @@ async function health(port: number) {
   const response = await fetch(`http://${host}:${port}/health`, {
     signal: AbortSignal.timeout(2500), redirect: "error",
   });
-  if (!response.ok) throw new Error("health check failed");
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error("health check failed");
+  }
   return z.object({ status: z.literal("ok"), sessions: z.number().int().nonnegative() }).parse(await response.json());
 }
 

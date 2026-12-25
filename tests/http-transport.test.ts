@@ -1143,3 +1143,14 @@ it("keeps MCP claims, live waits and relay sockets on their owners across switch
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60000);
+
+it("releases a failed health probe before reporting a rejected switch", async () => {
+  const cancel = vi.fn();
+  const failed = new Response(new ReadableStream({ cancel }), { status: 503 });
+  const fetchProbe = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(failed);
+  try {
+    const router = createRouter({ listen: { port: 8101 }, blue: { port: 18101 }, green: { port: 18102 } });
+    await expect(router.select("green")).rejects.toThrow("health check failed");
+    expect(cancel).toHaveBeenCalledOnce();
+  } finally { fetchProbe.mockRestore(); }
+});
