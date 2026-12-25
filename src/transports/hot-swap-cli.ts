@@ -1,3 +1,4 @@
+import { listenRelay } from "./relay-listener.js";
 import { readFileSync } from "node:fs";
 import { once } from "node:events";
 import { configSchema, createRouter, type Slot } from "./hot-swap.js";
@@ -24,8 +25,7 @@ await select(initial);
 router.http.listen(config.listen.port, "127.0.0.1");
 await once(router.http, "listening");
 if (config.listen.relay) {
-  router.relay.listen(config.listen.relay);
-  await once(router.relay, "listening");
+  await listenRelay(router.relay, config.listen.relay);
 }
 console.log(JSON.stringify({ event: "listening", port: config.listen.port }));
 const switchTo = (slot: Slot) => {
@@ -34,3 +34,10 @@ const switchTo = (slot: Slot) => {
 process.on("SIGHUP", () => switchTo("blue"));
 process.on("SIGUSR2", () => switchTo("green"));
 process.on("SIGWINCH", () => { void report("blue"); void report("green"); });
+
+const stop = () => {
+  router.http.close();
+  if (router.relay.listening) router.relay.close();
+};
+process.once("SIGTERM", stop);
+process.once("SIGINT", stop);

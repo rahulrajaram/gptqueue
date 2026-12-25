@@ -42,3 +42,7 @@ Selection probes HTTP health, authentication when configured, MCP initialization
 After a switch, request status. Only stop an inactive slot after a fresh status event reports drained=true, with no intervening switches. An unreachable slot is not proof of drainage. Counts cover HTTP sessions, requests including streams, and relay sockets. Durable claims remain in Redis and follow their normal lease lifecycle. No requests are replayed or claims transferred. Check outstanding work separately before retiring a release with incompatible state.
 
 This mechanism covers planned application changes. It cannot preserve open streams through a router or backend crash, a Redis migration, or a forced restart. The standard runtime activation script still restarts services. Do not use that path on the router or a draining slot.
+
+## Supervised relay restarts
+
+Keep the front socket in an owner-only directory (mode 0700) and use a single supervisor for that endpoint. SIGTERM and SIGINT close the listeners and allow existing connections to finish. After an abrupt exit, startup retries a busy path once only if the socket belongs to this user, the connection is refused, and the file identity is unchanged. An active listener, a regular file, or ambiguous ownership blocks startup. Investigate the conflicting path before retrying.
