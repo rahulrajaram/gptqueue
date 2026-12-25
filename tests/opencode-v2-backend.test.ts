@@ -267,3 +267,35 @@ it("does not retry a creation lookup after plugin disposal", async () => {
   await new Promise(resolve => setImmediate(resolve));
   expect(host.ctx.session.get).toHaveBeenCalledTimes(1);
 });
+
+it("recovers a verified new session on the next execution event after lookup retries expire", async () => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let resume!: () => void;
+  const restored = new Promise<void>(resolve => { resume = resolve; });
+  let created!: () => void;
+  const processed = new Promise<void>(resolve => { created = resolve; });
+  host.ctx.event.subscribe = async function* ({ signal }) {
+    yield { type: "session.created", data: { sessionID: id } };
+    created();
+    await restored;
+    yield { type: "session.execution.succeeded", data: { sessionID: id } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const get = vi.mocked(host.ctx.session.get);
+  get.mockRejectedValue(new Error("temporary outage"));
+  const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  const redis = new Redis(testRedisUrl());
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const dispose = await setupOpenCodeV2(host.ctx);
+  try {
+    await processed;
+    await vi.advanceTimersByTimeAsync(32_000);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("failed after 5 attempts"));
+    vi.useRealTimers();
+    get.mockResolvedValue({ id, location: host.ctx.location });
+    resume();
+    const key = SESSION_KEYS.runtimeBinding(`gptqueue-opencode-${id}`);
+    await vi.waitFor(async () => expect(await redis.get(key)).not.toBeNull(), { timeout: 4000 });
+  } finally { vi.useRealTimers(); resume(); await dispose(); log.mockRestore(); await redis.quit(); }
+});

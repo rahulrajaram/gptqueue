@@ -532,7 +532,7 @@ export class RedisClient {
       -- Registration audit (F3): the session now holds the target name.
       local client = type(sourceReg.metadata) == 'table' and sourceReg.metadata.client or nil
       local runtime = ARGV[6]
-      if client == 'codex' or client == 'pi' or client == 'claude' then runtime = client
+      if client == 'codex' or client == 'pi' or client == 'claude' or client == 'agy' or client == 'opencode' then runtime = client
       elseif type(client) == 'string' and client ~= '' then runtime = 'unknown' end
       local cwd = ARGV[8]
       if type(sourceReg.metadata) == 'table' and type(sourceReg.metadata.working_directory) == 'string' then cwd = sourceReg.metadata.working_directory end

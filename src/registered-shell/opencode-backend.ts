@@ -210,14 +210,17 @@ export const createOpenCodeBackend = async (
     };
     if (!unavailable) await superviseActivation();
 
+    let promotion: Promise<void> | undefined;
     const boundClient = client;
     return Object.freeze({
       // The first tool call can create this backend before session.created.
       // Promote in place to preserve the mailbox and any outstanding claims.
       enableActivation: async () => {
+        if (promotion) return promotion;
         if (!unavailable || stopping.signal.aborted) return;
         unavailable = undefined;
-        await superviseActivation();
+        promotion = superviseActivation();
+        await promotion;
       },
       callTool: (name: string, args: Readonly<Record<string, unknown>>, signal?: AbortSignal) =>
         boundClient.callTool({ name, arguments: { ...args } }, undefined, signal ? { signal } : undefined),

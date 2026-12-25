@@ -78,6 +78,12 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   // Tool and context callbacks can outpace the creation handler. Every
   // validated lookup must see the creation marker before binding a backend.
   const creating = new Set<string>();
+  // After the automatic retry budget, permit the next native event to
+  // retry a bounded number of unverified creations. This grants no wake
+  // ownership until the directory and parent have both been validated.
+  const suspended = new Set<string>();
+  const pending = (id: string) => creating.has(id) || suspended.has(id);
+  const forget = (id: string) => { creating.delete(id); suspended.delete(id); };
   const enrolled = (id: string) => wakeSessionIds.includes(id) || fresh.has(id);
   const probeBudget = (value: unknown, fallback: number) => z.number().int().min(1).max(5_000).catch(fallback).parse(value);
   const idleProbeMs = probeBudget(ctx.options.wakeIdleProbeMs, 250);
@@ -103,7 +109,10 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     if (session.id !== sessionID || !isAbsolute(session.location.directory) || resolve(session.location.directory) !== directory) {
       throw new OpenCodeSessionLocationError(CONTEXT_SCOPE);
     }
-    if (creating.delete(sessionID) && session.parentID == null) fresh.add(sessionID);
+    if (pending(sessionID)) {
+      forget(sessionID);
+      if (session.parentID == null) fresh.add(sessionID);
+    }
     return { id: session.id, directory, parent: session.parentID };
   };
   // Only ownership operations use the legacy facade; wake uses the native V2 port.
@@ -117,8 +126,15 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   } };
   const hooks = createOpenCodePlugin({ client, directory }, {
     redisUrl,
-    needsSessionValidation: id => creating.has(id),
-    onBindingAbandoned: id => { creating.delete(id); },
+    needsSessionValidation: pending,
+    onBindingAbandoned: (id, reason) => {
+      const retryable = reason === "exhausted" && pending(id);
+      forget(id);
+      if (retryable) {
+        if (suspended.size >= BOOTSTRAP_LIMIT) suspended.delete(suspended.values().next().value!);
+        suspended.add(id);
+      }
+    },
     bootstrapLimit: BOOTSTRAP_LIMIT,
     bootstrapSessionIds: wakeSessionIds,
     runtimeOptions: { acceptedIdleTicks },
@@ -130,7 +146,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   });
   const stop = new AbortController();
   let disposal: Promise<void> | undefined;
-  const dispose = () => { stop.abort(); creating.clear(); return disposal ??= hooks.dispose(); };
+  const dispose = () => { stop.abort(); creating.clear(); suspended.clear(); return disposal ??= hooks.dispose(); };
   try {
     // Subscribe before awaiting the host's tool and context registration.
     // Otherwise a session opened during setup can miss its creation event.
@@ -148,13 +164,17 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
         if (!event.success) continue;
         const id = event.data.data.sessionID;
         try {
+          if (suspended.has(id) && event.data.type.startsWith("session.execution.")) {
+            await hooks["chat.message"]({ sessionID: id });
+            if (stop.signal.aborted) return;
+          }
           if (event.data.type === "session.created") {
             if (auto && /^ses_[a-zA-Z0-9]+$/u.test(id)) creating.add(id);
             try {
               await readSession(id, stop.signal);
             } catch (error) {
               if (error instanceof OpenCodeSessionLookupError) {
-                creating.delete(id);
+                forget(id);
                 if (error instanceof OpenCodeSessionLocationError) continue;
                 throw error;
               }
@@ -166,7 +186,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
             if (stop.signal.aborted) return;
             await hooks["chat.message"]({ sessionID: id });
           } else if (event.data.type === "session.deleted") {
-            creating.delete(id);
+            forget(id);
             fresh.delete(id);
             interruptedUntil.delete(id);
             await hooks.event({ event: { type: "session.deleted", properties: { info: { id, directory } } } });

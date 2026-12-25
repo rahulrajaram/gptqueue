@@ -65,9 +65,9 @@ export interface OpenCodePluginOptions {
   readonly bootstrapLimit?: number;
   /** Exact native IDs to look up and bind, with deferred retry on transient failure. */
   readonly bootstrapSessionIds?: readonly string[];
-  /** Base delay of the bounded retry for a session whose directory lookup failed transiently. */
   readonly needsSessionValidation?: (sessionID: string) => boolean;
-  readonly onBindingAbandoned?: (sessionID: string) => void;
+  readonly onBindingAbandoned?: (sessionID: string, reason: "exhausted" | "rejected") => void;
+  /** Base delay of the bounded retry for a session whose directory lookup failed transiently. */
   readonly deferredRetryMs?: number;
   /** Observes the load-time binding of pre-existing sessions (tests, diagnostics). */
   readonly onBootstrapped?: (result: OpenCodeBootstrapResult) => void;
@@ -394,7 +394,7 @@ export const createOpenCodePlugin = (
     if (deferred.get(sessionID)) clearTimeout(deferred.get(sessionID)!.timer);
     if (disposed) { deferred.delete(sessionID); return; }
     if (attempts > deferredLimit) {
-      if (task === "bind") options.onBindingAbandoned?.(sessionID);
+      if (task === "bind") options.onBindingAbandoned?.(sessionID, "exhausted");
       deferred.delete(sessionID);
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} ${task === "close" ? "cleanup" : "left unbound: binding"} failed after ${deferredLimit} attempts; ${task === "close" ? "disposal retries cleanup" : "the next hook for it retries"}`);
       return;
@@ -429,7 +429,7 @@ export const createOpenCodePlugin = (
     catch (error) {
       console.error(`[gptqueue] OpenCode session ${JSON.stringify(sessionID)} dropped: ${error instanceof Error ? error.message : String(error)}`);
       if (error instanceof OpenCodeSessionLookupError) {
-        options.onBindingAbandoned?.(sessionID);
+        options.onBindingAbandoned?.(sessionID, "rejected");
         const pending = deferred.get(sessionID);
         if (pending) clearTimeout(pending.timer);
         deferred.delete(sessionID);
