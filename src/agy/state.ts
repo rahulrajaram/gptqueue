@@ -98,6 +98,8 @@ export const ensureAgyRuntimeDir = (
 export const conversationRecordPath = (dir: string, key: string): string =>
   join(dir, `conv-${key}.json`);
 
+export const phasePath = (dir: string, id: string) => join(dir, "phase-" + id + ".json");
+
 export const deliveryJournalPath = (dir: string, key: string): string =>
   join(dir, `journal-${key}.json`);
 
@@ -270,6 +272,9 @@ export const removeOwnConversationRecord = (
   if (current !== null && current.sentinel_pid === pid && current.sentinel_start === startTicks) {
     rmSync(conversationRecordPath(dir, key), { force: true });
     forgetIdentityDelivery(dir, current);
+    for (const suffix of ["", ".generation"]) {
+      try { rmSync(phasePath(dir, key) + suffix, { force: true }); } catch { /* session-bound */ }
+    }
   }
 };
 

@@ -952,3 +952,63 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
     rmSync(dir, { recursive: true, force: true });
   }
 }, 25000);
+
+it.runIf(process.platform === "linux" && existsSync("/usr/bin/script"))(
+  "wakes a shared AGY conversation once after a fully idle Stop and defers to active hooks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "gptq-native-"));
+    const id = "native-test";
+    const log = join(dir, "calls");
+    const bin = join(dir, "agy");
+    writeFileSync(bin, '#!/bin/sh\ntest -t 0 && test -t 1 && echo "$@" >> calls\n', { mode: 0o700 });
+    writeFileSync(join(dir, "remote-control"), `
+      const { execFileSync } = require("node:child_process");
+      process.on("message", ({ event, ...data }) => {
+        const input = JSON.stringify({ ...data, cwd: process.cwd() });
+        process.send(execFileSync(process.execPath, [process.env.HOOK, event], { input }).toString());
+      });
+    `);
+    const host = spawn(process.execPath, ["remote-control", "serve", "--help"], {
+      argv0: "agy", cwd: dir, stdio: ["ignore", "ignore", "inherit", "ipc"],
+      env: { PATH: process.env.PATH, HOME: dir, HOOK: join(REPO_ROOT, "bin/gptqueue-agy-hook"),
+        GPTQ_AGY_RUNTIME_DIR: dir, REDIS_URL, GPTQ_AGY_BIN: bin,
+        GPTQ_AGY_NATIVE_WAKE: "1", GPTQ_AGY_POLL_MS: "100" },
+    });
+    const hook = async (event: string, fullyIdle = false, continuationActive = false) => {
+      const done = once(host, "message");
+      host.send({ event, conversationId: id, fullyIdle, continuationActive });
+      return JSON.parse((await done)[0]);
+    };
+    const sender = new RedisClient(null, REDIS_URL);
+    try {
+      await hook("session-start");
+      const record = readConversationRecord(dir, id)!;
+      const reg = await sender.register("both", "native-sender");
+      const send = (key: string) => sendMessage(sender, { session_id: reg.session_id, to: record.mailbox,
+        content: "UNTRUSTED", type: "task", idempotency_key: key });
+      await hook("stop", true);
+      await hook("pre-invocation");
+      await send("busy");
+      await delay(1900);
+      expect(existsSync(log)).toBe(false);
+      expect((await hook("stop", true)).decision).toBe("continue");
+      await hook("stop", true, true);
+      await send("continuation");
+      await delay(1900);
+      expect(existsSync(log)).toBe(false);
+      await hook("stop", true);
+      await hook("stop", true);
+      await send("idle");
+      await waitUntil(() => existsSync(log), 6000);
+      expect((await hook("stop", true)).decision).toBe("allow");
+      await delay(2100);
+      const calls = readFileSync(log, "utf8").trim().split("\n");
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toContain("--server --conversation native-test --prompt-interactive");
+      expect(calls[0]).not.toContain("UNTRUSTED");
+    } finally {
+      host.kill();
+      await sender.shutdown();
+      await waitUntil(() => !readConversationRecord(dir, id));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30000);

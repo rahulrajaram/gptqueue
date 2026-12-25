@@ -16,6 +16,7 @@ import {
 import { parseAttachArgs } from "../src/agy/attach.js";
 import { decideAgyHook, failOpenHookJson, normalizeAgyHookEvent, renderAgyHookDecision } from "../src/agy/hook.js";
 import { classifyGetConversationResponse } from "../src/agy/ls-client.js";
+import { beginHook, finishIdle, idlePermit } from "../src/agy/native-wake.js";
 import { prepareAgyEnvironment } from "../src/agy/mcp.js";
 import { decideLsLiveness, decideSentinelWake } from "../src/agy/sentinel.js";
 import {
@@ -407,4 +408,23 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
       }
     }
   });
+});
+
+it("rejects superseded, premature, expired and wrong-session native wake permits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-phase-"));
+  try {
+    const path = join(dir, "phase.json");
+    const record = { session_id: "original" };
+    const stop = beginHook(path)!;
+    expect(finishIdle(path, stop, record, 1000)).toBe(true);
+    expect(idlePermit(path, "original", 3000, 2499)).toBe(false);
+    expect(idlePermit(path, "original", 3000, 2500)).toBe(true);
+    expect(idlePermit(path, "replacement", 3000, 2500)).toBe(false);
+    expect(idlePermit(path, "original", 3000, 4000)).toBe(false);
+    beginHook(path);
+    expect(finishIdle(path, stop, record, 1000)).toBe(false);
+    expect(idlePermit(path, "original", 3000, 2500)).toBe(false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
