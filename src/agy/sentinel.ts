@@ -17,6 +17,7 @@ import { interactiveMetadata } from "../core/agent-discovery.js";
  *   terminates, `GetConversation` returns `404` (1st attempt), or `401`/`403` /
  *   transport failures reach `maxConsecutiveFailures` (REQ-01, AC-5).
  */
+import { beginHook, idlePermit, launchNativeWake } from "./native-wake.js";
 import { closeSync, lstatSync } from "node:fs";
 import { Redis } from "ioredis";
 import { isNameHeld } from "../claude/mcp-record.js";
@@ -40,8 +41,10 @@ import {
 } from "./ls-client.js";
 import {
   acquireAttachLock,
+  phasePath,
   conversationRecordPath,
   probeAgyInbox,
+  readConversationRecord,
   readDeliveryJournal,
   removeOwnConversationRecord,
   writeDeliveryJournal,
@@ -337,11 +340,16 @@ export const startAgySentinel = async (
     resolveClosed = r;
   });
 
+  const native = registrationOnly && config.sharedServer && !config.shared &&
+    process.env.GPTQ_AGY_NATIVE_WAKE === "1" && process.platform === "linux";
+  const phase = phasePath(config.runtimeDir, config.conversationId);
+  const controller = new AbortController();
   let shutdownPromise: Promise<void> | null = null;
   const shutdown = (): Promise<void> => {
     if (shutdownPromise !== null) return shutdownPromise;
     shuttingDown = true;
     shutdownPromise = (async () => {
+      controller.abort();
       clearInterval(livenessTimer);
       try {
         streamClient.disconnect();
@@ -382,7 +390,7 @@ export const startAgySentinel = async (
         await shutdown();
         return;
       }
-      if (registrationOnly) return;
+      if (registrationOnly && (!native || !idlePermit(phase, sessionId, sharedIdleMs))) return;
       const probed = await probeAgyInbox(client.adapterConnection, mailbox, sessionId);
       if (!probed.ok) return;
 
@@ -397,6 +405,28 @@ export const startAgySentinel = async (
         !hasPending && Date.now() - lastActivityMs >= idleExitMs;
       if (precheck.kind !== "wake" && !checkIdleExit) return;
 
+      if (native) {
+        if (precheck.kind !== "wake" || (probed.snapshot.unclaimed && !probed.snapshot.latest_event_id)) return;
+        const lock = await acquireAttachLock(config.runtimeDir, config.conversationId, { timeoutMs: 0 }).catch(() => null);
+        if (!lock) return;
+        try {
+          const fresh = await probeAgyInbox(client.adapterConnection, mailbox, sessionId);
+          if (!fresh.ok || (fresh.snapshot.unclaimed && !fresh.snapshot.latest_event_id)) return;
+          const owner = readConversationRecord(config.runtimeDir, config.conversationId);
+          if (shuttingDown || !checkLsProcessAlive() || owner?.session_id !== sessionId ||
+              owner.sentinel_pid !== process.pid || owner.cwd !== config.cwd ||
+              !idlePermit(phase, sessionId, sharedIdleMs)) return;
+          const current = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
+          const next = decideSentinelWake(fresh.snapshot, current, "RUN_STATE_IDLE");
+          if (next.kind !== "wake" || !beginHook(phase) ||
+              !writeDeliveryJournal(config.runtimeDir, next.nextJournal)) return;
+        } finally {
+          lock.release();
+        }
+        // A launch timeout is ambiguous. Never replay a potentially billable turn.
+        await launchNativeWake(agyBin, config.cwd, config.conversationId, controller.signal);
+        return;
+      }
       const lsOutcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
       });

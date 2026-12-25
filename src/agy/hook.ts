@@ -14,6 +14,7 @@
  * - Reports `TurnStateStore` `running` / `idle` under `runtime: "agy"` and
  *   AGY's native `conversationId` (REQ-11).
  */
+import { beginHook, finishIdle } from "./native-wake.js";
 import { lutimesSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Redis } from "ioredis";
@@ -25,6 +26,7 @@ import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
 import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
 import {
   acquireAttachLock,
+  phasePath,
   conversationRecordPath,
   noteIdentityDelivery,
   emptyDeliveryJournal,
@@ -110,6 +112,7 @@ export type AgyHookDecisionInput = Readonly<{
   record: AgyConversationRecord | null;
   probe: AgyProbeOutcome | null;
   journal: AgyDeliveryJournal;
+  nativeRequested?: boolean;
   watchPolicy: "require" | "off";
   nowIso?: string;
 }>;
@@ -139,7 +142,8 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
             "gptqueue: automatic attachment unavailable. A later lifecycle hook will retry.",
         });
       }
-      const wake = record.ls_address ? "" : "Idle wakes unavailable. ";
+      const wake = record.ls_address ? "" : input.nativeRequested
+        ? "Native wakes require a shared server and a fully idle Stop. " : "Idle wakes unavailable. ";
       if (probe === null || !probe.ok) {
         const detail = probe === null ? "not probed" : `${probe.code}: ${probe.message}`;
         return Object.freeze({
@@ -381,6 +385,9 @@ export const runAgyHook = async (
         runtimeDir = null;
       }
 
+      const phase = runtimeDir && conversationId && env.GPTQ_AGY_NATIVE_WAKE === "1"
+        ? phasePath(runtimeDir, conversationId) : null;
+      const token = phase && beginHook(phase);
       const candidateRecord =
         runtimeDir !== null && conversationId !== null
           ? readConversationRecord(runtimeDir, conversationId)
@@ -481,6 +488,7 @@ export const runAgyHook = async (
         record: liveRecord,
         probe,
         journal,
+        nativeRequested: Boolean(phase),
         watchPolicy: env.GPTQ_AGY_WATCH === "off" ? "off" : "require",
         nowIso: startedAtIso,
       });
@@ -500,6 +508,10 @@ export const runAgyHook = async (
             activeRedis = redis;
             try {
               await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "idle", new Date().toISOString());
+              if (phase && token && !timedOut && raw.fullyIdle === true && raw.continuationActive === false &&
+                  liveRecord.cwd === workspace && !liveRecord.ls_address && probe?.ok) {
+                finishIdle(phase, token, liveRecord);
+              }
             } finally {
               redis.disconnect();
               activeRedis = null;
