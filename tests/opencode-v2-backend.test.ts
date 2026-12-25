@@ -246,3 +246,24 @@ it("does not enroll a missing creation record on a later tool lookup", async () 
     expect((await host.call("gptqueue_get_runtime_status", id)).activation_ready).toBe(false);
   } finally { await dispose(); }
 });
+
+it("does not retry a creation lookup after plugin disposal", async () => {
+  const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
+  const id = host.ids[1]!;
+  let started!: () => void;
+  const pending = new Promise<void>(resolve => { started = resolve; });
+  host.ctx.event.subscribe = async function* () {
+    yield { type: "session.created", data: { sessionID: id } };
+  };
+  vi.mocked(host.ctx.session.get).mockImplementationOnce(async (_, options) => {
+    started();
+    return new Promise<never>((_, reject) => {
+      options!.signal!.addEventListener("abort", () => reject(new Error("disposed")), { once: true });
+    });
+  });
+  const dispose = await setupOpenCodeV2(host.ctx);
+  await pending;
+  await dispose();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(host.ctx.session.get).toHaveBeenCalledTimes(1);
+});

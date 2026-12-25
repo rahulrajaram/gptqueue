@@ -51,7 +51,7 @@ Add the `gptqueue` block alongside any existing hook groups:
    - The first conversation in a repository claims `agy-<repo>` (or `--name <mailbox>` / `GPTQ_AGENT_NAME` / `agy-agent-names.tsv`).
    - Additional concurrent conversations in the same repository automatically receive collision-free `gptqueue-shell-agy-<repo>-<conversation-prefix>` mailboxes unless `GPTQ_AGENT_SHARED=1` is set.
    - `gptqueue-agy-attach` exits synchronously after confirming the sentinel's registration handshake over an internal pipe, leaving `0` background tasks open in `agy` (`RUN_STATE_IDLE`).
-   - Every session-bound MCP tool call (`claim_tasks`, `acknowledge_tasks`, `acknowledge_messages`, `renew_claim`, `send_message`, `list_my_claims`) passes `session_id` provided by the SessionStart hook.
+   - Every session-bound MCP tool call (`claim_tasks`, `acknowledge_tasks`, `acknowledge_messages`, `renew_claim`, `send_message`, `list_my_claims`) passes `session_id` provided by SessionStart or a later recovery hook. After a quiet Stop recovery, the next PreInvocation supplies the new identity.
 3. **Coordinated Idle Wake & `Stop` Gate:**
    - When `agy` is `RUN_STATE_IDLE` and actionable mail arrives, the sentinel wakes the conversation via `agy agentapi send-message`.
    - When `agy` is mid-turn (`RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`), the sentinel defers delivery without marking the event consumed; `gptqueue-agy-hook stop` either surfaces the mail via `{"decision": "continue", "reason": "..."}` at turn end or the sentinel delivers it on the next `RUN_STATE_IDLE` check.

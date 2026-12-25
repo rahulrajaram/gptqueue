@@ -364,7 +364,7 @@ it("auto-watch rearms for new actionable mail without repeating a wake", async (
   const agent = "auto-" + randomUUID();
   const send = (type: string) => redis.rpush(SESSION_KEYS.queue(agent),
     JSON.stringify({ id: randomUUID(), to: agent, type, payload: { content: "fixture" } }));
-  const watch = () => watchInbox(REDIS_URL, agent, { automaticSession: agent, wakesOnly: true,
+  const watch = () => watchInbox(REDIS_URL, agent, { automaticSession: agent,
     timeoutSec: 0.2, blockMs: 50, giveUpAfterMs: 250, retryMs: 20 });
   try {
     await send("status");

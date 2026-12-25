@@ -254,6 +254,7 @@ describe("Codex runtime hook", () => {
     expect(outcomes).toHaveLength(2);
     expect(outcomes[0]).toMatchObject({ attempt: 1, outcome: "transport_error" });
     expect(outcomes[1]).toMatchObject({ outcome: "timeout", suppressed_retries: timestamps.length - 1 });
+    expect(outcomes[1]).not.toHaveProperty("cause");
   });
 
   it("logs outcome transitions with accurate suppressed_retries counts", async () => {
@@ -301,6 +302,8 @@ describe("Codex runtime hook", () => {
       `hook-codex-${session}-2026-11-15.jsonl`,
     ]);
 
+    const daily = join(dir, `hook-codex-${session}-2026-11-15.jsonl`);
+    await utimes(daily, now(), now());
     // Next day's fresh log file DOES prune the expired file.
     const nextDay = createHookLog("codex", session, "SessionStart", { dir, now: () => new Date("2026-11-16T10:00:00Z") });
     nextDay.emit("hook_binding_started", {});
@@ -336,4 +339,20 @@ it("attributes a deadline abort during a request to the RPC timeout", async () =
     log: { emit: (type, fields) => { if (type === "hook_binding_outcome") rows.push(fields); }, close: async () => {} },
   })).toBe(false);
   expect(rows.at(-1)).toMatchObject({ outcome: "timeout", terminal: true, cause: "rpc_timeout" });
+});
+
+it("pairs an in-flight retry timeout with its attempt", async () => {
+  const rows: unknown[] = [];
+  let first = true;
+  const rpc = { close: async () => undefined, request: async (_method: string, _input: unknown, signal: AbortSignal) => {
+    if (first) { first = false; throw new Error("connect ECONNREFUSED"); }
+    return new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+  } };
+  expect(await bindCodexHook(event(), rpc, { timeoutMs: 200, retryMs: 1,
+    log: { emit: (type, fields) => { rows.push({ type, ...fields }); }, close: async () => {} },
+  })).toBe(false);
+  expect(rows.slice(-2)).toMatchObject([
+    { type: "hook_binding_attempt", attempt: 2 },
+    { type: "hook_binding_outcome", attempt: 2, outcome: "timeout", terminal: true, cause: "rpc_timeout" },
+  ]);
 });

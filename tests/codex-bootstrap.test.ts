@@ -320,9 +320,19 @@ describe("paginated Codex discovery", () => {
 
 it("retries an inconclusive ownership probe instead of treating it as a negative", async () => {
   const client = rpc({ [own]: { status: "ok", agent, runtime: null }, [other]: undefined });
-  const diagnose = vi.fn();
-  expect(await findOwnCodexThread(client, agent, cwd, AbortSignal.timeout(1000), diagnose)).toBeUndefined();
-  expect(diagnose).toHaveBeenCalledWith("probe_unavailable");
+  const states: CodexBindingState[] = [];
+  const bind = vi.fn(async (value) => ({ activation_ready: true, runtime: value }));
+  const result = await bootstrapCodexBinding({ bind, status: () => ({}) }, agent, cwd, AbortSignal.timeout(1000), client,
+    { fastDelayMs: 1, onState: state => {
+      states.push(state);
+      if (state.last_binding_outcome === "probe_unavailable") {
+        client.request.mockImplementation(rpc({ [own]: { status: "ok", agent, runtime: null } }).request);
+      }
+    } });
+  expect(result).toBe(true);
+  expect(states).toContainEqual(expect.objectContaining({ readiness: "unbound_retrying", last_binding_outcome: "probe_unavailable" }));
+  expect(states.at(-1)).toMatchObject({ binding_attempts: 2, last_binding_outcome: "bound" });
+  expect(bind).toHaveBeenCalledOnce();
 });
 
 it("keeps a hook binding completed during discovery", async () => {

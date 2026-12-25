@@ -23,6 +23,7 @@ import { isExplicitWorker } from "../claude/worker-mode.js";
 import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
 import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
 import {
+  noteIdentityDelivery,
   emptyDeliveryJournal,
   ensureAgyRuntimeDir,
   isConversationRecordLive,
@@ -383,6 +384,10 @@ export const runAgyHook = async (
           : null;
       let liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
       const address = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
+      const configured = Boolean(env.ANTIGRAVITY_LS_ADDRESS || env.ANTIGRAVITY_CSRF_TOKEN);
+      if (configured && (!address.ok || !env.ANTIGRAVITY_CSRF_TOKEN)) {
+        return { stdout: failOpenHookJson(event), exitCode: 0 };
+      }
       if (liveRecord && address.ok && liveRecord.ls_address !== address.value) {
         liveRecord = null;
       }
@@ -413,7 +418,7 @@ export const runAgyHook = async (
           }
         }
         // Stop can recover an attachment without injecting its new identity.
-        if (liveRecord && !timedOut && env.GPTQ_AGY_WATCH !== "off") {
+        if (liveRecord && runtimeDir && !timedOut && env.GPTQ_AGY_WATCH !== "off" && noteIdentityDelivery(runtimeDir, liveRecord)) {
           const systemMessage = `GPTQueue mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
           return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }), exitCode: 0 };
         }
@@ -475,6 +480,10 @@ export const runAgyHook = async (
         }
       }
 
+      if (!timedOut && liveRecord && runtimeDir && (decision.kind === "inject" ||
+          (decision.kind === "continue" && decision.reason.includes(liveRecord.session_id)))) {
+        noteIdentityDelivery(runtimeDir, liveRecord);
+      }
       return { stdout: renderAgyHookDecision(event, decision), exitCode: 0 };
     } catch {
       return { stdout: failOpenHookJson(event), exitCode: 0 };

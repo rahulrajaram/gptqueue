@@ -400,13 +400,15 @@ export class RedisClient {
   }
 
   private readonly backgroundRefresh: boolean;
+  private readonly claudeDirectory?: string;
 
   constructor(
     agentName: string | null,
     redisUrl?: string,
-    options: { readonly backgroundRefresh?: boolean } = {},
+    options: { readonly backgroundRefresh?: boolean; readonly claudeDirectory?: string } = {},
   ) {
     this.binding = initialBinding(agentName);
+    this.claudeDirectory = options.claudeDirectory;
     this.backgroundRefresh = options.backgroundRefresh ?? true;
     this.queueBound = parseInt(
       process.env.GPTQ_QUEUE_BOUND || String(SESSION_DEFAULTS.DEFAULT_QUEUE_BOUND),
@@ -945,8 +947,8 @@ export class RedisClient {
       await this.releaseIfSuperseded(previousOwned);
     }
 
-    if (!metadata && process.env.GPTQ_CLAUDE_SESSION_RECORD === "1") {
-      metadata = interactiveMetadata("claude", process.cwd(), name);
+    if (!metadata && this.claudeDirectory) {
+      metadata = interactiveMetadata("claude", this.claudeDirectory, name);
     }
     // Legacy registry entry (for backward compat with old listAgents)
     const registration = {

@@ -20,7 +20,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { Redis } from "ioredis";
 import {
@@ -234,6 +234,21 @@ export const writeConversationRecord = (
   return writeSecureAtomic(conversationRecordPath(dir, key), `${JSON.stringify(record, null, 2)}\n`);
 };
 
+// One private, empty receipt per attachment. Concurrent hooks cannot both
+// announce the same recovery. Never put the mailbox session ID in a path.
+const identityReceipt = (dir: string, record: AgyConversationRecord) =>
+  join(dir, "announced-" + createHash("sha256").update(record.session_id).digest("hex"));
+
+export const noteIdentityDelivery = (dir: string, record: AgyConversationRecord): boolean => {
+  try {
+    writeFileSync(identityReceipt(dir, record), "", { flag: "wx", mode: 0o600 });
+    return true;
+  } catch (error) {
+    // Prefer repeating guidance to losing a recovered identity on I/O failure.
+    return (error as NodeJS.ErrnoException).code !== "EEXIST";
+  }
+};
+
 /** Compare-and-remove `conv-<key>.json` only when owned by `(pid, startTicks)`. */
 export const removeOwnConversationRecord = (
   dir: string,
@@ -246,6 +261,7 @@ export const removeOwnConversationRecord = (
   const current = readConversationRecord(dir, conversationId);
   if (current !== null && current.sentinel_pid === pid && current.sentinel_start === startTicks) {
     rmSync(conversationRecordPath(dir, key), { force: true });
+    rmSync(identityReceipt(dir, current), { force: true });
   }
 };
 

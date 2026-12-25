@@ -128,7 +128,7 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
   });
   const stop = new AbortController();
   let disposal: Promise<void> | undefined;
-  const dispose = () => { stop.abort(); return disposal ??= hooks.dispose(); };
+  const dispose = () => { stop.abort(); creating.clear(); return disposal ??= hooks.dispose(); };
   try {
     // Subscribe before awaiting the host's tool and context registration.
     // Otherwise a session opened during setup can miss its creation event.
@@ -157,8 +157,10 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
               }
               // Keep the marker for the factory's validated lookup and its
               // bounded deferred retries. Never enroll on an unverified ID.
+              if (stop.signal.aborted) return;
               if (!creating.has(id)) throw error;
             }
+            if (stop.signal.aborted) return;
             await hooks["chat.message"]({ sessionID: id });
           } else if (event.data.type === "session.deleted") {
             creating.delete(id);

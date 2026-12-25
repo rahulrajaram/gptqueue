@@ -92,9 +92,10 @@ export const bindCodexHook = async (
   let suppressedRetries = 0;
   let cause: string | undefined;
   let lastCause: string | undefined;
+  let requestTimedOut = false;
   const emitOutcome = (attemptNum: number, nextOutcome: HookBindingOutcome, terminal: boolean): void => {
     if (attemptNum === 1 || terminal || nextOutcome !== lastLoggedOutcome || cause !== lastCause) {
-      if (attemptNum > 1 && nextOutcome !== "timeout") {
+      if (attemptNum > 1 && (nextOutcome !== "timeout" || requestTimedOut)) {
         log.emit("hook_binding_attempt", { attempt: attemptNum });
       }
       log.emit("hook_binding_outcome", {
@@ -156,7 +157,7 @@ export const bindCodexHook = async (
       outcome = "not_ready";
     } catch (error) {
       cause = signal.aborted ? "rpc_timeout" : transportCause(error);
-      if (signal.aborted) { outcome = "timeout"; break; }
+      if (signal.aborted) { requestTimedOut = true; outcome = "timeout"; break; }
       outcome = "transport_error";
     }
     emitOutcome(attempt, outcome, false);
@@ -164,6 +165,7 @@ export const bindCodexHook = async (
     await delay(retryDelayMs, undefined, { signal }).catch(() => undefined);
   }
   if (signal.aborted || Date.now() >= deadline) outcome = "timeout";
+  if (outcome === "timeout" && !requestTimedOut) cause = undefined;
   emitOutcome(attempt, outcome, true);
   return false;
 };

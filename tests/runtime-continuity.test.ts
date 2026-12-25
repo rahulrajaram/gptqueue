@@ -5,6 +5,7 @@
  * tasks it received before the restart; a different runtime under the same
  * name is refused with RECIPIENT_REGISTRATION_CHANGED.
  */
+import { discoveryRecord, interactiveMetadata } from "../src/core/agent-discovery.js";
 import { randomUUID } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Redis } from "ioredis";
@@ -173,6 +174,10 @@ describe("runtime continuity across a restart (ID-5)", () => {
     const register = (client: RedisClient, name: string, runtime_identity?: Record<string, unknown>, meta?: Record<string, unknown>) =>
       registerAgent(client, registerAgentSchema.parse({ name, role: "both", description: "d", ...(runtime_identity ? { runtime_identity } : {}) }), channelRuntimeIdentity(meta));
     it("validates discovery paths and falls back when Claude omits its directory", async () => {
+      const windows = "C:\\project\\repo";
+      const metadata = interactiveMetadata("claude", windows, "example");
+      expect(discoveryRecord({ name: "example", role: "both", online: true, metadata }))
+        .toMatchObject({ working_directory: windows, label: expect.stringMatching(/^repo-claude-/u) });
       const parse = (path: string) => channelClaudeDirectory({ [CLAUDE_DIRECTORY_META_KEY]: path });
       for (const path of ["relative", "/a\nb", "/a\u0085b", "/a\u2028b", "/a\u202eb"]) expect(parse(path)).toBeUndefined();
       for (const path of ["/repo", "C:\\repo", "\\\\host\\share"]) expect(parse(path)).toBe(path);

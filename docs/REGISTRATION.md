@@ -32,6 +32,6 @@ gptqueue export-atif "$log" > trajectory.json
 gptqueue export-atif - < registrations.json > registration-trajectory.json
 ```
 
-The exporter emits [ATIF v1.8](https://docs.harborframework.com/agents/atif) system steps in time order, with a fresh trajectory session ID. The agent version identifies the GPTQueue exporter. No Redis access is required. The exporter accepts up to eight million input characters and rejects unknown event types and mixed sessions. Only normalized timestamps and allowlisted categories enter step text or metadata. Keep original logs private.
+The exporter emits [ATIF v1.8](https://docs.harborframework.com/agents/atif) system steps in time order, with a fresh trajectory session ID. The agent name is `gptqueue-<runtime>` and `agent.version` is the GPTQueue release version. No Redis access is required. The exporter accepts up to eight million input characters and rejects unknown event types and mixed sessions. Only normalized timestamps and allowlisted categories enter step text or metadata. Keep original logs private.
 
 This is a record of queue lifecycle observations. It cannot reconstruct prompts, model reasoning, tool arguments, missing events, or a complete native agent transcript.

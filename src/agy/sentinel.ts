@@ -461,7 +461,7 @@ export const startAgySentinel = async (
         return;
       }
       const now = Date.now();
-      if (registrationOnly || now - lastLsCheckMs < lsCheckMs) {
+      if (registrationOnly || (lsCheckMs > pollMs && now - lastLsCheckMs < lsCheckMs)) {
         return;
       }
       lastLsCheckMs = now;

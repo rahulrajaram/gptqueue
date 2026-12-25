@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { basename } from "node:path";
+import { basename, win32 } from "node:path";
 import { z } from "zod";
 
 export const discoveryClients = ["codex", "pi", "opencode", "agy", "claude"] as const;
@@ -8,7 +8,7 @@ export type DiscoveryClient = typeof discoveryClients[number];
 export const interactiveMetadata = (
   client: DiscoveryClient, working_directory: string, name: string, uuid: string | null = null,
 ): AgentDiscoveryMetadata => {
-  const project = basename(working_directory).toLowerCase().replace(/[^a-z0-9]+/gu, "-")
+  const project = (working_directory.startsWith("/") ? basename : win32.basename)(working_directory).toLowerCase().replace(/[^a-z0-9]+/gu, "-")
     .slice(0, 48).replace(/^-+|-+$/gu, "") || "root";
   const suffix = createHash("sha256").update(name).digest("hex").slice(0, 8);
   return Object.freeze({ label: `${project}-${client}-${suffix}`, client, working_directory, uuid });
@@ -42,7 +42,7 @@ const client = (value: unknown): DiscoveryClient | null =>
   discoveryClients.find((item) => item === value) ?? null;
 
 const directory = (value: unknown): string | null =>
-  typeof value === "string" && value.startsWith("/") ? value : null;
+  typeof value === "string" && win32.isAbsolute(value) ? value : null;
 
 const discoveryMetadata = (
   name: string,

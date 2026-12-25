@@ -184,7 +184,7 @@ export const watchInbox = async (url: string, agent: string, opts: Readonly<{ au
         // (COR-F3): nothing else recovers a replaced session's expired claims
         // while this session is idle, so ignoring them would strand the task.
         if (pending > 0 || expired > 0) {
-          if (!opts.wakesOnly) return { kind: "mail", pending, expired, wakeEligible: pending };
+          if (!opts.wakesOnly && !opts.automaticSession) return { kind: "mail", pending, expired, wakeEligible: pending };
           // Report the true wake-eligible count even when an expired claim
           // triggered the wake (COR-F3): run wakeScan first instead of
           // reporting wakeEligible=pending, which would mark status mail as

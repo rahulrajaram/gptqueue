@@ -22,13 +22,16 @@ export async function startStdioServer(registerAdapterTools?: (server: McpServer
   const workerSession = !process.argv[2] && isWorkerSession(process.env);
   const initialName = process.argv[2] || (workerSession ? null : process.env.GPTQ_AGENT_NAME) || null;
 
-  const redisClient = new RedisClient(null);
+  const redisClient = new RedisClient(null, undefined, {
+    claudeDirectory: !isWorkerSession(process.env) && process.env.GPTQ_CLAUDE_SESSION_RECORD === "1"
+      ? process.cwd() : undefined,
+  });
 
   const server = new McpServer({
     name: "gptqueue",
     version: VERSION,
   }, { instructions: initialName
-    ? "This connection registers automatically. Do not call register_agent. Use claim_tasks and acknowledge_tasks for reliable delivery."
+    ? `${GPTQUEUE_INSTRUCTIONS}\n\nThis connection registers automatically. Do not call register_agent again.`
     : GPTQUEUE_INSTRUCTIONS });
 
   registerTools(server, redisClient);

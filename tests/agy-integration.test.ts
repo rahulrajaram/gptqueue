@@ -728,6 +728,8 @@ it("automatically attaches once across concurrent starts and retries without a m
     expect(result.stdout).not.toMatch(/run_command|fake-hook-token/);
   }
   const replacement = await startMockLs();
+  const invalid = await start({ ANTIGRAVITY_LS_ADDRESS: "invalid" });
+  expect(invalid.stdout).not.toContain(record!.session_id);
   const partial = await start({ ANTIGRAVITY_LS_ADDRESS: replacement.lsAddress, ANTIGRAVITY_CSRF_TOKEN: "" });
   expect(partial.stdout).not.toContain(record!.session_id);
   const rename = await runAgyAttachCli(["--name", "agy-renamed"], ATTACH_BIN,
@@ -756,6 +758,7 @@ it("holds a registration without idle wake credentials only for a pinned owner",
     expect(recovered).toBeTruthy();
     const pre = await runAgyHook(["pre-invocation"], input, join(REPO_ROOT, "bin"), env);
     expect(pre.stdout).toContain(recovered!.session_id);
+    expect((await runAgyHook(["pre-invocation"], input, join(REPO_ROOT, "bin"), env)).stdout).toBe("{}");
     const result = await start();
     expect(result.stdout).toContain("Idle wakes unavailable");
     const record = readConversationRecord(dir, cid);
