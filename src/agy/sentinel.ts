@@ -17,7 +17,7 @@ import { interactiveMetadata } from "../core/agent-discovery.js";
  *   terminates, `GetConversation` returns `404` (1st attempt), or `401`/`403` /
  *   transport failures reach `maxConsecutiveFailures` (REQ-01, AC-5).
  */
-import { closeSync } from "node:fs";
+import { closeSync, lstatSync } from "node:fs";
 import { Redis } from "ioredis";
 import { isNameHeld } from "../claude/mcp-record.js";
 import { processAlive, readProcess } from "../claude/session-record.js";
@@ -39,6 +39,7 @@ import {
   type WakeSendResult,
 } from "./ls-client.js";
 import {
+  conversationRecordPath,
   probeAgyInbox,
   readDeliveryJournal,
   removeOwnConversationRecord,
@@ -52,6 +53,7 @@ export type SentinelConfig = Readonly<{
   runtimeDir: string;
   conversationId: string;
   lsAddress: string;
+  sharedServer?: boolean;
   lsPid: number | null;
   lsStart: string | null;
   projectId: string;
@@ -450,6 +452,9 @@ export const startAgySentinel = async (
     config.lsCheckIntervalMs ?? (config.lsPid === null || config.lsStart === null ? 30_000 : pollMs),
   );
   const idleExitMs = config.idleExitMs !== undefined && config.idleExitMs > 0 ? config.idleExitMs : 0;
+  // A shared server can outlive every terminal. Without a language-server
+  // endpoint, only lifecycle hooks can confirm that this conversation is active.
+  const sharedIdleMs = registrationOnly && config.sharedServer ? idleExitMs || 30 * 60_000 : 0;
   let lastActivityMs = Date.now();
   let lastLsCheckMs = 0;
 
@@ -461,6 +466,16 @@ export const startAgySentinel = async (
         return;
       }
       const now = Date.now();
+      if (sharedIdleMs && now - lastActivityMs >= sharedIdleMs) {
+        try {
+          const record = lstatSync(conversationRecordPath(config.runtimeDir, config.conversationId));
+          if (record.isFile()) lastActivityMs = Math.max(lastActivityMs, record.mtimeMs);
+        } catch { /* Missing record cannot renew the lease. */ }
+        if (now - lastActivityMs >= sharedIdleMs) {
+          await shutdown();
+          return;
+        }
+      }
       if (registrationOnly || (lsCheckMs > pollMs && now - lastLsCheckMs < lsCheckMs)) {
         return;
       }

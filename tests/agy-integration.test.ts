@@ -1,3 +1,5 @@
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { createServer as createTcpServer } from "node:net";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -856,3 +858,54 @@ it("retires a stale attachment receipt when the conversation record is replaced"
     expect(noteIdentityDelivery(dir, record)).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+it.runIf(process.platform === "linux")("registers a shared daemon hook and retires inactive conversations independently", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-server-"));
+  // Match Chasm's argv exactly, with no PID override or model involved.
+  writeFileSync(join(dir, "remote-control"), `
+    const { execFileSync } = require("node:child_process");
+    process.on("message", ({ event, id }) => {
+      const input = JSON.stringify({ conversationId: id, rootConversationId: id, cwd: process.cwd() });
+      execFileSync(process.execPath, [process.env.HOOK, event], { input });
+      process.send("done");
+    });
+  `);
+  const host = spawn(process.execPath, ["remote-control", "serve", "--help"], {
+    argv0: "agy", cwd: dir, stdio: ["ignore", "ignore", "inherit", "ipc"],
+    env: { PATH: process.env.PATH, HOME: dir, HOOK: join(REPO_ROOT, "bin/gptqueue-agy-hook"),
+      GPTQ_AGY_RUNTIME_DIR: dir, REDIS_URL, GPTQ_AGY_IDLE_EXIT_MS: "2500", GPTQ_AGY_POLL_MS: "100" },
+  });
+  const hook = async (id: string, event = "session-start") => {
+    const done = once(host, "message");
+    host.send({ id, event });
+    await done;
+  };
+  const first = "shared-first";
+  const second = "shared-second";
+  try {
+    await hook(first);
+    const a = readConversationRecord(dir, first);
+    expect(a?.ls_pid).toBe(host.pid);
+    expect(a?.ls_address).toBe("");
+    await hook(second);
+    const b = readConversationRecord(dir, second);
+    expect(b).toBeTruthy();
+    expect(b?.mailbox).not.toBe(a?.mailbox);
+    const before = lstatSync(conversationRecordPath(dir, second)).mtimeMs;
+    await delay(1300);
+    await hook(second, "pre-invocation");
+    expect(lstatSync(conversationRecordPath(dir, second)).mtimeMs).toBeGreaterThan(before);
+    await waitUntil(() => !readConversationRecord(dir, first));
+    expect(readConversationRecord(dir, second)?.session_id).toBe(b?.session_id);
+    await waitUntil(() => !readConversationRecord(dir, second));
+    await hook(first, "pre-invocation");
+    const recovered = readConversationRecord(dir, first);
+    expect(recovered?.ls_pid).toBe(host.pid);
+    expect(recovered?.session_id).not.toBe(a?.session_id);
+  } finally {
+    host.kill();
+    await waitUntil(() => !readConversationRecord(dir, first) && !readConversationRecord(dir, second));
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 25000);

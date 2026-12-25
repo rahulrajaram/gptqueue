@@ -14,6 +14,7 @@
  * - Reports `TurnStateStore` `running` / `idle` under `runtime: "agy"` and
  *   AGY's native `conversationId` (REQ-11).
  */
+import { lutimesSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Redis } from "ioredis";
 import { probeClient } from "../claude/inbox-probe.js";
@@ -23,6 +24,7 @@ import { isExplicitWorker } from "../claude/worker-mode.js";
 import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
 import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
 import {
+  conversationRecordPath,
   noteIdentityDelivery,
   emptyDeliveryJournal,
   ensureAgyRuntimeDir,
@@ -404,6 +406,13 @@ export const runAgyHook = async (
           const attached = readConversationRecord(runtimeDir, conversationId);
           if (isConversationRecordLive(attached, alive)) liveRecord = attached;
         }
+      }
+
+      if (liveRecord && !liveRecord.ls_address && runtimeDir && conversationId && workspace &&
+          liveRecord.cwd === workspace && env.GPTQ_AGY_WATCH !== "off") {
+        const now = new Date();
+        try { lutimesSync(conversationRecordPath(runtimeDir, conversationId), now, now); }
+        catch { /* A retiring sentinel may already have removed its record. */ }
       }
 
       if (event === "pre-invocation") {

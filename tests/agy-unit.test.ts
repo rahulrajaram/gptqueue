@@ -79,6 +79,22 @@ describe("AGY Go flag argv & ancestor classification", () => {
     }
   });
 
+  it("recognizes shared hook hosts but never walks past a nested worker", () => {
+    const daemon = { pid: 201, ppid: 1, start: "55" };
+    const child = { pid: 303, ppid: 201, start: "66" };
+    for (const argv of [["agy", "remote-control", "serve", "--help"], ["agy", "server", "run"]]) {
+      expect(detectAgyWorkerAncestor(201, () => argv, () => [daemon])).toBe(false);
+      expect(findAgyLanguageServerAncestor(201, {}, () => argv, () => [daemon]))
+        .toEqual({ pid: 201, startTicks: "55", sharedServer: true });
+      for (const command of [["agy", "-p", "job"], ["agy", "remote-control", "start"],
+        ["agy", "server", "status"], ["agy", "server", "restart"], ["agy", "agentapi", "send-message"]]) {
+        const read = (pid: number) => pid === 303 ? command : argv;
+        expect(detectAgyWorkerAncestor(303, read, () => [child, daemon])).toBe(true);
+        expect(findAgyLanguageServerAncestor(303, {}, read, () => [child, daemon])).toBeNull();
+      }
+    }
+  });
+
   it("detects headless worker ancestors vs interactive Language Server ancestors", () => {
     const fakeChain = [
       { pid: 300, ppid: 200, start: "999" },
