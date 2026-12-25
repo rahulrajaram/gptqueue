@@ -423,3 +423,17 @@ it("does not announce mail claimed between the wake snapshot and marker commit",
     expect(outcome.kind).toBe("timeout");
   } finally { snapshot.mockRestore(); await redis.quit(); }
 });
+
+it("reports a committed automatic wake without relying on another Redis command", async () => {
+  const redis = new Redis(REDIS_URL);
+  const agent = "auto-" + randomUUID();
+  const queue = SESSION_KEYS.queue(agent);
+  const unwatch = vi.spyOn(Redis.prototype, "unwatch").mockRejectedValue(new Error("connection lost after EXEC"));
+  try {
+    await redis.rpush(queue, JSON.stringify({ id: randomUUID(), to: agent, type: "task", payload: { content: "sample" } }));
+    const outcome = await watchInbox(REDIS_URL, agent, { automaticSession: agent, timeoutSec: 0.3,
+      blockMs: 50, giveUpAfterMs: 120, retryMs: 20 });
+    expect(outcome.kind).toBe("mail");
+    expect(unwatch).not.toHaveBeenCalled();
+  } finally { unwatch.mockRestore(); await redis.del(queue); await redis.quit(); }
+});

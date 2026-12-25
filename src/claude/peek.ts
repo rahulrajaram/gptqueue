@@ -144,7 +144,10 @@ const markAutomaticWake = async (redis: Redis, agent: string, session: string): 
   await redis.watch(SESSION_KEYS.queue(agent), CLAIM_KEYS.index(agent));
   try {
     return await commitAutomaticWake(redis, agent, session);
-  } finally { await redis.unwatch(); }
+  } catch (error) {
+    await redis.unwatch().catch(() => undefined);
+    throw error;
+  }
 };
 
 const commitAutomaticWake = async (redis: Redis, agent: string, session: string): Promise<boolean> => {
@@ -159,7 +162,9 @@ const commitAutomaticWake = async (redis: Redis, agent: string, session: string)
   `, 1, CLAIM_KEYS.index(agent)) as string[];
   const items = messages.map(({ id }, i) => ["mail", id, generations[2 * i] ?? "0", generations[2 * i + 1] ?? ""]);
   for (let i = 0; i < claims.length; i += 2) items.push(["claim", claims[i]!, claims[i + 1]!]);
-  if (!items.length) return false;
+  // EXEC clears WATCH even on contention. Never issue a fallible cleanup
+  // command between committing the markers and reporting the wake.
+  if (!items.length) { await redis.unwatch(); return false; }
   const batch = redis.multi();
   for (const item of items) {
     const key = createHash("sha256").update(JSON.stringify([session, agent, ...item])).digest("hex");

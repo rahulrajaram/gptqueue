@@ -128,6 +128,10 @@ export const setupOpenCodeV2 = async (ctx: OpenCodeV2Context): Promise<() => Pro
     redisUrl,
     needsSessionValidation: pending,
     onBindingAbandoned: (id, reason) => {
+      if (reason === "rejected") {
+        fresh.delete(id);
+        interruptedUntil.delete(id);
+      }
       const retryable = reason === "exhausted" && pending(id);
       forget(id);
       if (retryable) {

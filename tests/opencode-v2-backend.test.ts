@@ -229,11 +229,12 @@ it.each([false, true])("promotes a tools-only session after creation, transient 
   } finally { announce(); await dispose(); }
 });
 
-it("does not enroll a missing creation record on a later tool lookup", async () => {
+it.each([false, true])("leaves a definitively rejected session unenrolled after initial validation=%s", async validated => {
   const host = fixture({ wakeNewSessions: true, wakeSessionIds: [] });
   const id = host.ids[1]!;
   let complete!: () => void;
   const handled = new Promise<void>(resolve => { complete = resolve; });
+  if (validated) vi.mocked(host.ctx.session.get).mockResolvedValueOnce({ id, location: host.ctx.location });
   vi.mocked(host.ctx.session.get).mockRejectedValueOnce({ status: 404 });
   host.ctx.event.subscribe = async function* ({ signal }) {
     yield { type: "session.created", data: { sessionID: id } };
