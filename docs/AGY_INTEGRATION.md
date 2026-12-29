@@ -10,13 +10,15 @@ GPTQueue ships native, non-blocking support for Antigravity CLI (`agy`) across t
 
 ## 1. Configuration
 
+Replace `/absolute/path/to/gptqueue` with the installation directory on the machine running AGY.
+
 ### MCP Server (`~/.gemini/config/mcp_config.json`)
 
 ```json
 {
   "mcpServers": {
     "gptqueue": {
-      "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-mcp",
+      "command": "/absolute/path/to/gptqueue/bin/gptqueue-agy-mcp",
       "args": [],
       "env": {
         "REDIS_URL": "redis://127.0.0.1:6379/0"
@@ -33,9 +35,9 @@ Add the `gptqueue` block alongside any existing hook groups:
 ```json
 {
   "gptqueue": {
-    "SessionStart": [{"type": "command", "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook session-start", "timeout": 10}],
-    "PreInvocation": [{"type": "command", "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook pre-invocation", "timeout": 5}],
-    "Stop": [{"type": "command", "command": "/srv/agent-data/gptqueue/current/bin/gptqueue-agy-hook stop", "timeout": 10}]
+    "SessionStart": [{"type": "command", "command": "/absolute/path/to/gptqueue/bin/gptqueue-agy-hook session-start", "timeout": 10}],
+    "PreInvocation": [{"type": "command", "command": "/absolute/path/to/gptqueue/bin/gptqueue-agy-hook pre-invocation", "timeout": 5}],
+    "Stop": [{"type": "command", "command": "/absolute/path/to/gptqueue/bin/gptqueue-agy-hook stop", "timeout": 10}]
   }
 }
 ```
