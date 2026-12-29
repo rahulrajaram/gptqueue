@@ -138,7 +138,8 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         return Object.freeze({
           kind: "inject",
           systemMessage:
-            "gptqueue: automatic attachment unavailable. A later lifecycle hook will retry.",
+            "GPTQueue registration required because automatic attachment unavailable. A later lifecycle hook will retry. " +
+            "Do not reuse a session_id from another conversation. If still missing, run gptqueue-agy-attach once in this conversation's shell.",
         });
       }
       const wake = record.ls_address ? "" : "Idle wakes unavailable. ";
@@ -438,8 +439,10 @@ export const runAgyHook = async (
         liveRecord = null;
       }
       // AGY runs global hooks in its config directory, not the conversation workspace.
-      const workspace = typeof raw.cwd === "string" && isAbsolute(raw.cwd) && !raw.cwd.includes("\0")
-        ? resolve(raw.cwd) : null;
+      const path = raw.cwd ?? (Array.isArray(raw.workspacePaths) && raw.workspacePaths.length === 1
+        ? raw.workspacePaths[0] : null);
+      const workspace = typeof path === "string" && isAbsolute(path) && !path.includes("\0")
+        ? resolve(path) : null;
       // WATCH=off prevents new attachments only. Serialize renewal with
       // retirement, then retry normal attachment if expiry won the lock.
       if (liveRecord && !liveRecord.ls_address && runtimeDir && conversationId && workspace) {

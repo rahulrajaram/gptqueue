@@ -308,7 +308,12 @@ const safeToolCall = async <T>(call: () => Promise<T>) => {
   try {
     return await call();
   } catch (error) {
-    return stableToolError(error);
+    const result = stableToolError(error);
+    const detail = result.structuredContent.error;
+    if (!detail || typeof detail !== "object" || !("code" in detail) || !("message" in detail)) return result;
+    if (detail.code !== "AGENT_NOT_REGISTERED" && detail.code !== "SESSION_UNAVAILABLE") return result;
+    return toolResult({ status: "error", error: { ...detail,
+      message: detail.message + " " + AGY_CONNECT } }, true);
   }
 };
 
@@ -338,14 +343,13 @@ export const registerAgyMcpTools = (
       safeToolCall(async () => {
         const parsed = registerAgentSchema.parse(params);
         const dedicated = router.createOwnedClient();
-        const result = await registerAgent(dedicated, parsed);
-        const sid = dedicated.sessionId;
-        if (sid) {
-          router.recordOwnedSession(sid, dedicated);
-        } else {
-          await dedicated.shutdown().catch(() => undefined);
+        try {
+          const result = await registerAgent(dedicated, parsed);
+          if (dedicated.sessionId) router.recordOwnedSession(dedicated.sessionId, dedicated);
+          return result;
+        } finally {
+          if (!dedicated.sessionId) await dedicated.shutdown().catch(() => undefined);
         }
-        return result;
       }),
   );
 
@@ -358,6 +362,7 @@ export const registerAgyMcpTools = (
       safeToolCall(async () => {
         const parsed = sendMessageSchema.parse(params);
         return router.withSessionClient(parsed.session_id, async (client) => {
+          if (!parsed.session_id) client.requireRegistered();
           const result = await sendMessage(client, parsed);
           const sender = client.agentName;
           if (sender) {
@@ -629,8 +634,11 @@ export const registerAgyMcpTools = (
   );
 };
 
-export const AGY_MCP_INSTRUCTIONS =
-  `${GPTQUEUE_INSTRUCTIONS}\n\nLifecycle hooks normally register interactive conversations automatically. If no session_id is supplied and automatic attachment is disabled or unavailable, run gptqueue-agy-attach in the conversation shell or use register_agent for a standalone client. Pass the conversation’s session_id on every session-bound tool call so multiple conversations sharing this MCP server remain isolated.`;
+const AGY_CONNECT = "Use only the current conversation's hook session_id on every session-bound call. " +
+  "Discard inherited IDs on a fork. If missing, run gptqueue-agy-attach once in this conversation's own tool shell. " +
+  "For a standalone client without hooks, call register_agent once with a unique name. Never take over or share a parent's mailbox.";
+
+export const AGY_MCP_INSTRUCTIONS = `${AGY_CONNECT}\n\n${GPTQUEUE_INSTRUCTIONS}`;
 
 export const startAgyStdioServer = async (
   rawEnv: NodeJS.ProcessEnv = process.env,

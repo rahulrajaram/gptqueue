@@ -42,7 +42,7 @@ export const registerAgentSchema = z.object({
       `Agent name must have ${AGENT_NAME_RULE}.`
     )
     .describe(
-      "Name for this agent. Ask the user to choose one if not already known."
+      "Use your assigned name or choose a unique role name with a fresh suffix. Never borrow another conversation's mailbox."
     ),
   role: z
     .enum(["publisher", "consumer", "both"])

@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { Redis } from "ioredis";
 import { readOwnFile } from "../claude/session-record.js";
-import { checkHubInbox, hubConfig, HubDrift, nativeHub } from "./hub-watcher.js";
+import { checkHubInbox, hubConfig, HubDrift, hubPoller, nativeHub } from "./hub-watcher.js";
 import { hubJournalDirs } from "./state.js";
 
 async function main() {
@@ -15,25 +15,17 @@ async function main() {
   const stop = new AbortController();
   process.once("SIGTERM", () => stop.abort());
   process.once("SIGINT", () => stop.abort());
-  let backoff = 0;
+  const check = (id: string) => checkHubInbox(redis, hub, dirs, id, config.pins[id]!, dry);
+  const poll = hubPoller(check);
   try {
     do {
-      let failed = false;
       for (const [id, pin] of Object.entries(config.pins)) {
         if (stop.signal.aborted) break;
-        try {
-          const outcome = await checkHubInbox(redis, hub, dirs, id, pin, dry);
-          if (dry || !["quiet", "busy", "changed"].includes(outcome)) console.log(pin.mailbox, outcome);
-          if (outcome === "uncertain" || outcome === "refused") throw new HubDrift();
-        } catch (error) {
-          if (error instanceof HubDrift || dry) throw error;
-          failed = true;
-        }
+        const outcome = dry ? await check(id) : await poll(id, Date.now());
+        if (outcome && (dry || !["quiet", "busy", "changed"].includes(outcome))) console.log(pin.mailbox, outcome);
       }
       if (dry) break;
-      if (failed && !backoff) console.error("Probe failed, backing off");
-      backoff = failed ? Math.min(60000, Math.max(5000, backoff * 2)) : 0;
-      await delay(backoff || 3000, undefined, { signal: stop.signal }).catch(() => {});
+      await delay(3000, undefined, { signal: stop.signal }).catch(() => {});
     } while (!stop.signal.aborted);
   } finally { redis.disconnect(); }
 }

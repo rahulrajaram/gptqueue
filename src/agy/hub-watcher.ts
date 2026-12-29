@@ -30,6 +30,27 @@ export const hubConfig = z.strictObject({
 type Config = z.infer<typeof hubConfig>;
 type Pin = z.infer<typeof pinSchema>;
 export class HubDrift extends Error {}
+export class PinUnavailable extends HubDrift {}
+
+// Track failures independently so one unavailable conversation never
+// delays another. Never retry an ambiguous dispatch for the same event.
+export function hubPoller(check: (id: string) => ReturnType<typeof checkHubInbox>) {
+  const retries = new Map<string, { due: number; wait: number }>();
+  return async (id: string, now: number) => {
+    const previous = retries.get(id);
+    if (previous && now < previous.due) return null;
+    try {
+      const result = await check(id);
+      retries.delete(id);
+      return result;
+    } catch (error) {
+      if (error instanceof HubDrift && !(error instanceof PinUnavailable)) throw error;
+      const wait = Math.min(60_000, (previous?.wait ?? 2500) * 2);
+      retries.set(id, { due: now + wait, wait });
+      return previous ? null : error instanceof PinUnavailable ? "pin unavailable" : "probe failed";
+    }
+  };
+}
 type Receipt = "accepted" | "refused" | "uncertain";
 // The CLI may echo request data. Only fixed categories may reach the log.
 export function classifyReceipt(code: number | null, out: string, err: string): Receipt {
@@ -117,10 +138,11 @@ export function nativeHub(config: Config, home = homedir()): Hub {
       headers: { "content-type": "application/json", "connect-protocol-version": "1", "x-antigravity-csrf-token": token },
       body: JSON.stringify({ conversationId: id }),
     });
-    if ([401, 403, 404].includes(r.status)) throw new HubDrift();
+    if ([401, 403].includes(r.status)) throw new HubDrift();
+    if (r.status === 404) throw new PinUnavailable();
     if (!r.ok) throw new Error("Hub unavailable");
     const data = await r.json() as { id?: string; metadata?: { rootConversationId?: string }; state?: { runState?: string } };
-    if (data.id !== id || data.metadata?.rootConversationId !== id) throw new HubDrift();
+    if (data.id !== id || data.metadata?.rootConversationId !== id) throw new PinUnavailable();
     if (data.state?.runState !== "RUN_STATE_IDLE") return null;
     return () => {
       const current = endpoint();
@@ -151,11 +173,12 @@ export function nativeHub(config: Config, home = homedir()): Hub {
 export async function checkHubInbox(redis: Redis, hub: Hub, dirs: readonly string[], id: string, pin: Pin, dryRun = false) {
   const check = async () => {
     for (const dir of dirs) {
-      if (unsafeRuntimeDir(dir) || isConversationRecordLive(readConversationRecord(dir, id))) throw new HubDrift();
+      if (unsafeRuntimeDir(dir)) throw new HubDrift();
+      if (isConversationRecordLive(readConversationRecord(dir, id))) throw new PinUnavailable();
     }
     const result = await probeAgyInbox(redis, pin.mailbox, null, 0, pin.registered_at);
     if (!result.ok) {
-      if (result.message === "Hub registration changed or inactive") throw new HubDrift();
+      if (result.message === "Hub registration changed or inactive") throw new PinUnavailable();
       throw new Error("Mailbox unavailable");
     }
     const s = result.snapshot;

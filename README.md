@@ -506,6 +506,7 @@ checks the current backlog again.
 
 | Request | Effect |
 | --- | --- |
+| `{"op":"pending"}` | Recheck eligible depth before waking an idle host. The opaque generation stays stable for unchanged deliveries and is null when empty. |
 | `{"op":"peek"}` | Read the first queued envelope as a JSON string or null. |
 | `{"op":"send","to":"worker","content":"Check build","idempotency_key":"build-42"}` | Send a task. Reuse the key only for retries of that task. |
 | `{"op":"claim","ttl_seconds":300}` | Claim one envelope. Save `claim_id` and parse `task` as JSON. Stop draining when `claimed` is false. |

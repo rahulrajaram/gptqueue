@@ -359,6 +359,8 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     });
     expect(detailsBadSession.isError).toBe(true);
     expect(JSON.stringify(detailsBadSession.content)).toContain("SESSION_UNAVAILABLE");
+    expect(JSON.stringify(detailsBadSession.content)).toContain("Discard inherited IDs");
+    expect(AGY_MCP_INSTRUCTIONS).toContain("MUST connect to GPTQueue at startup");
 
     // register_agent honors injected router redisUrl (Finding 4)
     const registeredManual = await mcpClient.callTool({
@@ -1060,3 +1062,59 @@ it("reserves one Hub reminder for an exact live pin without disclosing or assumi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it("isolates forked roots with inherited roles and registers a fresh shell on its first invocation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-fork-"));
+  const ids = ["parent-root", "fork-root", "fresh-root"];
+  const env = { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir, HOME: dir,
+    GPTQ_AGY_LS_PID: String(process.pid), GPTQ_AGENT_NAME: "agy-test-parent" };
+  const hook = (conversationId: string, event = "session-start", rootConversationId = conversationId) =>
+    runAgyHook([event], JSON.stringify({ conversationId, rootConversationId, workspacePaths: [dir] }),
+      join(REPO_ROOT, "bin"), env);
+  const router = createAgyClientRouter(REDIS_URL);
+  const server = new McpServer({ name: "agy-server", version: "1" });
+  const client = new Client({ name: "agy-client", version: "1" });
+  try {
+    registerAgyMcpTools(server, router);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    await hook("parent-root");
+    const parent = readConversationRecord(dir, "parent-root")!;
+    expect(parent?.mailbox).toBe(env.GPTQ_AGENT_NAME);
+    expect((await hook("fork-root", "session-start", "parent-root")).stdout).not.toContain(parent.session_id);
+    expect(readConversationRecord(dir, "fork-root")).toBeNull();
+    const first = await hook("fork-root");
+    const child = readConversationRecord(dir, "fork-root")!;
+    expect(first.stdout).toContain(child.session_id);
+    expect(first.stdout).not.toContain(parent.session_id);
+    await hook("fresh-root", "pre-invocation");
+    const records = ids.map(id => readConversationRecord(dir, id)!);
+    expect(new Set(records.map(r => r.mailbox)).size).toBe(3);
+    expect(new Set(records.map(r => r.session_id)).size).toBe(3);
+    await hook("fork-root");
+    expect(readConversationRecord(dir, "fork-root")?.session_id).toBe(child.session_id);
+    const send = { to: parent.mailbox, type: "task", content: "probe", idempotency_key: "fork-probe" };
+    const missing = await client.callTool({ name: "send_message", arguments: send });
+    expect(missing.isError).toBe(true);
+    expect(JSON.stringify(missing.content)).toContain("Discard inherited IDs");
+    const sent = await client.callTool({ name: "send_message", arguments: { ...send, session_id: child.session_id } });
+    expect(sent.isError).toBeFalsy();
+    const claim = (session_id: string) => client.callTool({ name: "claim_tasks", arguments: { session_id } });
+    expect((await claim(child.session_id)).structuredContent).toMatchObject({ claimed: false });
+    const received = (await claim(parent.session_id)).structuredContent as { claim: { claim_id: string; tasks: string[] } };
+    expect(received.claim.tasks.map(t => JSON.parse(t).from)).toEqual([child.mailbox]);
+    const ack = await client.callTool({ name: "acknowledge_tasks",
+      arguments: { session_id: parent.session_id, claim_id: received.claim.claim_id } });
+    expect(ack.isError).toBeFalsy();
+    expect((await claim(parent.session_id)).structuredContent).toMatchObject({ claimed: false });
+  } finally {
+    await client.close();
+    await server.close();
+    await router.shutdownAll();
+    for (const id of ids) {
+      if (readConversationRecord(dir, id)) await runAgyAttachCli(["--detach", "--conversation", id], ATTACH_BIN, env, dir);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

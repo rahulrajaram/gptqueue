@@ -51,6 +51,7 @@ Add the `gptqueue` block alongside any existing hook groups:
    - Shared terminals can run their hooks under `agy remote-control serve` or `agy server run`. GPTQueue pins the daemon PID and start time and keeps a separate registration for each conversation. Without an LS endpoint, each registration expires after 30 minutes without a matching lifecycle hook. Set `GPTQ_AGY_IDLE_EXIT_MS` to a positive number of milliseconds to change this interval. The next hook can register again. This mode supports Stop delivery only.
    - The first conversation in a repository claims `agy-<repo>` (or `--name <mailbox>` / `GPTQ_AGENT_NAME` / `agy-agent-names.tsv`).
    - Additional concurrent conversations in the same repository automatically receive collision-free `gptqueue-shell-agy-<repo>-<conversation-prefix>` mailboxes unless `GPTQ_AGENT_SHARED=1` is set.
+   - A new root with an inherited role already held by a live conversation in the same workspace gets a separate mailbox on automatic attachment. Use only the new hook session ID. Explicit `--name` requests remain strict. Without `cwd`, the hook accepts one absolute workspace path.
    - `gptqueue-agy-attach` exits synchronously after confirming the sentinel's registration handshake over an internal pipe, leaving `0` background tasks open in `agy` (`RUN_STATE_IDLE`).
    - Every session-bound MCP tool call (`claim_tasks`, `acknowledge_tasks`, `acknowledge_messages`, `renew_claim`, `send_message`, `list_my_claims`) passes `session_id` provided by SessionStart or a later recovery hook. After a quiet Stop recovery, the next PreInvocation supplies the new identity.
 3. **Coordinated Idle Wake & `Stop` Gate:**
@@ -144,9 +145,11 @@ Short CLI leases that begin inside the warning window no longer trigger an
 immediate expiry reminder.
 
 Use bounded restart backoff and prevent automatic restart on exit 78.
-Registration drift, a competing sentinel or uncertain dispatch requires
-inspection. Preserve the journals. Stop only this watcher to disable idle
-delivery. Reverify the pins after a runtime or registration change.
+An unavailable conversation or a competing sentinel delays only that pin.
+The watcher retries checks with backoff up to one minute. It never repeats
+a reserved dispatch after refusal or an uncertain receipt. Inspect those
+receipts and preserve the journals. A global trust failure stops the service.
+Reverify the pins after a runtime or registration change.
 
 For an approved same-build restart you can set `"reconnect": true` in the
 watcher configuration. After the old process exits, the watcher can follow

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
@@ -18,12 +19,13 @@ import { sendMessage, sendMessageSchema } from "../mcp-server/tools/send-message
 
 const usage = `gptqueue bridge MAILBOX RUNTIME_ID [GUEST_BIN [HOST_WAKE_BIN]] -- PROGRAM [ARGS...]
 Use absolute executable paths or "gptqueue" for GUEST_BIN. Keep stdin open.
-One JSON object per line. Operations: peek, send, claim, renew, reply, ack, release.
+One JSON object per line. Operations: pending, peek, send, claim, renew, reply, ack, release.
 Events: ready, inbox. See README for fields and ownership requirements.`;
 
 const claim_id = z.string().uuid();
 const ttl_seconds = claimTasksSchema.shape.ttl_seconds;
 const request = z.discriminatedUnion("op", [
+  z.strictObject({ op: z.literal("pending") }),
   z.strictObject({ op: z.literal("peek") }),
   z.strictObject({ op: z.literal("claim"), ttl_seconds }),
   z.strictObject({ op: z.literal("renew"), claim_id, ttl_seconds }),
@@ -38,6 +40,12 @@ const request = z.discriminatedUnion("op", [
 async function dispatch(client: RedisClient, input: z.infer<typeof request>) {
   const { agent, sessionId } = await bindSession(client);
   switch (input.op) {
+    case "pending": {
+      const items = await new InboxEvents(client.adapterConnection).pendingDeliveries(agent);
+      const keys = items.map(item => item.key);
+      return { status: "ok", depth: keys.length, generation: keys.length
+        ? createHash("sha256").update(JSON.stringify(keys)).digest("hex") : null };
+    }
     case "peek": {
       const [head] = await client.adapterConnection.lrange(SESSION_KEYS.queue(agent), 0, 0);
       return { status: "ok", head: head ?? null };

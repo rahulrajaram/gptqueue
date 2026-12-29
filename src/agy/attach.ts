@@ -451,6 +451,11 @@ export const runAgyAttachCli = async (
     );
     const upgrade = pins ? existing : null;
     const heldByOtherConversation = otherLive.some((r) => r.mailbox === target.mailbox);
+    // A fork may inherit the launcher's fixed role. Only an automatic
+    // hook with a known live sibling may fall back from an inherited name.
+    // Direct --name requests and unrelated name collisions still fail.
+    const inheritedRole = hookDeadline !== undefined && !parsed.explicitName && !shared &&
+      target.origin === "explicit" && otherLive.some(r => r.mailbox === target.mailbox && r.cwd === cwd);
     const pollMs = Number(env.GPTQ_AGY_POLL_MS);
 
     const remaining = hookDeadline === undefined ? undefined : hookDeadline - Date.now() - 100;
@@ -469,8 +474,8 @@ export const runAgyAttachCli = async (
           cwd,
           requestedMailbox: upgrade?.mailbox ?? target.mailbox,
           watchOwner: upgrade ?? undefined,
-          requestedOrigin: upgrade ? "explicit" : target.origin,
-          forceFallback: !upgrade && heldByOtherConversation && target.origin !== "explicit" && !shared,
+          requestedOrigin: upgrade ? "explicit" : inheritedRole ? "default" : target.origin,
+          forceFallback: !upgrade && heldByOtherConversation && (target.origin !== "explicit" || inheritedRole) && !shared,
           shared,
           redisUrl,
           livenessIntervalMs: Number.isFinite(pollMs) && pollMs >= 100 ? pollMs : 1_500,

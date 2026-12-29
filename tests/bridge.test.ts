@@ -103,7 +103,11 @@ exec "$@"
     await sendMessage(sender, { to: name, type: "status", content: "progress" });
     await new Promise(resolve => setTimeout(resolve, 2400));
     expect(JSON.parse((await next.command({ op: "peek" })).head).type).toBe("status");
+    expect(await next.command({ op: "pending" })).toEqual({ status: "ok", depth: 0, generation: null });
     await sendMessage(sender, { to: name, type: "task", content: "fresh" });
+    const snapshot = await next.command({ op: "pending" });
+    expect(snapshot).toEqual({ status: "ok", depth: 1, generation: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    expect(await next.command({ op: "pending" })).toEqual(snapshot);
     expect(await next.read()).toEqual({ event: "inbox", depth: 1 });
     await new Promise(resolve => setTimeout(resolve, 2400));
     expect((await next.command({ op: "peek" })).status).toBe("ok");

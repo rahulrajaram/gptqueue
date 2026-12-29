@@ -3,13 +3,30 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { checkHubInbox, classifyReceipt, hubConfig, HubDrift } from "../src/agy/hub-watcher.js";
+import { checkHubInbox, classifyReceipt, hubConfig, HubDrift, hubPoller, PinUnavailable } from "../src/agy/hub-watcher.js";
 import { hubJournalDirs, probeAgyInbox, readDeliveryJournal } from "../src/agy/state.js";
 import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { TaskClaimStore } from "../src/core/task-claim-store.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { sendMessage } from "../src/mcp-server/tools/send-message.js";
 import { testRedisUrl } from "./helpers/test-redis.js";
+
+it("backs off each unavailable binding independently and stops on shared trust failure", async () => {
+  const check = vi.fn(async (_id: string) => "quiet" as const)
+    .mockRejectedValueOnce(new PinUnavailable())
+    .mockRejectedValueOnce(new Error("timeout"));
+  const poll = hubPoller(check);
+  expect(await poll("one", 0)).toBe("pin unavailable");
+  expect(await poll("two", 0)).toBe("probe failed");
+  expect(await poll("three", 1)).toBe("quiet");
+  expect(await poll("one", 4900)).toBeNull();
+  expect(await poll("two", 4900)).toBeNull();
+  expect(check).toHaveBeenCalledTimes(3);
+  expect(await poll("one", 5000)).toBe("quiet");
+  expect(await poll("two", 5000)).toBe("quiet");
+  check.mockRejectedValueOnce(new HubDrift());
+  await expect(poll("three", 5000)).rejects.toThrow(HubDrift);
+});
 
 it("uses the same reservation order with or without an XDG runtime directory", () => {
   const expected = ["/run/user/25/gptqueue-agy", "/tmp/gptqueue-agy-25"];
