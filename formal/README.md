@@ -1,6 +1,6 @@
 # Model checking the GPTQueue session lifecycle
 
-CI checks 25 safety properties across five bounded models, including the
+CI checks 30 safety properties across six bounded models, including the
 [close and adoption race](#close-and-adoption) first reproduced on `bdaec76`.
 
 ## Running the checks
@@ -71,14 +71,34 @@ Replaying the seven corresponding ownership cases on `c606011` produced four
 failures. Both reversed-commit cases failed, as did same-session sharing and
 recovery after refusal. All seven passed on the merged implementation.
 
+### Fork identity and delivery
+
+The [fork model](ForkDelivery.tla) separates the actual caller (a child)
+from the session it presents and the mailbox name it declares. In
+`sessionOnly`, a child can present the parent's session, send a task and
+leave the parent to settle the reply. In `checked`, a child declaring its
+own name cannot complete that trace. A caller presenting **both** parent
+values can still do so. The shared transport has no independent caller
+identity in this model. The copied-pair witness makes that gap explicit.
+
+Four reachability checks exercise successful delivery, the copied pair,
+a reply stranded after attachment loses its route, and a task acknowledgment
+without a reply. These checks describe possibilities, not probabilities or
+progress guarantees. The model has one task, one correlated reply and a
+single route check. It abstracts the recipient's processing, assumes a
+working parent route and omits lease renewal, retries and concurrent claims.
+The [integration test](../tests/agy-integration.test.ts) checks the actual
+MCP guard, Redis routing and separate acknowledgments. Native idle delivery
+still requires a runtime test.
+
 ### What CI checks
 
-The [matrix](checks.json) checks 18 historical violations individually so the
+The [matrix](checks.json) checks 21 historical violations individually so the
 first violation cannot hide the next one. A historical failure requires TLC
 exit 12, the exact named invariant and a multistate trace containing the
 expected actions. Seven properties must hold on `dd3aec5` and three on
 `c606011`. The final checks require exhaustive completion with an empty queue.
-Six separate coverage runs must reach completed registration and reconnect,
+Besides the four fork witnesses, six coverage runs must reach completed registration and reconnect,
 reversed registration commits, successful same-session sharing, supersession
 with successful replacement, recovery after refusal, and a stale close
 that leaves the adopted session intact. A tool crash,
@@ -91,6 +111,7 @@ invalid specification or unexpectedly passing negative control fails the run.
 | [RuntimePublication](RuntimePublication.tla) | 3 | 57 | One same-session reconnect and one replacement registration, equal declaration rank and successful Redis operations. |
 | [RegistrationOrder](RegistrationOrder.tla) | 4 | 3,114 | Two overlapping successful registrations with distinct names and sessions on one client. |
 | [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,720 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
+| [ForkDelivery](ForkDelivery.tla) | 5 | 69 | One child, one parent, independent name and session choices, one task and one reply. |
 
 These are separate state spaces. The counts do not describe one combined system.
 Quiescent states are expected, so the runner disables deadlock checks. There is
