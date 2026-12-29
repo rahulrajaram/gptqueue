@@ -151,6 +151,10 @@ describe("Loopback LS validation & mailbox naming (REQ-01, REQ-15, REQ-18, REQ-2
     );
     expect(fallback).toBe("gptqueue-shell-agy-sample-repo-3b8b8bd4-6649-4879-92a2-05a03d9b45eb");
     expect(isValidGeneratedMailboxName(fallback)).toBe(true);
+    const generated = (id: string) => deriveConversationFallbackName("/demo", id, dir => dir);
+    const ids = ["fork-a", "fork_a", "Fork-A", "x".repeat(40) + "1", "x".repeat(40) + "2"];
+    expect(new Set(ids.map(generated)).size).toBe(ids.length);
+    expect(ids.map(generated).every(isValidGeneratedMailboxName)).toBe(true);
     expect(deriveDefaultAgyName("/workspace/" + "x".repeat(200), (d) => d).length).toBe(124);
   });
 

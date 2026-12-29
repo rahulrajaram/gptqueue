@@ -445,7 +445,7 @@ export const runAgyAttachCli = async (
       if (!pins && !await stopSentinel(existing, stopDeadline)) return stopping;
     }
 
-    const shared = env.GPTQ_AGENT_SHARED === "1";
+    const shared = target.origin !== "default" && env.GPTQ_AGENT_SHARED === "1";
     const otherLive = listLiveConversationRecords(runtimeDir, processAlive).filter(
       (r) => r.conversation_id !== conversationId,
     );
@@ -475,7 +475,8 @@ export const runAgyAttachCli = async (
           requestedMailbox: upgrade?.mailbox ?? target.mailbox,
           watchOwner: upgrade ?? undefined,
           requestedOrigin: upgrade ? "explicit" : inheritedRole ? "default" : target.origin,
-          forceFallback: !upgrade && heldByOtherConversation && (target.origin !== "explicit" || inheritedRole) && !shared,
+          forceFallback: !upgrade && !shared && (target.origin === "default" ||
+            (heldByOtherConversation && (target.origin === "names_file" || inheritedRole))),
           shared,
           redisUrl,
           livenessIntervalMs: Number.isFinite(pollMs) && pollMs >= 100 ? pollMs : 1_500,

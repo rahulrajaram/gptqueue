@@ -104,7 +104,7 @@ const formatCounts = (s: AgyInboxSnapshot): string =>
 const CONSUME_GUIDANCE = (mailbox: string, sessionId: string): string =>
   `Pass session_id: "${sessionId}" on every gptqueue MCP tool call (claim_tasks, acknowledge_tasks, acknowledge_messages, renew_claim, send_message, list_my_claims) so calls target ${quoteAgent(
     mailbox,
-  )}. Consume queued mail with claim_tasks, complete the work, and acknowledge_tasks with the claim_id (never receive_message).`;
+  )}. For tasks use expected_sender: ${quoteAgent(mailbox)}. Consume queued mail with claim_tasks, reply to tasks with result or error and in_reply_to, then acknowledge_tasks with the claim_id (never receive_message).`;
 
 export type AgyHookDecisionInput = Readonly<{
   event: Exclude<AgyHookEvent, "pre-invocation">;
@@ -138,7 +138,7 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         return Object.freeze({
           kind: "inject",
           systemMessage:
-            "GPTQueue registration required because automatic attachment unavailable. A later lifecycle hook will retry. " +
+            "GPTQueue registration required. The automatic attachment is unavailable. A later lifecycle hook will retry. " +
             "Do not reuse a session_id from another conversation. If still missing, run gptqueue-agy-attach once in this conversation's shell.",
         });
       }
@@ -161,7 +161,7 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
           `${wake}Inbox: ${formatCounts(s)}.` +
           (totalActionable > 0
             ? ` ${CONSUME_GUIDANCE(record.mailbox, record.session_id)}`
-            : ` Pass session_id: "${record.session_id}" on every gptqueue MCP tool call.`),
+            : ` Pass session_id: "${record.session_id}" on every gptqueue MCP tool call and expected_sender: ${quoteAgent(record.mailbox)} on tasks.`),
       });
     }
 
@@ -503,7 +503,7 @@ export const runAgyHook = async (
         }
         // Stop can recover an attachment without injecting its new identity.
         if (liveRecord && runtimeDir && !timedOut && noteIdentityDelivery(runtimeDir, liveRecord)) {
-          const systemMessage = `GPTQueue mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls.`;
+          const systemMessage = `GPTQueue mailbox ${quoteAgent(liveRecord.mailbox)}. Pass session_id: "${liveRecord.session_id}" on session-bound GPTQueue calls and expected_sender: ${quoteAgent(liveRecord.mailbox)} on tasks.`;
           return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage } }] }), exitCode: 0 };
         }
         return { stdout: "{}", exitCode: 0 };

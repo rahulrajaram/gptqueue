@@ -18,8 +18,9 @@
  * 4. On MCP server exit, disconnects borrowed per-`session_id` clients WITHOUT
  *    calling `closeCurrentSession()` so sentinel-owned sessions stay alive.
  */
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -52,13 +53,13 @@ import { unregisterAgent, unregisterAgentSchema } from "../mcp-server/tools/unre
 import {
   GPTQUEUE_INSTRUCTIONS,
   RECEIVE_MESSAGE_DESCRIPTION,
-  REGISTER_AGENT_DESCRIPTION,
 } from "../transports/setup-tools.js";
 import { VERSION } from "../version.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import {
   agyNamesFile,
   agyRuntimeDir,
+  deriveConversationFallbackName,
   deriveDefaultAgyName,
   detectAgyWorkerAncestor,
   isValidFixedMailboxName,
@@ -319,6 +320,7 @@ const safeToolCall = async <T>(call: () => Promise<T>) => {
 
 export type RegisterAgyToolsOptions = Readonly<{
   allowSessionMutation?: boolean;
+  cwd?: string;
 }>;
 
 /**
@@ -334,17 +336,28 @@ export const registerAgyMcpTools = (
 ): void => {
   const events = new InboxEvents(router.baseClient.adapterConnection);
 
+  const registration = registerAgentSchema.extend({
+    name: registerAgentSchema.shape.name.refine(isValidFixedMailboxName, "Reserved or invalid AGY role name")
+      .optional().describe("Omit for server-assigned identity. Only specify an explicitly assigned fixed role."),
+    working_directory: z.string().max(4096).refine(dir => isAbsolute(dir) && !dir.includes("\0"))
+      .optional().describe("Absolute conversation workspace for naming. Defaults to server directory."),
+    shared: z.literal(false).optional(),
+  });
   server.tool(
     "register_agent",
-    REGISTER_AGENT_DESCRIPTION,
-    registerAgentSchema.shape,
+    "[safety: writable] Standalone registration only. Omit name for a unique AGY mailbox. A live fixed name is refused. Use the returned name as expected_sender.",
+    registration.shape,
     WRITABLE,
     async (params) =>
       safeToolCall(async () => {
-        const parsed = registerAgentSchema.parse(params);
+        const { working_directory, ...parsed } = registration.parse(params);
+        // The workspace is a label only. Never execute Git in a caller-supplied path.
+        const dir = working_directory ?? parsed.runtime_identity?.working_directory ?? options.cwd ?? process.cwd();
+        const name = parsed.name ?? deriveConversationFallbackName(dir, randomUUID(), path => path);
         const dedicated = router.createOwnedClient();
         try {
-          const result = await registerAgent(dedicated, parsed);
+          // The Redis session transaction checks occupancy and claims the name atomically.
+          const result = await registerAgent(dedicated, { ...parsed, name, shared: false });
           if (dedicated.sessionId) router.recordOwnedSession(dedicated.sessionId, dedicated);
           return result;
         } finally {
@@ -353,16 +366,29 @@ export const registerAgyMcpTools = (
       }),
   );
 
+  const agySend = sendMessageSchema.extend({
+    expected_sender: sendMessageSchema.shape.to.optional().describe(
+      "Required for tasks (including omitted type). Exact mailbox from this conversation's own hook or registration. Never use a parent's identity.",
+    ),
+  });
   server.tool(
     "send_message",
-    "[safety: writable] Send a message to another GPTQueue inbox. Pass session_id from the conversation hook.",
-    sendMessageSchema.shape,
+    "[safety: writable] Tasks require expected_sender and session_id from this conversation. Replies return to that mailbox. Status and ping do not wake the recipient.",
+    agySend.shape,
     WRITABLE,
     async (params) =>
       safeToolCall(async () => {
-        const parsed = sendMessageSchema.parse(params);
+        const { expected_sender, ...parsed } = agySend.parse(params);
         return router.withSessionClient(parsed.session_id, async (client) => {
-          if (!parsed.session_id) client.requireRegistered();
+          const { agent } = await bindSession(client, parsed.session_id);
+          if (parsed.type === "task" && !expected_sender) {
+            return toolResult({ status: "error", error: { code: "EXPECTED_SENDER_REQUIRED",
+              message: "Supply expected_sender from this conversation's own registration. " + AGY_CONNECT } }, true);
+          }
+          if (expected_sender !== undefined && expected_sender !== agent) {
+            return toolResult({ status: "error", error: { code: "SENDER_MISMATCH",
+              message: "Session does not match expected_sender. Nothing sent. " + AGY_CONNECT } }, true);
+          }
           const result = await sendMessage(client, parsed);
           const sender = client.agentName;
           if (sender) {
@@ -516,7 +542,7 @@ export const registerAgyMcpTools = (
 
   server.tool(
     "acknowledge_tasks",
-    "[safety: writable] Acknowledge a previously claimed batch by claim_id. Pass session_id from the conversation hook.",
+    "[safety: writable] Settle a claimed batch locally. This sends no reply. Answer tasks first with result/error and in_reply_to set to the task ID.",
     acknowledgeTasksSchema.shape,
     WRITABLE,
     async (params) =>
@@ -604,6 +630,25 @@ export const registerAgyMcpTools = (
   );
 
   server.registerTool(
+    "get_delivery_status",
+    {
+      description: "[safety: readonly] Check one message at the recipient mailbox. Acknowledged means settled there. Check the reply separately. Missing history is inconclusive.",
+      inputSchema: z.object({
+        agent: sendMessageSchema.shape.to,
+        message_id: z.string().min(1).max(200),
+        session_id: z.string().min(1),
+      }).strict(),
+      annotations: READ_ONLY,
+    },
+    async ({ agent, message_id, session_id }) =>
+      safeToolCall(() => router.withSessionClient(session_id, async client => {
+        await bindSession(client, session_id);
+        const { status, evidence_at, snapshot } = await new AgentDiagnostics(client.adapterConnection).delivery(agent, message_id);
+        return toolResult({ agent, message_id, status, evidence_at, snapshot });
+      })),
+  );
+
+  server.registerTool(
     "get_agent_details",
     {
       description:
@@ -635,8 +680,9 @@ export const registerAgyMcpTools = (
 };
 
 const AGY_CONNECT = "Use only the current conversation's hook session_id on every session-bound call. " +
+  "Tasks require expected_sender from the same fresh registration. If you have only inherited context, register independently before sending. " +
   "Discard inherited IDs on a fork. If missing, run gptqueue-agy-attach once in this conversation's own tool shell. " +
-  "For a standalone client without hooks, call register_agent once with a unique name. Never take over or share a parent's mailbox.";
+  "Without hooks, call register_agent once with working_directory and omit name. Never take over or share a parent's mailbox.";
 
 export const AGY_MCP_INSTRUCTIONS = `${AGY_CONNECT}\n\n${GPTQUEUE_INSTRUCTIONS}`;
 
@@ -680,6 +726,7 @@ export const startAgyStdioServer = async (
     { instructions: AGY_MCP_INSTRUCTIONS },
   );
   registerAgyMcpTools(server, router, {
+    cwd,
     allowSessionMutation: process.env.GPTQ_AGY_ALLOW_SESSION_MUTATION === "1",
   });
 

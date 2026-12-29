@@ -188,9 +188,8 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     expect(bodyA.status).toBe("connected");
     expect(bodyB.status).toBe("connected");
     expect(bodyA.mailbox).not.toBe(bodyB.mailbox);
-    const names = [bodyA.mailbox, bodyB.mailbox].sort();
-    expect(names[0]).toBe("agy-demo-workspace");
-    expect(names[1]).toMatch(/^gptqueue-shell-agy-demo-workspace-/u);
+    expect(bodyA.mailbox).toBe(`gptqueue-shell-agy-demo-workspace-${cidA}`);
+    expect(bodyB.mailbox).toBe(`gptqueue-shell-agy-demo-workspace-${cidB}`);
     expect(bodyA.session_id).not.toBe(bodyB.session_id);
 
     // Record permissions 0600 and ZERO CSRF token persisted anywhere on disk
@@ -260,6 +259,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
         "send_message",
         "list_agents",
         "get_queue_status",
+        "get_delivery_status",
         "list_my_claims",
       ]),
     );
@@ -274,6 +274,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       name: "send_message",
       arguments: {
         session_id: regSender.session_id,
+        expected_sender: "agy-peer-sender",
         to: "agy-conv-alpha",
         content: "alpha-only-payload",
         type: "task",
@@ -286,6 +287,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       name: "send_message",
       arguments: {
         session_id: regSender.session_id,
+        expected_sender: "agy-peer-sender",
         to: "agy-conv-beta",
         content: "beta-only-payload",
         type: "task",
@@ -368,6 +370,17 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       arguments: { name: "agy-manual-role", role: "both", description: "manual test role" },
     });
     expect(registeredManual.isError).toBeFalsy();
+    const register = (name?: string, shared?: boolean) => mcpClient.callTool({ name: "register_agent",
+      arguments: { name, shared, working_directory: "/example/demo", role: "both", description: "test" } });
+    const generated = await Promise.all([register(), register()]);
+    const names = generated.map(r => (r.structuredContent as { name: string }).name);
+    expect(new Set(names).size).toBe(2);
+    for (const name of names) expect(name).toMatch(/^gptqueue-shell-agy-demo-[a-f0-9-]{36}$/);
+    expect((await register(String(names[0]))).isError).toBe(true);
+    expect((await register("agy-manual-role", true)).isError).toBe(true);
+    const race = await Promise.all([register("agy-test-exclusive"), register("agy-test-exclusive")]);
+    expect(race.filter(r => !r.isError)).toHaveLength(1);
+    expect(race.find(r => r.isError)?.structuredContent).toMatchObject({ error: { code: "AGENT_NAME_HELD" } });
 
     // T1.4: list_agents and get_queue_status never leak session_id
     const agentsRes = await mcpClient.callTool({ name: "list_agents", arguments: { name_prefix: "agy-conv-" } });
@@ -1098,16 +1111,43 @@ it("isolates forked roots with inherited roles and registers a fresh shell on it
     const missing = await client.callTool({ name: "send_message", arguments: send });
     expect(missing.isError).toBe(true);
     expect(JSON.stringify(missing.content)).toContain("Discard inherited IDs");
-    const sent = await client.callTool({ name: "send_message", arguments: { ...send, session_id: child.session_id } });
+    for (const type of [undefined, "task"]) {
+      const omitted = await client.callTool({ name: "send_message", arguments: { ...send, type, session_id: parent.session_id } });
+      expect(omitted.structuredContent).toMatchObject({ error: { code: "EXPECTED_SENDER_REQUIRED" } });
+    }
+    const inherited = await client.callTool({ name: "send_message",
+      arguments: { ...send, expected_sender: child.mailbox, session_id: parent.session_id } });
+    expect(inherited.structuredContent).toMatchObject({ error: { code: "SENDER_MISMATCH" } });
+    const sent = await client.callTool({ name: "send_message",
+      arguments: { ...send, expected_sender: child.mailbox, session_id: child.session_id } });
     expect(sent.isError).toBeFalsy();
+    const message_id = (sent.structuredContent as { message_id: string }).message_id;
+    const delivery = async (status: string) => {
+      const result = await client.callTool({ name: "get_delivery_status",
+        arguments: { agent: parent.mailbox, message_id, session_id: child.session_id } });
+      expect(result.structuredContent).toEqual({ agent: parent.mailbox, message_id, status,
+        snapshot: "bounded_non_atomic", evidence_at: expect.any(String) });
+    };
+    await delivery("queued");
     const claim = (session_id: string) => client.callTool({ name: "claim_tasks", arguments: { session_id } });
     expect((await claim(child.session_id)).structuredContent).toMatchObject({ claimed: false });
     const received = (await claim(parent.session_id)).structuredContent as { claim: { claim_id: string; tasks: string[] } };
     expect(received.claim.tasks.map(t => JSON.parse(t).from)).toEqual([child.mailbox]);
+    await delivery("claimed");
+    const reply = await client.callTool({ name: "send_message", arguments: {
+      session_id: parent.session_id, to: child.mailbox, content: "done", type: "result", in_reply_to: message_id,
+    } });
+    expect(reply.isError).toBeFalsy();
     const ack = await client.callTool({ name: "acknowledge_tasks",
       arguments: { session_id: parent.session_id, claim_id: received.claim.claim_id } });
     expect(ack.isError).toBeFalsy();
+    await delivery("acknowledged");
     expect((await claim(parent.session_id)).structuredContent).toMatchObject({ claimed: false });
+    expect((await claim(records[2]!.session_id)).structuredContent).toMatchObject({ claimed: false });
+    const answer = (await claim(child.session_id)).structuredContent as { claim: { claim_id: string; tasks: string[] } };
+    expect(answer.claim.tasks.map(t => JSON.parse(t).payload.in_reply_to)).toEqual([message_id]);
+    expect((await client.callTool({ name: "acknowledge_tasks",
+      arguments: { session_id: child.session_id, claim_id: answer.claim.claim_id } })).isError).toBeFalsy();
   } finally {
     await client.close();
     await server.close();

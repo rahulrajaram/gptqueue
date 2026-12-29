@@ -51,8 +51,8 @@ Add the `gptqueue` block alongside any existing hook groups:
 2. **Automatic conversation attachment**
    The standard terminal creates the conversation at the first turn. The hook uses the absolute workspace cwd in the event because the hook process can run in the configuration directory. SessionStart uses the attach lock and handshake directly. PreInvocation and Stop retry a missing or dead sentinel. Hooks require a conversation ID. When both LS inputs are absent, a pinned interactive AGY process can hold the registration with Stop delivery only. Idle wakes require both the loopback LS address and CSRF token. Partial or invalid configuration leaves the conversation unattached. Set GPTQ_AGY_WATCH=off to suppress automatic starts, including after manual detach. Explicit workers are excluded.
    - Shared terminals can run their hooks under `agy remote-control serve` or `agy server run`. GPTQueue pins the daemon PID and start time and keeps a separate registration for each conversation. Without an LS endpoint, each registration expires after 30 minutes without a matching lifecycle hook. Set `GPTQ_AGY_IDLE_EXIT_MS` to a positive number of milliseconds to change this interval. The next hook can register again. This mode supports Stop delivery only.
-   - The first conversation in a repository claims `agy-<repo>` (or `--name <mailbox>` / `GPTQ_AGENT_NAME` / `agy-agent-names.tsv`).
-   - Additional concurrent conversations in the same repository automatically receive collision-free `gptqueue-shell-agy-<repo>-<conversation-prefix>` mailboxes unless `GPTQ_AGENT_SHARED=1` is set.
+   - New automatic attachments use `gptqueue-shell-agy-<repo>-<conversation-id>` even for the first conversation. Existing live attachments keep their names. Generated names are exclusive.
+   - Fixed roles can be assigned via `--name <mailbox>`, `GPTQ_AGENT_NAME` or `agy-agent-names.tsv`. Only configured roles can opt into sharing via `GPTQ_AGENT_SHARED=1`.
    - A new root with an inherited role already held by a live conversation in the same workspace gets a separate mailbox on automatic attachment. Use only the new hook session ID. Explicit `--name` requests remain strict. Without `cwd`, the hook accepts one absolute workspace path.
    - `gptqueue-agy-attach` exits synchronously after confirming the sentinel's registration handshake over an internal pipe, leaving `0` background tasks open in `agy` (`RUN_STATE_IDLE`).
    - Every session-bound MCP tool call (`claim_tasks`, `acknowledge_tasks`, `acknowledge_messages`, `renew_claim`, `send_message`, `list_my_claims`) passes `session_id` provided by SessionStart or a later recovery hook. After a quiet Stop recovery, the next PreInvocation supplies the new identity.
@@ -62,6 +62,29 @@ Add the `gptqueue` block alongside any existing hook groups:
    - Both paths share an atomic `0600` per-conversation delivery journal (`journal-<conversationId>.json`) so each inbox event triggers at most one wake/continuation.
 
 ---
+
+### Registration and reply routing
+
+After a fork, discard inherited registration details. Wait for the new
+conversation's hook or attach in its own shell. Standalone clients without
+hooks call `register_agent` with `working_directory`, `role` and `description`.
+Omitting `name` lets the server assign a fresh UUID with an AGY directory
+prefix. Standalone registration is exclusive. Redis checks and reserves the
+name atomically. A live fixed role returns `AGENT_NAME_HELD`.
+
+Refresh the AGY MCP tool schema before upgrading clients. For a task,
+including when `type` is omitted, pass the newly registered mailbox name
+as `expected_sender` alongside its `session_id`. A missing or mismatched
+sender stops the send before enqueue. This catches mixed identities.
+A shared MCP connection cannot distinguish two callers presenting the
+same valid name and session together.
+
+Use `get_delivery_status` with your own `session_id`, the recipient's
+`agent` name and the returned `message_id` for a bounded status check.
+An acknowledgment settles a claim. To answer, send a `result` or `error`
+to the original sender with `in_reply_to` set to the task ID before
+acknowledging. The reply has its own message ID and delivery status.
+Status updates and pings do not wake idle agents.
 
 ### Enabling idle delivery for an existing CLI
 
