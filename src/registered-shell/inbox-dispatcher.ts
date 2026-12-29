@@ -77,11 +77,14 @@ export const startInboxDispatcher = async (
       message_id: record?.message_ids[0], code, turn_id: turnId });
   await trace("runtime_bound");
 
-  const createRecord = (ids: readonly string[], attempt: number, roundStart = 1): ActivationRecord => {
+  type Deliveries = Awaited<ReturnType<InboxEvents["pendingDeliveries"]>>;
+  const createRecord = (items: Deliveries, attempt: number, roundStart = 1): ActivationRecord => {
+    const keys = items.map(item => item.key);
     const now = new Date().toISOString();
     return Object.freeze({
-      operation_id: activationOperationId(agent, adapter.binding, ids, attempt),
-      message_ids: Object.freeze([...ids]), attempt, state: "pending", created_at: now, state_since: now, round_start: roundStart,
+      operation_id: activationOperationId(agent, adapter.binding, keys, attempt),
+      message_ids: items.map(item => item.id), delivery_keys: keys,
+      attempt, state: "pending", created_at: now, state_since: now, round_start: roundStart,
     });
   };
   /** A state change restarts the deadline clock; a same-state save keeps it. */
@@ -89,9 +92,9 @@ export const startInboxDispatcher = async (
     next === record.state ? { ...record } : { ...record, state: next, state_since: new Date().toISOString() });
   const roundExhausted = (record: ActivationRecord): boolean => record.attempt - (record.round_start ?? 1) + 1 >= maximum;
   /** The next bounded attempt for the same work, or exhaustion when the round is spent. */
-  const nextAttempt = (record: ActivationRecord, ids: readonly string[]): ActivationRecord => roundExhausted(record)
+  const nextAttempt = (record: ActivationRecord, items: Deliveries): ActivationRecord => roundExhausted(record)
     ? enter(record, "exhausted")
-    : createRecord(ids, record.attempt + 1, record.round_start ?? 1);
+    : createRecord(items, record.attempt + 1, record.round_start ?? 1);
 
   /** Lease loss is fatal only when a live foreign owner holds the binding. */
   const renewLease = async (): Promise<boolean> => {
@@ -116,15 +119,16 @@ export const startInboxDispatcher = async (
     // even when no claim expired; notification failure is isolated there.
     const recovered = await claims.recoverExpired({ actor_id: agent, now: new Date().toISOString() });
     if (!recovered.ok) throw new Error(recovered.error.message);
-    const pending = await events.pending(agent);
-    const pendingIds = pending.map((message) => message.id);
+    const pending = await events.pendingDeliveries(agent);
+    const pendingKeys = pending.map(item => item.key);
     let record = await state.current();
+    const recordedKeys = record?.delivery_keys ?? record?.message_ids ?? [];
     // Clear a record none of whose messages is pending any more. New work a
     // non-pending record does not cover re-arms activation instead of waiting
     // behind an exhausted, accepted or ambiguous operation.
-    const stale = record !== null && !record.message_ids.some((id) => pendingIds.includes(id));
+    const stale = record !== null && !recordedKeys.some(key => pendingKeys.includes(key));
     const superseded = record !== null && record.state !== "pending" && record.state !== "submitting" &&
-      pendingIds.some((id) => !record!.message_ids.includes(id));
+      pendingKeys.some(key => !recordedKeys.includes(key));
     if (!pending.length || stale) {
       if (!await save(null)) return;
       record = null;
@@ -144,26 +148,25 @@ export const startInboxDispatcher = async (
       if (Date.now() - since(record) < cooldown) return;
       // A cooldown starts a fresh bounded round with new operation ids.
       await trace("activation_rearmed", record, "activation_cooldown_elapsed");
-      record = createRecord(pendingIds, record.attempt + 1, record.attempt + 1);
+      record = createRecord(pending, record.attempt + 1, record.attempt + 1);
       if (!await save(record)) return;
     } else if (record && awaitsSettlement(record.state) && Date.now() - since(record) >= settleTimeout) {
       // No claim arrived within the deadline: re-attempt under a new operation id.
       await trace("activation_failed", record, "activation_deadline_expired");
-      const next = nextAttempt(record, pendingIds);
+      const next = nextAttempt(record, pending);
       if (next.state === "exhausted") await trace("activation_failed", record, "activation_attempts_exhausted");
       if (!await save(next)) return;
       record = next;
       if (record.state === "exhausted") return;
     }
     if (!record) {
-      record = createRecord(pendingIds, 1);
+      record = createRecord(pending, 1);
       if (!await save(record)) return;
     } else if (record.state === "pending") {
-      const recordedIds = record.message_ids;
-      if (pendingIds.length !== recordedIds.length || pendingIds.some((id) => !recordedIds.includes(id))) {
+      if (pendingKeys.length !== recordedKeys.length || pendingKeys.some(key => !recordedKeys.includes(key))) {
         // No native start was accepted. Fold busy-period arrivals into the
         // same attempt before freezing the operation for recovery.
-        record = createRecord(pendingIds, record.attempt, record.round_start ?? 1);
+        record = createRecord(pending, record.attempt, record.round_start ?? 1);
         if (!await save(record)) return;
       }
     }
@@ -212,7 +215,7 @@ export const startInboxDispatcher = async (
         // provably never ran: either way the next bounded attempt follows at
         // once (no backoff), and the attempt bound prevents loops.
         if (outcome.status === "undelivered") await trace("activation_failed", record, "native_delivery_dropped");
-        const next = nextAttempt(record, pendingIds);
+        const next = nextAttempt(record, pending);
         await save(next);
         if (next.state === "exhausted") await trace("activation_failed", record, "activation_attempts_exhausted");
         return;

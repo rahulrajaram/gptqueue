@@ -15,6 +15,7 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readFileSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -44,6 +45,8 @@ export type AgyConversationRecord = Readonly<{
   name_origin: AgyNameOrigin;
   sentinel_pid: number;
   sentinel_start: string;
+  wake_pid?: number;
+  wake_start?: string;
   ls_pid: number | null;
   ls_start: string | null;
   ls_address: string;
@@ -57,6 +60,7 @@ export type AgyDeliveryJournal = Readonly<{
   mailbox: string;
   last_delivered_event_id: string | null;
   last_delivered_expired_count: number;
+  last_expired_key?: string | null;
   last_delivered_claim_key: string | null;
   last_expiring_claim_key: string | null;
   watch_reminded: boolean;
@@ -100,6 +104,14 @@ export const conversationRecordPath = (dir: string, key: string): string =>
 
 export const deliveryJournalPath = (dir: string, key: string): string =>
   join(dir, `journal-${key}.json`);
+
+// Hub hooks may run with and without XDG_RUNTIME_DIR. Both paths use
+// the same order for locking and reserving a delivery. Explicitly isolated
+// test or custom runtime directories never touch the user's default paths.
+export function hubJournalDirs(selected?: string, uid = process.getuid?.()) {
+  const dirs = ["/run/user/" + uid + "/gptqueue-agy", "/tmp/gptqueue-agy-" + uid];
+  return selected && !dirs.includes(selected) ? [selected] : dirs;
+}
 
 export const attachLockPath = (dir: string, key: string): string =>
   join(dir, `attach-${key}.lock`);
@@ -182,6 +194,11 @@ const admitConversationRecord = (value: unknown): AgyConversationRecord | null =
   const lsPid = r.ls_pid === null || r.ls_pid === undefined ? null : Number(r.ls_pid);
   const lsStart = r.ls_start === null || r.ls_start === undefined ? null : String(r.ls_start);
   if (lsPid !== null && (!Number.isInteger(lsPid) || lsPid <= 1 || !lsStart)) return null;
+  // An optional wake-only helper never owns the registration. On helper
+  // exit the original registration remains usable by lifecycle hooks.
+  const helper = typeof r.wake_pid === "number" && Number.isInteger(r.wake_pid) && r.wake_pid > 1 &&
+    typeof r.wake_start === "string" && r.wake_start && processAlive(r.wake_pid, r.wake_start)
+    ? { wake_pid: r.wake_pid, wake_start: r.wake_start } : null;
   return Object.freeze({
     version: 1,
     conversation_id: r.conversation_id as string,
@@ -192,7 +209,8 @@ const admitConversationRecord = (value: unknown): AgyConversationRecord | null =
     sentinel_start: r.sentinel_start,
     ls_pid: lsPid,
     ls_start: lsStart,
-    ls_address: r.ls_address,
+    ...helper,
+    ls_address: r.wake_pid !== undefined && !helper ? "" : r.ls_address,
     cwd: r.cwd,
     started_at: r.started_at,
   });
@@ -428,6 +446,7 @@ const admitJournal = (value: unknown): AgyDeliveryJournal | null => {
         ? v.last_delivered_expired_count
         : 0,
     last_delivered_claim_key: typeof v.last_delivered_claim_key === "string" ? v.last_delivered_claim_key : null,
+    last_expired_key: typeof v.last_expired_key === "string" ? v.last_expired_key : null,
     last_expiring_claim_key: typeof v.last_expiring_claim_key === "string" ? v.last_expiring_claim_key : null,
     watch_reminded: v.watch_reminded,
     error_reminded: v.error_reminded,
@@ -475,9 +494,11 @@ export type AgyMessagePreview = Readonly<{
 
 export type AgyInboxSnapshot = Readonly<{
   unclaimed: number;
+  wake_eligible: number;
   claimed_by_session: number;
   claimed_by_others: number;
-  expired_by_others: number;
+  expired_claims: number;
+  expired_key?: string | null;
   latest_event_id: string | null;
   session_claim_key: string | null;
   expiring_claim_key: string | null;
@@ -488,10 +509,25 @@ export type AgyProbeOutcome =
   | Readonly<{ ok: true; snapshot: AgyInboxSnapshot }>
   | Readonly<{ ok: false; code: "redis_unavailable" | "redis_error"; message: string }>;
 
-const AGY_SNAPSHOT_SCRIPT = `
+// Filter in the same Redis snapshot as the journal cursor. Quiet entries may
+// precede a task, and the newest stream event may already have been claimed.
+const admission = readFileSync(new URL("../mcp-server/lua/waking-admission-lib.lua", import.meta.url), "utf8");
+const claims = readFileSync(new URL("../mcp-server/lua/claims-lib.lua", import.meta.url), "utf8");
+const AGY_SNAPSHOT_SCRIPT = `${admission}
+${claims}
+-- An optional Hub pin authorizes notification only. Check the registration
+-- and the sole live lease in the same snapshot, without exporting the SID.
+if ARGV[3] ~= '' then
+  local registration = redis.call('HGET', KEYS[5], ARGV[1])
+  if not registration or redis.call('SCARD', KEYS[6]) ~= 1 then return nil end
+  local entry = cjson.decode(registration)
+  local sid = redis.call('SMEMBERS', KEYS[6])[1]
+  if entry.name ~= ARGV[1] or entry.registered_at ~= ARGV[3]
+     or redis.call('EXISTS', 'gptq:lease:' .. sid) ~= 1
+     or redis.call('HGET', 'gptq:session:' .. sid, 'agent_name') ~= ARGV[1] then return nil end
+end
 local n = redis.call('LLEN', KEYS[1])
-local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local now = server_ms()
 local ids = redis.call('ZRANGE', KEYS[2], 0, -1, 'WITHSCORES')
 local raws, scores = {}, {}
 for i = 1, #ids, 2 do
@@ -501,8 +537,41 @@ end
 local latest = redis.call('XREVRANGE', KEYS[4], '+', '-', 'COUNT', 1)
 local lid = ''
 if latest[1] then lid = latest[1][1] end
-local head = redis.call('LRANGE', KEYS[1], 0, 3)
-return { n, now, lid, raws, scores, head }
+local head, eligible, newest = {}, 0, ''
+for _, raw in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
+  -- Admission conservatively counts undecodable entries against capacity.
+  -- They cannot be handled as tasks, so they must not trigger a model turn.
+  if adm_entry_wakes(raw, ARGV[1], ARGV[2]) then
+    local ok, msg = pcall(cjson.decode, raw)
+    if ok then
+      eligible = eligible + 1
+      newest = msg.id
+      if #head < 4 then head[#head + 1] = raw end
+    end
+  end
+end
+-- A manually registered Hub has no dispatcher recovering leases. A claim
+-- can expire without publishing a stream event. Signal a distinct generation
+-- only for recoverable work, leaving recovery to the owner's claim_tasks.
+local expired = {}
+if ARGV[3] == '' or eligible == 0 then
+  for i, raw in ipairs(raws) do
+    if scores[i] <= now then
+      local ok, claim = pcall(cjson.decode, raw)
+      if ok and type(claim) == 'table' and claim.actor_id == ARGV[1] and
+         type(claim.expires_at) == 'string' and ms_from_iso(claim.expires_at) == scores[i] and
+         claim.claim_id == ids[i * 2 - 1] and type(claim.tasks) == 'table' then
+        for _, task in ipairs(claim.tasks) do
+          if type(task) == 'string' and adm_entry_wakes(task, ARGV[1], ARGV[2]) and pcall(cjson.decode, task) then
+            expired[#expired + 1] = claim.claim_id .. ':' .. claim.expires_at
+            break
+          end
+        end
+      end
+    end
+  end
+end
+return { n, now, lid, raws, scores, head, eligible, newest, expired }
 `;
 
 const parsePreview = (raw: string): AgyMessagePreview | null => {
@@ -533,39 +602,51 @@ export const probeAgyInbox = async (
   mailbox: string,
   sessionId: string | null,
   expiringWindowMs: number = 120_000,
+  registeredAt?: string,
 ): Promise<AgyProbeOutcome> => {
   try {
-    const [unclaimed, nowMs, latest, raws, scores, head] = (await redis.eval(
+    const result = await redis.eval(
       AGY_SNAPSHOT_SCRIPT,
-      4,
+      6,
       SESSION_KEYS.queue(mailbox),
       CLAIM_KEYS.index(mailbox),
       CLAIM_KEYS.claims,
       SESSION_KEYS.inboxEvents(mailbox),
-    )) as [number, number, string, string[], number[], string[]];
+      SESSION_KEYS.registry,
+      SESSION_KEYS.agentSessions(mailbox),
+      mailbox,
+      SESSION_KEYS.outstanding("", "").slice(0, -1),
+      registeredAt ?? "",
+    );
+    if (!result) return { ok: false, code: "redis_error", message: "Hub registration changed or inactive" };
+    const [unclaimed, nowMs, latest, raws, scores, head, eligible, newest, expired] =
+      result as [number, number, string, string[], number[], string[], number, string, string[]];
 
     let claimedBySession = 0;
     let claimedByOthers = 0;
-    let expiredByOthers = 0;
     const myClaimIds: string[] = [];
     const expiringIds: string[] = [];
 
     raws.forEach((raw, idx) => {
       if (!raw) return;
       try {
-        const claim = JSON.parse(raw) as { claim_id?: unknown; session_id?: unknown; tasks?: unknown };
+        const claim = JSON.parse(raw) as { claim_id?: unknown; claimed_at?: string; session_id?: unknown; tasks?: unknown };
         const count = Array.isArray(claim.tasks) ? claim.tasks.length : 0;
         const score = scores[idx] ?? 0;
         const cid = typeof claim.claim_id === "string" ? claim.claim_id : `idx-${idx}`;
-        if (sessionId !== null && claim.session_id === sessionId) {
+        if (score <= nowMs) {
+          if (claim.session_id !== sessionId) claimedByOthers += count;
+        } else if (sessionId !== null && claim.session_id === sessionId) {
           claimedBySession += count;
           myClaimIds.push(cid);
-          if (score > nowMs && score - nowMs <= expiringWindowMs) {
+          // A short lease born inside the warning window must not trigger
+          // a second model turn immediately after the agent claimed it.
+          const started = Date.parse(claim.claimed_at ?? "");
+          if (score - started > expiringWindowMs && score - nowMs <= expiringWindowMs) {
             expiringIds.push(`${cid}:${score}`);
           }
         } else {
           claimedByOthers += count;
-          if (score < nowMs) expiredByOthers += count;
         }
       } catch {
         // ignore corrupt claim entry
@@ -580,10 +661,14 @@ export const probeAgyInbox = async (
       ok: true,
       snapshot: Object.freeze({
         unclaimed,
+        wake_eligible: eligible + (registeredAt ? expired.length : 0),
         claimed_by_session: claimedBySession,
         claimed_by_others: claimedByOthers,
-        expired_by_others: expiredByOthers,
-        latest_event_id: latest === "" ? null : latest,
+        expired_claims: expired.length,
+        expired_key: expired.length ? JSON.stringify(expired) : null,
+        latest_event_id: registeredAt && expired.length
+          ? "expired:" + createHash("sha256").update(JSON.stringify(expired)).digest("hex")
+          : latest || (eligible ? "message:" + createHash("sha256").update(newest).digest("hex") : null),
         session_claim_key: myClaimIds.length > 0 ? myClaimIds.join(",") : null,
         expiring_claim_key: expiringIds.length > 0 ? expiringIds.join(",") : null,
         previews: Object.freeze(previews),

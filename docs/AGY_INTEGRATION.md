@@ -60,7 +60,122 @@ Add the `gptqueue` block alongside any existing hook groups:
 
 ---
 
-## 3. Operational & Security Notes
+### Enabling idle delivery for an existing CLI
+
+An interactive terminal or a long-lived headless client can invoke
+`gptqueue-agy-attach` from its own authenticated tool shell. Keep the
+conversation open while idle. A one-shot print command exits after its
+response and cannot receive a later wake.
+
+For an existing Linux tmux session with a registration but no idle delivery,
+an operator can opt in to one reminder on a natural PreInvocation. Set
+`GPTQ_AGY_CLI_PINS` in the hook environment to an absolute path to a
+private, owner-only file. Use one entry per approved conversation.
+
+```json
+{"<conversation-id>":{"pid":1234,"start":"123456","tty":"/dev/pts/7","pane":"%7","mailbox":"agy-example"}}
+```
+
+Use the foreground CLI's PID and process start ticks. The hook and the
+native attach command verify ancestry, terminal, presence file, mailbox
+and exclusive lease. An active claim blocks attachment. The wake helper
+leaves registration and lease renewal with the original sentinel. It
+exits when the owner exits. The reminder never sends keystrokes and
+cannot start an idle session. Remove the setting to disable new reminders.
+
+## 3. Hub conversations with manual registrations
+
+A live MCP registration proves that the transport holds a lease. It does
+not prove that an idle conversation can receive a wake. Hub and CLI have
+separate conversation stores. Never infer a Hub conversation ID from the
+workspace, a mailbox label or a GPTQueue session ID.
+
+For a Hub conversation that registered its own mailbox, the operator can
+set `GPTQ_AGY_HUB_BINDINGS` in the **hook** environment to a JSON object.
+Use the exact native conversation ID as the key. Verify the original
+registration in that conversation before copying the mailbox name and
+registration timestamp from the registry.
+
+```json
+{"<conversation-id>":{"mailbox":"agy-example","registered_at":"2026-12-28T12:00:00.000Z"}}
+```
+
+The hook checks the registration and sole live lease in the same Redis
+snapshot as the queue. It never borrows the session, sends a message or
+starts a new agent. SessionStart, PreInvocation and Stop share a private
+journal. The next hook can surface one reminder for pending tasks and
+replies from the outstanding request's recipient. Status, ping and
+unsolicited replies stay quiet. A changed registration requires a new
+verified pin. Remove the setting to undo this fallback.
+
+### Authenticated idle delivery on Linux
+
+The hook alone cannot start a turn. For a signed-in Linux x64 Hub, an
+operator can run one supervised watcher for explicitly opted-in registrations.
+This needs native authentication approval. Keep the watcher on the same
+machine and account as Hub and loopback Redis. Never set a sender conversation
+ID or impersonate the user.
+
+Build with `npm run build`. In a private directory, create an owner-only
+JSON file containing `daemon` (the exact Hub runtime record basename),
+`pid`, `start` (process start ticks as a string), `port`, `version` and
+`pins` (the registration object above, with full conversation UUIDs).
+The file must contain no credentials. Both private journal directories
+must already exist under `/run/user/<uid>/gptqueue-agy` and
+`/tmp/gptqueue-agy-<uid>`.
+
+```sh
+node dist/agy/hub-watcher-main.js /private/path/pins.json --check
+flock -n -E 78 -F /private/path/watcher.lock node dist/agy/hub-watcher-main.js /private/path/pins.json --watch
+```
+
+The check probes Hub only for actionable mail. A quiet result says nothing
+about authentication. The watcher verifies the pinned process and its private
+runtime record, queries the loopback conversation service, checks root identity
+and idle state, then rechecks mail under both journal locks. It reserves the
+delivery before one agent-mode `agentapi send-message`. The native child
+receives the runtime token in its temporary environment. No message body or
+authentication data goes into the wake or watcher log.
+
+An expired actionable claim gets its own notification only when Redis time,
+the claim index and its stored expiry agree. Only the mailbox owner performs
+recovery. Use `list_my_claims` to recover a lost claim ID before expiry.
+Short CLI leases that begin inside the warning window no longer trigger an
+immediate expiry reminder.
+
+Use bounded restart backoff and prevent automatic restart on exit 78.
+Registration drift, a competing sentinel or uncertain dispatch requires
+inspection. Preserve the journals. Stop only this watcher to disable idle
+delivery. Reverify the pins after a runtime or registration change.
+
+For an approved same-build restart you can set `"reconnect": true` in the
+watcher configuration. After the old process exits, the watcher can follow
+a replacement PID, port and native authentication token from the same private
+runtime record. It checks the executable, user, listener ownership and root
+conversation again before delivery. A different build or registration needs
+new approval and pins. A missing endpoint backs off without consuming mail.
+The service manager remains responsible for keeping the watcher running.
+
+### Testing across terminals
+
+Run `node scripts/verify-hub-restart.ts` on Linux after building to exercise
+PID, port and credential rotation with two isolated simulated Hub processes.
+The test also checks rejection of overlapping processes and stale idle
+observations. It never restarts a signed-in Hub.
+
+Run `node scripts/verify-pair-matrix.ts` and
+`node scripts/verify-pair-matrix.ts --recovery` after the build with Node 24,
+Redis and tmux available. Both commands use a private tmux socket, a temporary
+socket-only Redis, separate sender and receiver processes, and no model calls.
+The directed matrix crosses tmux and headless execution with Hub, AGY CLI,
+Codex, Pi, OpenCode and an active MCP consumer. Registered-shell hosts are
+test doubles. AGY CLI tests the sentinel decision and Hub tests the journal
+and watcher with a synthetic idle endpoint. Active MCP has no native wake
+guarantee. The recovery check lets a real short lease lapse per idle receiver.
+Keep live acceptance separate. Verify idle before enqueue, one native wake,
+claim, correlated result and both acknowledgments for each authorized target.
+
+## 4. Operational & Security Notes
 
 - **Language Server Restart Recovery:**
   Each sentinel is pinned to its Language Server's `(pid, startTicks)` and loopback `ANTIGRAVITY_LS_ADDRESS`. If `agy` exits, restarts on a new port, or returns `404` / repeated `401`/`403` responses, the sentinel closes its GPTQueue session and exits cleanly without scanning files or environment for credentials. Re-running `gptqueue-agy-attach` reattaches to the new Language Server instance.

@@ -383,14 +383,14 @@ async function resolveRecipient(
   return { ok: false, error: { code: "unknown_recipient", message: "" } };
 }
 
-async function deliverLateReply(client: RedisClient, params: z.infer<typeof sendMessageSchema>) {
+async function deliverLateReply(client: RedisClient, params: z.infer<typeof sendMessageSchema>, requiredClaimId?: string) {
   if ((params.type !== "result" && params.type !== "error") || !params.in_reply_to) return unknownRecipient(params.to);
   const { agent: sender } = await bindSession(client, params.session_id);
   const late = await client.sendLateReply({
     id: uuidv4(), from: sender, to: params.to, timestamp: new Date().toISOString(),
     type: params.type,
     payload: { content: params.content, metadata: params.metadata, in_reply_to: params.in_reply_to },
-  }, params.idempotency_key);
+  }, params.idempotency_key, requiredClaimId);
   if (late.status === "sent" || late.status === "duplicate") {
     return toolResult({ status: late.status, message_id: late.messageId,
       to: late.to, deduplicated: late.status === "duplicate" });
@@ -403,7 +403,8 @@ async function deliverLateReply(client: RedisClient, params: z.infer<typeof send
 
 export async function sendMessage(
   client: RedisClient,
-  params: z.infer<typeof sendMessageSchema>
+  params: z.infer<typeof sendMessageSchema>,
+  requiredClaimId?: string
 ) {
   // Recipient first: an unknown recipient is reported as such even to a
   // caller that is not registered itself (lifecycle invariant H8).
@@ -416,7 +417,7 @@ export async function sendMessage(
   if (!resolved.ok || changedRecipient) {
     if (changedRecipient || (!resolved.ok && resolved.error.code === "unknown_recipient")) {
       if ((params.type === "result" || params.type === "error") && params.in_reply_to) {
-        return deliverLateReply(client, params);
+        return deliverLateReply(client, params, requiredClaimId);
       }
       return unknownRecipient(params.to);
     }
@@ -449,10 +450,10 @@ export async function sendMessage(
   let outcome;
   try {
     outcome = params.idempotency_key
-      ? await client.sendMessageIdempotent(message, params.idempotency_key)
+      ? await client.sendMessageIdempotent(message, params.idempotency_key, requiredClaimId)
       : await client.sendMessageWithOutcome(message);
   } catch (error) {
-    if (error instanceof RecipientChangedError) return deliverLateReply(client, params);
+    if (error instanceof RecipientChangedError) return deliverLateReply(client, params, requiredClaimId);
     throw error;
   }
 

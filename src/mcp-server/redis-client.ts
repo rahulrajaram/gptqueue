@@ -1282,14 +1282,14 @@ export class RedisClient {
     return this.mailbox.sendWithOutcome(message, 10, this.taskAdmissionIdentity());
   }
 
-  async sendMessageIdempotent(message: QueueMessage, idempotencyKey: string) {
+  async sendMessageIdempotent(message: QueueMessage, idempotencyKey: string, requiredClaimId?: string) {
     const sender = this.requireRegistered();
-    return this.mailbox.sendIdempotent(message, sender, idempotencyKey, 10, this.taskAdmissionIdentity());
+    return this.mailbox.sendIdempotent(message, sender, idempotencyKey, 10, this.taskAdmissionIdentity(), requiredClaimId);
   }
 
-  async sendLateReply(message: QueueMessage, idempotencyKey?: string) {
+  async sendLateReply(message: QueueMessage, idempotencyKey?: string, requiredClaimId?: string) {
     this.requireRegistered();
-    return this.mailbox.sendLateReply(message, this.taskAdmissionIdentity(), idempotencyKey);
+    return this.mailbox.sendLateReply(message, this.taskAdmissionIdentity(), idempotencyKey, requiredClaimId);
   }
 
   /** Read-only preflight; the late script repeats all authority checks. */

@@ -14,11 +14,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AGY_MCP_INSTRUCTIONS } from "../src/agy/mcp.js";
 import { GPTQUEUE_INSTRUCTIONS } from "../src/transports/setup-tools.js";
 import { runAgyAttachCli } from "../src/agy/attach.js";
+import { matchesCliPin, reserveCliReminder, upgradeLeaseClear } from "../src/agy/cli-upgrade.js";
 import { runAgyHook } from "../src/agy/hook.js";
 import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
 import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
 import {
   acquireAttachLock,
+  probeAgyInbox,
   attachLockPath,
   conversationRecordPath,
   ensureAgyRuntimeDir,
@@ -26,7 +28,7 @@ import {
   noteIdentityDelivery,
   writeConversationRecord,
 } from "../src/agy/state.js";
-import { SESSION_KEYS } from "../src/core/keys.js";
+import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { TurnStateStore } from "../src/core/turn-state.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { sendMessage } from "../src/mcp-server/tools/send-message.js";
@@ -802,6 +804,41 @@ it("holds a registration without idle wake credentials only for a pinned owner",
     expect(record?.ls_pid).toBe(process.pid);
     expect(record?.ls_address).toBe("");
     expect((await start()).stdout).toContain(record!.session_id);
+    const redis = new Redis(REDIS_URL);
+    const pinFile = join(dir, "pins.json");
+    try {
+      const owner = record!;
+      expect(await upgradeLeaseClear(redis, owner)).toBe(true);
+      expect(await upgradeLeaseClear(redis, { ...owner, sentinel_pid: -1 })).toBe(false);
+      await redis.zadd(CLAIM_KEYS.index(owner.mailbox), Date.now(), "held");
+      expect(await upgradeLeaseClear(redis, owner)).toBe(false);
+      await redis.zrem(CLAIM_KEYS.index(owner.mailbox), "held");
+      writeFileSync(pinFile, JSON.stringify({ [cid]: { pane: "%1", tty: "/dev/pts/1",
+        pid: process.pid, start: owner.ls_start, mailbox: "wrong" } }), { mode: 0o600 });
+      expect(matchesCliPin(owner, pinFile)).toBe(false);
+      const attempt = await runAgyAttachCli([], ATTACH_BIN, { ...env, GPTQ_AGY_UPGRADE_PINS: pinFile,
+        ANTIGRAVITY_CONVERSATION_ID: cid, ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1",
+        ANTIGRAVITY_CSRF_TOKEN: "fixture" }, dir);
+      expect(attempt.stderr).toContain("UPGRADE_REFUSED");
+      expect(readConversationRecord(dir, cid)?.session_id).toBe(owner.session_id);
+      expect(reserveCliReminder(dir, owner, "unsafe;file", dir)).toBeNull();
+      const reminder = reserveCliReminder(dir, owner, pinFile, dir);
+      expect(reminder).toContain("GPTQ_AGY_UPGRADE_PINS=" + pinFile);
+      expect(reminder).not.toContain(owner.session_id);
+      expect(reserveCliReminder(dir, owner, pinFile, dir)).toBeNull();
+      const { lsAddress } = await startMockLs();
+      const payload = { config: {
+        runtimeDir: dir, conversationId: cid, lsAddress, lsPid: owner.ls_pid, lsStart: owner.ls_start,
+        projectId: "", cwd: dir, requestedMailbox: owner.mailbox, requestedOrigin: "explicit" as const,
+        forceFallback: false, shared: false, redisUrl: REDIS_URL, watchOwner: owner,
+      }, csrfToken: "fixture" };
+      await expect(startAgySentinel({ ...payload, config: { ...payload.config,
+        watchOwner: { ...owner, mailbox: "wrong" } } })).rejects.toThrow("Registration changed");
+      const helper = await startAgySentinel(payload);
+      try { expect(helper.sessionId).toBe(owner.session_id); } finally { await helper.stop(); }
+      expect(readConversationRecord(dir, cid)?.sentinel_pid).toBe(owner.sentinel_pid);
+      expect(await upgradeLeaseClear(redis, owner)).toBe(true);
+    } finally { redis.disconnect(); }
   } finally {
     const record = readConversationRecord(dir, cid);
     if (record) {
@@ -895,7 +932,7 @@ it("retires a stale attachment receipt when the conversation record is replaced"
 
 it.runIf(process.platform === "linux")("registers a shared daemon hook and retires inactive conversations independently", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gptq-server-"));
-  // Match Chasm's argv exactly, with no PID override or model involved.
+  // Match the shared server argv, with no PID override or model involved.
   writeFileSync(join(dir, "remote-control"), `
     const { execFileSync } = require("node:child_process");
     process.on("message", ({ event, id, watch }) => {
@@ -952,3 +989,74 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
     rmSync(dir, { recursive: true, force: true });
   }
 }, 25000);
+
+it("filters quiet AGY backlog, validates reply ownership and deduplicates tasks without stream entries", async () => {
+  const redis = new Redis(REDIS_URL);
+  const mailbox = "agy-wake-test-" + process.pid;
+  const key = SESSION_KEYS.queue(mailbox);
+  const owner = SESSION_KEYS.outstanding(mailbox, "req");
+  const post = (type: string, id: string) => redis.rpush(key, JSON.stringify({
+    type, id, from: "sender", to: mailbox, payload: { content: "test", in_reply_to: "req" },
+  }));
+  const probe = async () => {
+    const result = await probeAgyInbox(redis, mailbox, null);
+    if (!result.ok) throw new Error(result.message);
+    return result.snapshot;
+  };
+  try {
+    await redis.set(owner, "other");
+    for (const type of ["status", "ping", "result", "error"]) await post(type, type);
+    await redis.rpush(key, "bad json");
+    expect(await probe()).toMatchObject({ unclaimed: 5, wake_eligible: 0, previews: [] });
+    await post("task", "first");
+    const first = await probe();
+    expect(first).toMatchObject({ wake_eligible: 1, previews: [{ id: "first" }] });
+    expect(first.latest_event_id).toBeTruthy();
+    await post("status", "quiet");
+    expect((await probe()).latest_event_id).toBe(first.latest_event_id);
+    await post("task", "second");
+    expect((await probe()).latest_event_id).not.toBe(first.latest_event_id);
+    await redis.set(owner, "sender");
+    expect((await probe()).wake_eligible).toBe(4);
+  } finally {
+    await redis.del(key, owner);
+    redis.disconnect();
+  }
+});
+
+it("reserves one Hub reminder for an exact live pin without disclosing or assuming its session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-pin-"));
+  const owner = new RedisClient(null, REDIS_URL);
+  const peer = new RedisClient(null, REDIS_URL);
+  const mailbox = "agy-hub-" + process.pid;
+  try {
+    const { session_id } = await owner.register("both", mailbox);
+    await peer.register("both", "hub-peer-" + process.pid);
+    const { registered_at } = JSON.parse((await owner.adapterConnection.hget(SESSION_KEYS.registry, mailbox))!);
+    const event = (op: string, at = registered_at, root = "hub-id") => runAgyHook([op],
+      JSON.stringify({ conversationId: "hub-id", rootConversationId: root }), join(REPO_ROOT, "bin"),
+      { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir,
+        GPTQ_AGY_HUB_BINDINGS: JSON.stringify({ "hub-id": { mailbox, registered_at: at } }) });
+    await sendMessage(peer, { to: mailbox, content: "quiet", type: "status" });
+    expect((await event("stop")).stdout).toBe('{"decision":"allow"}');
+    await sendMessage(peer, { to: mailbox, content: "never inject this", type: "task" });
+    expect((await event("pre-invocation", "stale")).stdout).toBe("{}");
+    expect((await event("pre-invocation", registered_at, "other")).stdout).toBe("{}");
+    const results = await Promise.all([event("pre-invocation"), event("stop")]);
+    expect(results.filter(r => r.stdout.includes("claim_tasks"))).toHaveLength(1);
+    expect(JSON.stringify(results)).not.toContain(session_id);
+    expect(JSON.stringify(results)).not.toContain("never inject this");
+    expect((await event("session-start")).stdout).toBe("{}");
+    await sendMessage(peer, { to: mailbox, content: "new", type: "task" });
+    expect(JSON.parse((await event("stop")).stdout).decision).toBe("continue");
+    expect(await owner.getQueueDepth()).toBe(3);
+    await owner.closeCurrentSession();
+    await owner.register("both", mailbox);
+    await sendMessage(peer, { to: mailbox, content: "another", type: "task" });
+    expect((await event("pre-invocation")).stdout).toBe("{}");
+  } finally {
+    owner.forceDisconnect();
+    peer.forceDisconnect();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

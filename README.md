@@ -466,6 +466,70 @@ durable actor woken through the PTY consumes its batch at-least-once.
 
 ## Operator CLI (`gptqueue`)
 
+### Guest mailbox bridge
+
+Run one long-lived CLI from the host with a dedicated guest role and a stable,
+non-secret runtime ID. Both sides need a build that includes this command.
+The guest uses its own Redis configuration. No host Redis port or guest
+network listener is required.
+
+```bash
+gptqueue bridge example-supervisor supervisor-run-01 \
+  /absolute/guest/path/to/bin/gptqueue /absolute/host/path/to/wake-supervisor \
+  -- docker exec -i example-container
+```
+
+The two paths before `--` are optional. The guest executable defaults to
+`gptqueue` on the guest PATH. The host wake executable must be a trusted local
+program that signals your intended session. It receives no arguments or message
+data. Without it, consume the JSON events directly. Keep stdin open and read
+stdout continuously. Supply a trusted runner and its arguments after `--`.
+It must pass the appended guest command as separate arguments, preserve
+stdin and stdout, and run without a pseudo-terminal or shell expansion.
+It registers exclusively and refuses a live owner even if sharing is enabled.
+
+**Only open a mailbox you own.** Opening registers the role and recovers
+expired claims under normal retry and dead-letter rules. Before reusing
+an existing mailbox, confirm authority to take it over,
+stop any prior consumer and agree on a disposition for old work. An offline
+registration alone does not establish ownership.
+
+Wait for `{"event":"ready","name":"example-supervisor"}`. Send one JSON
+object per line and wait for its response before sending the next. Skip
+asynchronous `{"event":"inbox","depth":1}` events when matching responses.
+The watcher checks every two seconds. It emits one event for new tasks and
+correlated replies, including recovered deliveries. The depth counts only
+eligible messages. Unchanged backlogs, status updates and pings stay quiet.
+Concurrent host wake requests coalesce and each call times out after five
+seconds. A wake never claims or acknowledges work. Reopening the bridge
+checks the current backlog again.
+
+| Request | Effect |
+| --- | --- |
+| `{"op":"peek"}` | Read the first queued envelope as a JSON string or null. |
+| `{"op":"send","to":"worker","content":"Check build","idempotency_key":"build-42"}` | Send a task. Reuse the key only for retries of that task. |
+| `{"op":"claim","ttl_seconds":300}` | Claim one envelope. Save `claim_id` and parse `task` as JSON. Stop draining when `claimed` is false. |
+| `{"op":"renew","claim_id":"…","ttl_seconds":300}` | Extend before expiry while processing. |
+| `{"op":"reply","claim_id":"…","content":"Done","type":"result"}` | Send a result or error to the claimed task's sender. The task ID supplies correlation and a stable retry key. |
+| `{"op":"ack","claim_id":"…"}` | Settle completed work explicitly. |
+| `{"op":"release","claim_id":"…"}` | Return unfinished work for retry. Repeated releases can dead-letter it. |
+
+Check each response for errors. For tasks, confirm the reply receipt before
+acknowledging. For results and errors, resume the waiting work and acknowledge
+without replying. Never bulk-ack stale entries. Closing stdin ends the session
+and preserves the mailbox. After interruption, reopen with the same role and
+runtime ID and reclaim expired work. Old claim IDs belong to the old session.
+Runtime IDs check continuity under GPTQueue's single-user trust model and
+provide no authentication.
+
+For a guest Codex supervisor, set `GPTQ_AGENT_NAME` to a dedicated fixed role
+before launching its registered shell. Keep normal runtime binding enabled
+and verify `activation_ready` with `get_runtime_status`. A different thread
+in the same directory cannot inherit an earlier thread's verified replies.
+The bridge preserves those checks and never forwards by directory or label.
+
+### Retire a thread
+
 `gptqueue retire-thread` retires ONE idle Codex daemon thread: it unloads the thread (`thread/archive`), which stops its MCP servers (its gptqueue sidecar exits, its session closes, its mailbox goes offline), then verifies the unload with a bounded wait. It connects to the existing daemon behind the selected control socket only (never launches or restarts a Codex process) and is reversible: `thread/unarchive` + `codex resume <thread-id> --remote unix://<socket> ...` reloads the thread and a new sidecar re-adopts the same mailbox.
 
 ```bash

@@ -250,9 +250,10 @@ describe("State file safety, O_NOFOLLOW symlink refusal, and attach locks (REQ-0
 describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4, T4.1, T4.2)", () => {
   const snapshot = (overrides: Partial<AgyInboxSnapshot> = {}): AgyInboxSnapshot => ({
     unclaimed: 1,
+    wake_eligible: 1,
     claimed_by_session: 0,
     claimed_by_others: 0,
-    expired_by_others: 0,
+    expired_claims: 0,
     latest_event_id: "1700000000-0",
     session_claim_key: null,
     expiring_claim_key: null,
@@ -293,6 +294,14 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
     }
   });
 
+  it("recognizes a second expired lease even when the number of leases stays the same", () => {
+    const expired = snapshot({ wake_eligible: 0, unclaimed: 0, expired_claims: 1, expired_key: "first" });
+    const first = decideSentinelWake(expired, emptyDeliveryJournal("cid", "mail"), "RUN_STATE_IDLE");
+    if (first.kind !== "wake") throw new Error("expected initial wake");
+    expect(decideSentinelWake(expired, first.nextJournal, "RUN_STATE_IDLE").kind).toBe("already_delivered");
+    expect(decideSentinelWake({ ...expired, expired_key: "second" }, first.nextJournal, "RUN_STATE_IDLE").kind).toBe("wake");
+  });
+
   it("enforces one-continuation-per-event on Stop and valid JSON across all hook decisions (T3.1, T3.3)", () => {
     const rec: AgyConversationRecord = {
       version: 1,
@@ -310,6 +319,10 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
     };
     const j0 = emptyDeliveryJournal("cid-1", "agy-demo");
     const probeOk = { ok: true as const, snapshot: snapshot() };
+    const quiet = snapshot({ wake_eligible: 0 });
+    expect(decideSentinelWake(quiet, j0, "RUN_STATE_IDLE").kind).toBe("quiet");
+    expect(decideAgyHook({ event: "stop", conversationId: "cid-1", record: rec,
+      probe: { ok: true, snapshot: quiet }, journal: j0, watchPolicy: "require" }).kind).toBe("allow");
 
     const first = decideAgyHook({
       event: "stop",

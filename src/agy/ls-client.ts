@@ -69,6 +69,7 @@ export const queryConversationState = async (
       `http://${validated.value}/product.v1.ConversationService/GetConversation`,
       {
         method: "POST",
+        redirect: "error",
         headers: {
           "Content-Type": "application/json",
           "Connect-Protocol-Version": "1",
@@ -104,7 +105,7 @@ export const formatWakeSummary = (params: Readonly<{
     ? `Held claim(s) approaching lease expiry (${snapshot.expiring_claim_key}): call renew_claim or finish and acknowledge_tasks promptly.`
     : "";
   return [
-    `[GPTQueue Wake] Actionable work in mailbox ${JSON.stringify(mailbox)} (unclaimed=${snapshot.unclaimed}, expired_claims=${snapshot.expired_by_others}, held_by_session=${snapshot.claimed_by_session}).`,
+    `[GPTQueue Wake] Actionable work in mailbox ${JSON.stringify(mailbox)} (unclaimed=${snapshot.unclaimed}, expired_claims=${snapshot.expired_claims}, held_by_session=${snapshot.claimed_by_session}).`,
     `Pass session_id: "${sessionId}" on every gptqueue MCP tool call (claim_tasks, acknowledge_tasks, acknowledge_messages, renew_claim, send_message, list_my_claims) so calls target ${JSON.stringify(mailbox)}.`,
     expiringNote,
     previews ? `Pending messages:\n${previews}` : "",

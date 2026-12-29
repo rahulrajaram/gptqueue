@@ -19,16 +19,18 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { Redis } from "ioredis";
 import { probeClient } from "../claude/inbox-probe.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
-import { processAlive, quoteAgent } from "../claude/session-record.js";
+import { processAlive, quoteAgent, unsafeRuntimeDir } from "../claude/session-record.js";
 import { isExplicitWorker } from "../claude/worker-mode.js";
 import { TurnStateStore, type TurnPhase } from "../core/turn-state.js";
-import { agyRuntimeDir, detectAgyWorkerAncestor, validateLoopbackAddress } from "./argv.js";
+import { matchesCliPin, reserveCliReminder, upgradeLeaseClear } from "./cli-upgrade.js";
+import { agyRuntimeDir, detectAgyWorkerAncestor, isValidFixedMailboxName, validateLoopbackAddress } from "./argv.js";
 import {
   acquireAttachLock,
   conversationRecordPath,
   noteIdentityDelivery,
   emptyDeliveryJournal,
   ensureAgyRuntimeDir,
+  hubJournalDirs,
   isConversationRecordLive,
   probeAgyInbox,
   readConversationRecord,
@@ -95,8 +97,8 @@ export const normalizeAgyHookEvent = (
 };
 
 const formatCounts = (s: AgyInboxSnapshot): string =>
-  `${s.unclaimed} unclaimed; held by this conversation: ${s.claimed_by_session}; held by others: ${s.claimed_by_others}${
-    s.expired_by_others > 0 ? ` (${s.expired_by_others} expired and recoverable via claim_tasks)` : ""
+  `${s.unclaimed} unclaimed (${s.wake_eligible} actionable), held here ${s.claimed_by_session}, held elsewhere ${s.claimed_by_others}${
+    s.expired_claims > 0 ? ` (${s.expired_claims} expired and recoverable via claim_tasks)` : ""
   }`;
 
 const CONSUME_GUIDANCE = (mailbox: string, sessionId: string): string =>
@@ -150,7 +152,7 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
         });
       }
       const s = probe.snapshot;
-      const totalActionable = s.unclaimed + s.claimed_by_session + s.expired_by_others;
+      const totalActionable = s.wake_eligible + s.claimed_by_session + s.expired_claims;
       return Object.freeze({
         kind: "inject",
         systemMessage:
@@ -191,14 +193,14 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
       }
 
       const s = probe.snapshot;
-      const hasUnclaimed = s.unclaimed > 0;
-      const hasExpired = s.expired_by_others > 0;
+      const hasUnclaimed = s.wake_eligible > 0;
+      const hasExpired = s.expired_claims > 0;
       const hasMyClaims = s.claimed_by_session > 0 && s.session_claim_key !== null;
 
       const newUnclaimed =
         hasUnclaimed &&
         (s.latest_event_id === null || s.latest_event_id !== journal.last_delivered_event_id);
-      const newExpired = hasExpired && s.expired_by_others > journal.last_delivered_expired_count;
+      const newExpired = hasExpired && s.expired_key !== journal.last_expired_key;
       const newMyClaims = hasMyClaims && s.session_claim_key !== journal.last_delivered_claim_key;
 
       if (newUnclaimed || newExpired || newMyClaims) {
@@ -207,7 +209,8 @@ export const decideAgyHook = (input: AgyHookDecisionInput): AgyHookDecision => {
           last_delivered_event_id: hasUnclaimed
             ? s.latest_event_id ?? `unclaimed:${s.unclaimed}`
             : journal.last_delivered_event_id,
-          last_delivered_expired_count: hasExpired ? s.expired_by_others : 0,
+          last_delivered_expired_count: hasExpired ? s.expired_claims : 0,
+          last_expired_key: s.expired_key ?? null,
           last_delivered_claim_key: hasMyClaims ? s.session_claim_key : null,
           error_reminded: false,
           watch_reminded: false,
@@ -362,6 +365,7 @@ export const runAgyHook = async (
   });
 
   const workPromise = (async (): Promise<{ stdout: string; exitCode: number }> => {
+    let deliveryLock: Awaited<ReturnType<typeof acquireAttachLock>> | undefined;
     try {
       const rawCid =
         typeof raw.conversationId === "string" && raw.conversationId
@@ -386,6 +390,45 @@ export const runAgyHook = async (
           ? readConversationRecord(runtimeDir, conversationId)
           : null;
       let liveRecord = isConversationRecordLive(candidateRecord, alive) ? candidateRecord : null;
+      // A Hub tool registration has no CLI sentinel. An operator may pin an
+      // exact conversation to an existing registration for notifications.
+      // Never borrow that session, attach a second mailbox or disclose its ID.
+      if (!liveRecord && conversationId && runtimeDir && env.GPTQ_AGY_HUB_BINDINGS && env.GPTQ_AGY_WATCH !== "off") {
+        const pins = JSON.parse(env.GPTQ_AGY_HUB_BINDINGS);
+        if (Object.hasOwn(pins, conversationId)) {
+          const { mailbox, registered_at } = pins[conversationId];
+          const quiet = { stdout: failOpenHookJson(event), exitCode: 0 };
+          if (!isValidFixedMailboxName(mailbox) || typeof registered_at !== "string" || !registered_at) return quiet;
+          const dirs = hubJournalDirs(runtimeDir);
+          const locks = [];
+          try {
+            for (const dir of dirs) {
+              if (timedOut || unsafeRuntimeDir(dir)) return quiet;
+              locks.push(await acquireAttachLock(dir, conversationId, { timeoutMs: 500 }));
+              if (isConversationRecordLive(readConversationRecord(dir, conversationId), alive)) return quiet;
+            }
+            if (timedOut) return quiet;
+            activeRedis = probeClient(redisUrl.url, { source: "REDIS_URL", commandTimeoutMs: Math.min(1500, deadlineMs) });
+            const probe = await probeAgyInbox(activeRedis, mailbox, null, 0, registered_at);
+            if (timedOut || !probe.ok) return quiet;
+            const { wake_eligible, latest_event_id } = probe.snapshot;
+            if (!wake_eligible || !latest_event_id) return quiet;
+            const journals = dirs.map(dir => readDeliveryJournal(dir, conversationId, mailbox));
+            if (journals.some(j => j.last_delivered_event_id === latest_event_id)) return quiet;
+            for (const [i, journal] of journals.entries()) {
+              if (!writeDeliveryJournal(dirs[i]!, {
+                ...journal, last_delivered_event_id: latest_event_id, updated_at: startedAtIso,
+              })) return quiet;
+            }
+            const message = `GPTQueue: ${wake_eligible} actionable in ${mailbox}. Use this conversation's existing session_id to claim_tasks. Handle peer requests once and acknowledge completed claims. Do not re-register or poll.`;
+            return { stdout: JSON.stringify(event === "stop"
+              ? { decision: "continue", reason: message }
+              : { injectSteps: [{ systemMessage: { systemMessage: message } }] }), exitCode: 0 };
+          } finally {
+            for (const lock of locks.reverse()) lock.release();
+          }
+        }
+      }
       const address = validateLoopbackAddress(env.ANTIGRAVITY_LS_ADDRESS);
       const configured = Boolean(env.ANTIGRAVITY_LS_ADDRESS || env.ANTIGRAVITY_CSRF_TOKEN);
       if (configured && (!address.ok || !env.ANTIGRAVITY_CSRF_TOKEN)) {
@@ -440,6 +483,16 @@ export const runAgyHook = async (
           activeRedis = redis;
           try {
             await reportAgyTurnPhase(redis, liveRecord.mailbox, conversationId, "running", startedAtIso);
+            const file = env.GPTQ_AGY_CLI_PINS;
+            if (file && runtimeDir && !timedOut && workspace === liveRecord.cwd &&
+                !liveRecord.ls_address && env.GPTQ_AGY_WATCH !== "off" &&
+                liveRecord.conversation_id === conversationId && matchesCliPin(liveRecord, file) &&
+                await upgradeLeaseClear(redis, liveRecord) && !timedOut) {
+              const message = reserveCliReminder(runtimeDir, liveRecord, file, binDir);
+              if (message) {
+                return { stdout: JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: message } }] }), exitCode: 0 };
+              }
+            }
           } finally {
             redis.disconnect();
             activeRedis = null;
@@ -453,6 +506,14 @@ export const runAgyHook = async (
         return { stdout: "{}", exitCode: 0 };
       }
 
+      // Atomic file replacement alone cannot serialize two readers of the old
+      // journal. Hold the conversation lock from snapshot to reservation.
+      if (event === "stop" && liveRecord && runtimeDir && conversationId) {
+        deliveryLock = await acquireAttachLock(runtimeDir, conversationId, { timeoutMs: 500 });
+        if (timedOut || readConversationRecord(runtimeDir, conversationId)?.session_id !== liveRecord.session_id) {
+          return { stdout: failOpenHookJson(event), exitCode: 0 };
+        }
+      }
       const journalMailbox = liveRecord?.mailbox ?? "__unattached__";
       const journal =
         runtimeDir !== null && conversationId !== null
@@ -495,6 +556,7 @@ export const runAgyHook = async (
           if (decision.nextJournal !== null && runtimeDir !== null) {
             writeDeliveryJournal(runtimeDir, decision.nextJournal);
           }
+          deliveryLock?.release();
           if (decision.recordIdle && liveRecord !== null && conversationId !== null && !timedOut) {
             const redis = probeClient(redisUrl.url, { source: "REDIS_URL", commandTimeoutMs: 1_000 });
             activeRedis = redis;
@@ -516,6 +578,7 @@ export const runAgyHook = async (
     } catch {
       return { stdout: failOpenHookJson(event), exitCode: 0 };
     } finally {
+      deliveryLock?.release();
       try {
         activeRedis?.disconnect();
       } catch {

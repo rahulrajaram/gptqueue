@@ -23,6 +23,7 @@ import { isNameHeld } from "../claude/mcp-record.js";
 import { processAlive, readProcess } from "../claude/session-record.js";
 import { SESSION_KEYS } from "../core/keys.js";
 import { RedisClient } from "../mcp-server/redis-client.js";
+import { upgradeLeaseClear } from "./cli-upgrade.js";
 import {
   deriveConversationFallbackName,
   isValidGeneratedMailboxName,
@@ -42,15 +43,18 @@ import {
   acquireAttachLock,
   conversationRecordPath,
   probeAgyInbox,
+  readConversationRecord,
   readDeliveryJournal,
   removeOwnConversationRecord,
   writeDeliveryJournal,
   type AgyDeliveryJournal,
   type AgyInboxSnapshot,
+  type AgyConversationRecord,
   type AgyNameOrigin,
 } from "./state.js";
 
 export type SentinelConfig = Readonly<{
+  watchOwner?: AgyConversationRecord;
   runtimeDir: string;
   conversationId: string;
   lsAddress: string;
@@ -147,8 +151,8 @@ export const decideSentinelWake = (
   runState: AgyRunState | null,
   nowIso: string = new Date().toISOString(),
 ): SentinelWakeDecision => {
-  const hasUnclaimed = snapshot.unclaimed > 0;
-  const hasExpired = snapshot.expired_by_others > 0;
+  const hasUnclaimed = snapshot.wake_eligible > 0;
+  const hasExpired = snapshot.expired_claims > 0;
   const hasExpiring = snapshot.expiring_claim_key !== null;
 
   if (!hasUnclaimed && !hasExpired && !hasExpiring) {
@@ -158,7 +162,7 @@ export const decideSentinelWake = (
   const newUnclaimed =
     hasUnclaimed &&
     (snapshot.latest_event_id === null || snapshot.latest_event_id !== journal.last_delivered_event_id);
-  const newExpired = hasExpired && snapshot.expired_by_others > journal.last_delivered_expired_count;
+  const newExpired = hasExpired && snapshot.expired_key !== journal.last_expired_key;
   const newExpiring = hasExpiring && snapshot.expiring_claim_key !== journal.last_expiring_claim_key;
 
   if (!newUnclaimed && !newExpired && !newExpiring) {
@@ -174,7 +178,8 @@ export const decideSentinelWake = (
     last_delivered_event_id: hasUnclaimed
       ? snapshot.latest_event_id ?? `unclaimed:${snapshot.unclaimed}`
       : journal.last_delivered_event_id,
-    last_delivered_expired_count: hasExpired ? snapshot.expired_by_others : 0,
+    last_delivered_expired_count: hasExpired ? snapshot.expired_claims : 0,
+    last_expired_key: snapshot.expired_key ?? null,
     last_expiring_claim_key: hasExpiring ? snapshot.expiring_claim_key : null,
     updated_at: nowIso,
   });
@@ -263,7 +268,15 @@ export const startAgySentinel = async (
   let nameOrigin: AgyNameOrigin = config.requestedOrigin;
 
   try {
-    if (config.forceFallback && config.requestedOrigin !== "explicit" && !config.shared) {
+    if (config.watchOwner) {
+      const owner = config.watchOwner;
+      if (owner.conversation_id !== config.conversationId || owner.mailbox !== mailbox || owner.ls_address ||
+          owner.ls_pid !== config.lsPid || owner.ls_start !== config.lsStart ||
+          !alive(owner.sentinel_pid, owner.sentinel_start) ||
+          !await upgradeLeaseClear(client.adapterConnection, owner)) throw new Error("Registration changed");
+      sessionId = owner.session_id;
+      nameOrigin = owner.name_origin;
+    } else if (config.forceFallback && config.requestedOrigin !== "explicit" && !config.shared) {
       const fallback = deriveConversationFallbackName(config.cwd, config.conversationId);
       if (!isValidGeneratedMailboxName(fallback)) {
         throw new Error(`Invalid generated fallback mailbox '${fallback}'`);
@@ -316,7 +329,7 @@ export const startAgySentinel = async (
   }
 
   // Keep session lease and heartbeat actively refreshed while sentinel lives.
-  client.sessions.startLeaseRefresh(sessionId);
+  if (!config.watchOwner) client.sessions.startLeaseRefresh(sessionId);
 
   const selfStart = readProcess(process.pid)?.start ?? "0";
   onReady?.({
@@ -348,7 +361,7 @@ export const startAgySentinel = async (
       } catch {
         // already closed
       }
-      removeOwnConversationRecord(config.runtimeDir, config.conversationId, process.pid, selfStart);
+      if (!config.watchOwner) removeOwnConversationRecord(config.runtimeDir, config.conversationId, process.pid, selfStart);
       if (client.registered) {
         await Promise.race([
           client.closeCurrentSession().catch(() => undefined),
@@ -365,14 +378,15 @@ export const startAgySentinel = async (
   };
 
   const checkLsProcessAlive = (): boolean => {
+    if (config.watchOwner && !alive(config.watchOwner.sentinel_pid, config.watchOwner.sentinel_start)) return false;
     if (config.lsPid !== null && config.lsStart !== null) {
       return alive(config.lsPid, config.lsStart);
     }
     return true;
   };
 
-  const hasWork = (s: AgyInboxSnapshot) => s.unclaimed > 0 || s.claimed_by_session > 0 ||
-    s.claimed_by_others > 0 || s.expired_by_others > 0 || s.expiring_claim_key !== null;
+  const hasWork = (s: AgyInboxSnapshot) => s.wake_eligible > 0 || s.claimed_by_session > 0 ||
+    s.claimed_by_others > 0 || s.expired_claims > 0 || s.expiring_claim_key !== null;
 
   const evaluateOnce = async (): Promise<void> => {
     if (shuttingDown || evaluating) return;
@@ -420,13 +434,27 @@ export const startAgySentinel = async (
         }
         lastActivityMs = Date.now();
       }
-      const freshJournal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
-      const decision = decideSentinelWake(freshProbed.snapshot, freshJournal, liveness.runState);
-      if (decision.kind !== "wake") return;
-
-      // Persist journal BEFORE dispatching wake (REQ-10, REQ-17).
-      const persisted = writeDeliveryJournal(config.runtimeDir, decision.nextJournal);
-      if (!persisted) return;
+      const lock = await acquireAttachLock(config.runtimeDir, config.conversationId, { timeoutMs: 0 }).catch(() => null);
+      if (!lock) return; // A Stop or attachment is in flight. Recheck next tick.
+      let freshJournal: AgyDeliveryJournal;
+      let reserved: AgyDeliveryJournal;
+      try {
+        if (config.watchOwner) {
+          const current = readConversationRecord(config.runtimeDir, config.conversationId);
+          if (current?.wake_pid !== process.pid || current.wake_start !== selfStart ||
+              current.session_id !== sessionId || !await upgradeLeaseClear(client.adapterConnection, config.watchOwner, false)) {
+            await shutdown();
+            return;
+          }
+        }
+        freshJournal = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
+        const decision = decideSentinelWake(freshProbed.snapshot, freshJournal, liveness.runState);
+        if (decision.kind !== "wake" || shuttingDown) return;
+        reserved = decision.nextJournal;
+        if (!writeDeliveryJournal(config.runtimeDir, reserved)) return;
+      } finally {
+        lock.release();
+      }
 
       lastActivityMs = Date.now();
       const sent = await sendWake({
@@ -440,8 +468,14 @@ export const startAgySentinel = async (
         snapshot: freshProbed.snapshot,
       });
       if (!sent.ok) {
-        // Restore prior journal so the next idle tick retries cleanly if send-message failed.
-        writeDeliveryJournal(config.runtimeDir, freshJournal);
+        // Never undo another delivery that completed while the CLI was running.
+        const retry = await acquireAttachLock(config.runtimeDir, config.conversationId, { timeoutMs: 500 });
+        try {
+          const current = readDeliveryJournal(config.runtimeDir, config.conversationId, mailbox);
+          if (JSON.stringify(current) === JSON.stringify(reserved)) writeDeliveryJournal(config.runtimeDir, freshJournal);
+        } finally {
+          retry.release();
+        }
       }
     } finally {
       evaluating = false;
