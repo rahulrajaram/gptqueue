@@ -13,6 +13,7 @@ const invariantCounts = {
   RegistrationOrder: 4,
   ConcurrentResumes: 3,
   ForkDelivery: 5,
+  ArchiveRouting: 4,
 };
 
 // Each pair gives the required numbers of clean invariants and counterexamples.
@@ -23,6 +24,7 @@ const historicalCoverage = {
   RegistrationOrder: { c606011: [2, 2] },
   ConcurrentResumes: { c606011: [1, 2] },
   ForkDelivery: { sessionOnly: [2, 3] },
+  ArchiveRouting: { presence: [3, 1] },
 };
 
 function requireKeys(record, keys, label) {
@@ -82,7 +84,7 @@ function readChecks() {
         })),
       ];
     });
-    const finalRevision = module === "ForkDelivery" ? "checked" : module === "BindingLifecycle" ? "fenced" : "bdaec76";
+    const finalRevision = ["ForkDelivery", "ArchiveRouting"].includes(module) ? "checked" : module === "BindingLifecycle" ? "fenced" : "bdaec76";
     const checks = [...historical, { module, revision: finalRevision, invariants }];
     if (module === "BindingLifecycle") {
       const violation = "DiagnosticNoAdoptionSurvivingStaleClose";
@@ -97,6 +99,11 @@ function readChecks() {
     }
     if (module === "ConcurrentResumes") {
       for (const violation of ["DiagnosticNoSupersession", "DiagnosticNoSharedSuccess"]) {
+        checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
+      }
+    }
+    if (module === "ArchiveRouting") {
+      for (const violation of ["DiagnosticNoRebind", "DiagnosticNoStaleRefusal"]) {
         checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
       }
     }

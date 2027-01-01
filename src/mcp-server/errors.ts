@@ -1,6 +1,6 @@
 /** Client-facing error codes gptqueue raises itself. */
 export type GptQueueErrorCode = "SESSION_UNAVAILABLE" | "AGENT_NOT_REGISTERED" | "AGENT_NAME_HELD" | "AGENT_NAME_RETIRED" | "RUNTIME_BINDING_HELD" | "AGENT_NAME_RESERVED" | "AGENT_REGISTRATION_INVALID"
-  | "RECIPIENT_RETIRED"
+  | "RECIPIENT_RETIRED" | "RECIPIENT_UNAVAILABLE"
   /** ID-5: a correlated result/error came from a re-registration of the task's recipient, not the registration the task was sent to. Nothing was written; the request stays open. */
   | "RECIPIENT_REGISTRATION_CHANGED"
   /** The agent name is not a valid mailbox key component (SEC-1: 1..128 chars of [A-Za-z0-9._-]). */

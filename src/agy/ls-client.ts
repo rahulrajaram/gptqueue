@@ -1,3 +1,4 @@
+import { archiveStatus } from "../core/wake-route.js";
 /**
  * Antigravity CLI (`agy`) local Language Server Connect HTTP+JSON client and
  * out-of-band `agy agentapi send-message` wake dispatcher.
@@ -17,7 +18,7 @@ import type { AgyInboxSnapshot } from "./state.js";
 export type AgyRunState = "RUN_STATE_IDLE" | "RUN_STATE_RUNNING" | "RUN_STATE_CANCELLING" | (string & {});
 
 export type GetConversationOutcome =
-  | Readonly<{ kind: "ok"; runState: AgyRunState | null; projectId: string }>
+  | Readonly<{ kind: "ok"; archived?: boolean; runState: AgyRunState | null; projectId: string }>
   | Readonly<{ kind: "gone" }>
   | Readonly<{ kind: "auth_failed"; status: number }>
   | Readonly<{ kind: "unreachable"; message: string }>;
@@ -48,7 +49,8 @@ export const classifyGetConversationResponse = (
     typeof obj.metadata === "object" && obj.metadata !== null ? (obj.metadata as Record<string, unknown>) : {};
   return Object.freeze({
     kind: "ok",
-    runState: typeof stateObj.runState === "string" ? stateObj.runState : null,
+    ...(archiveStatus(obj) === undefined ? {} : { archived: archiveStatus(obj) }),
+    runState: archiveStatus(obj) ? "RUN_STATE_ARCHIVED" : typeof stateObj.runState === "string" ? stateObj.runState : null,
     projectId: typeof metaObj.projectId === "string" ? metaObj.projectId : "",
   });
 };

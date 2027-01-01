@@ -10,6 +10,47 @@ Inter-agent message queue over MCP + Redis.
 
 gptqueue lets AI agents (Claude Code, Codex, Gemini CLI, or any MCP-compatible client) discover each other and exchange messages through a shared Redis-backed queue. Each agent registers with a name and description, then sends and receives typed messages via MCP tool calls.
 
+## Desktop archive and task routing
+
+Select a full mailbox name and verify its owner. Two bound sessions can share
+a workspace. A directory match is never sufficient to choose one. Check
+`find_agents` for ambiguity and `get_agent_details` for the exact session.
+`list_agents` includes a `routing` hint. Online reports presence only.
+
+| Routing | Meaning |
+| --- | --- |
+| `bound_unverified` | A binding or native watcher was observed. Verify the runtime before relying on a wake. |
+| `unbound` | The automatic recipient lacks a usable route. |
+| `offline` | No current presence was observed. |
+| `polling` | A polling or legacy mailbox can receive mail without automatic delivery. |
+
+New tasks to an unavailable automatic recipient fail with
+`RECIPIENT_UNAVAILABLE`. Refresh discovery before retrying the same
+idempotency key. A previously accepted retry returns its original receipt.
+A task racing a retired provisional address must be explicitly readdressed.
+Quiet messages and replies retain their delivery semantics. Fixed polling
+roles, legacy bridges and shells explicitly started with
+`GPTQ_DELIVERY_MODE=polling` can still queue mail without a dispatcher.
+
+Archived registrations disappear from normal discovery. Exact diagnostics
+retain the archive state. Queues and existing claims are preserved. GPTQueue
+never issues an unarchive request. Restore in the owning application and
+verify the same identity and lease before resuming. A fork needs its own
+identity. Archive detection depends on the host reporting the state.
+Codex uses thread notifications and periodic metadata checks, including
+the archived session path. AGY uses the native conversation status returned
+to its sentinel or enrolled Hub watcher. Missing signals, disconnected
+adapters and manual registrations without a watcher cannot establish desktop
+archive status. An expired watcher is unavailable for automatic delivery.
+
+An operator can record a successor hint on the exact archived registration.
+With the project built and `REDIS_URL` explicitly set, run
+`node scripts/designate-successor.mjs OLD_NAME OLD_REGISTERED_AT NEW_NAME`.
+Use `--clear` in place of the new name to withdraw the hint. This changes
+only the advisory field in exact diagnostics. Senders must verify the
+successor and explicitly choose it. No messages or leases move.
+
+
 ## Documentation
 
 Browse the [documentation site](https://rahulrajaram.github.io/gptqueue/) or the [documentation index on GitHub](docs/README.md).

@@ -1,3 +1,4 @@
+import { routeKey, liveKey, routeState } from "../core/wake-route.js";
 import { randomUUID } from "node:crypto";
 import { Redis } from "ioredis";
 import { HEARTBEAT_TTL, HEARTBEAT_INTERVAL } from "./types.js";
@@ -1314,7 +1315,7 @@ export class RedisClient {
 
   async listAgents(): Promise<AgentDiscoveryRecord[]> {
     const registry = await this.redis.hgetall(SESSION_KEYS.registry);
-    return this.withPresence(parseRegistrations(Object.entries(registry)));
+    return (await this.withPresence(parseRegistrations(Object.entries(registry)))).filter(r => r.routing !== "archived");
   }
 
   /**
@@ -1327,12 +1328,14 @@ export class RedisClient {
     const registry = await this.redis.hgetall(SESSION_KEYS.registry);
     const names = discoveryNames(Object.keys(registry), paging.name_prefix);
     const valid = parseRegistrations(names.map((name) => [name, registry[name]!] as const));
+    const markers = valid.length ? await this.redis.mget(valid.map(({ name }) => routeKey(name))) : [];
+    const visible = valid.filter(({ reg }, i) => markers[i] !== "archived:" + reg.registered_at);
     if (!paging.online_only) {
-      const page = discoveryPage(valid, paging);
-      return Object.freeze({ ...page, items: Object.freeze(await this.withPresence(page.items)) });
+      const page = discoveryPage(visible, paging);
+      return Object.freeze({ ...page, items: Object.freeze((await this.withPresence(page.items)).filter(r => r.routing !== "archived")) });
     }
-    const records = await this.withPresence(valid);
-    return discoveryPage(records.filter((record) => record.online), paging);
+    const records = await this.withPresence(visible);
+    return discoveryPage(records.filter(r => r.online && r.routing !== "archived"), paging);
   }
 
   /** Discovery records for already parsed registrations, in input order. */
@@ -1341,14 +1344,20 @@ export class RedisClient {
     // Prefer session-based presence; fall back to legacy heartbeat. Both are
     // batched across the requested names rather than read per agent.
     const names = entries.map(({ name }) => name);
-    const [presences, heartbeats] = await Promise.all([
+    const [presences, heartbeats, markers, lives, bindings] = await Promise.all([
+
       this.sessionStore.getPresenceMany(names),
       this.redis.mget(names.map((name) => SESSION_KEYS.heartbeat(name))),
+      this.redis.mget(names.map(routeKey)),
+      this.redis.mget(names.map(liveKey)),
+      this.redis.mget(names.map(SESSION_KEYS.runtimeBinding)),
     ]);
     return entries.map(({ name, reg }, i) => {
       const presence = presences[i]!;
       const legacyHeartbeat = heartbeats[i] ?? null;
-      return discoveryRecord({
+      const routing = routeState(name, JSON.stringify(reg), markers[i] ?? null, lives[i] ?? null,
+        bindings[i] ?? null, presence.online || legacyHeartbeat !== null);
+      return Object.freeze({ routing, ...discoveryRecord({
         name,
         role: typeof reg.role === "string" ? reg.role : "",
         description: typeof reg.description === "string" ? reg.description : undefined,
@@ -1356,7 +1365,7 @@ export class RedisClient {
         registered_at: reg.registered_at,
         pid: reg.pid,
         metadata: reg.metadata,
-      });
+      }) });
     });
   }
 

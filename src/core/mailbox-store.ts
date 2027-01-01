@@ -34,6 +34,9 @@ const forwardedMessage = (message: QueueMessage, tombstone: string): QueueMessag
       `Recipient '${message.to}' was a temporary startup identity that has been retired; resend to the agent's bound mailbox.`,
       { recipient: message.to });
   }
+  if (message.type === "task") throw new GptQueueError("RECIPIENT_UNAVAILABLE",
+    "Recipient changed during send. Verify the exact destination before retrying.",
+    { recipient: message.to, reason: "recipient_changed" });
   return { ...message, to: target };
 };
 
@@ -205,11 +208,21 @@ export class MailboxStore {
   }
 
   /** send(), reporting the last refusal's reason when every attempt was refused. */
+  private async routeSnapshot(message: QueueMessage): Promise<string> {
+    if (message.type !== "task") return "";
+    const [[binding, marker], registration] = await Promise.all([
+      this.redis.mget(SESSION_KEYS.runtimeBinding(message.to), "gptq:wake-route:" + message.to),
+      this.redis.hget(SESSION_KEYS.registry, message.to),
+    ]);
+    return JSON.stringify([binding ?? "", marker ?? "", registration ?? ""]);
+  }
+
   async sendWithOutcome(
     message: QueueMessage,
     maxAttempts = 10,
     identity?: TaskAdmissionIdentity
   ): Promise<{ status: "sent"; messageId: string } | { status: "full"; messageId: string; reason: QueueFullReason }> {
+    const expectedBinding = await this.routeSnapshot(message);
     let current = message;
     let reason: QueueFullReason = "full";
     let delay = 100;
@@ -241,7 +254,7 @@ export class MailboxStore {
         identity?.runtimeMapping?.key ?? "",
         identity?.runtimeMapping?.value ?? "",
         message.to,
-        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : ""
+        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : "", expectedBinding
       ) as [number, string, string?];
       if (raw[0] === 1) {
         logUnverifiedReply(current, raw[2], identity);
@@ -250,6 +263,9 @@ export class MailboxStore {
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
       if (raw[0] === -4) throw recipientRegistrationChanged(current);
       if (raw[0] === -2) throw senderBindingChanged(current);
+      if (raw[0] === -6) throw new GptQueueError("RECIPIENT_UNAVAILABLE",
+        "Recipient cannot accept automatic tasks. Refresh discovery and verify the exact owner.",
+        { recipient: current.to, reason: raw[1] });
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
@@ -277,6 +293,7 @@ export class MailboxStore {
     identity?: TaskAdmissionIdentity,
     requiredClaimId?: string
   ): Promise<{ status: "sent" | "duplicate"; messageId: string } | { status: "full"; messageId: string; reason: QueueFullReason }> {
+    const expectedBinding = await this.routeSnapshot(message);
     let current = message;
     let reason: QueueFullReason = "full";
     let delay = 100;
@@ -308,7 +325,7 @@ export class MailboxStore {
         identity?.runtimeMapping?.key ?? "",
         identity?.runtimeMapping?.value ?? "",
         message.to,
-        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : "",
+        message.type === "task" && identity?.sessionId ? sessionFingerprint(identity.sessionId) : "", expectedBinding,
         ...(requiredClaimId ? [requiredClaimId, identity?.sessionId ?? "", message.to] : [])
       ) as [number, string, string?];
       if (raw[0] === -5) throw new InactiveClaimError();
@@ -320,6 +337,9 @@ export class MailboxStore {
       if (raw[0] === -3) throw new RecipientChangedError("Correlated recipient continued during send.");
       if (raw[0] === -4) throw recipientRegistrationChanged(current);
       if (raw[0] === -2) throw senderBindingChanged(current);
+      if (raw[0] === -6) throw new GptQueueError("RECIPIENT_UNAVAILABLE",
+        "Recipient cannot accept automatic tasks. Refresh discovery and verify the exact owner.",
+        { recipient: current.to, reason: raw[1] });
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;
@@ -388,6 +408,7 @@ export class MailboxStore {
     rate: Readonly<{ fireKey: string; cap: number }>,
     maxAttempts = 10
   ): Promise<{ status: "sent" | "duplicate" | "limited"; messageId: string } | { status: "full"; messageId: string; reason: QueueFullReason }> {
+    const expectedBinding = await this.routeSnapshot(message);
     let current = message;
     let reason: QueueFullReason = "full";
     let delay = 100;
@@ -418,11 +439,14 @@ export class MailboxStore {
         OUTSTANDING_PREFIX,
         "", "", "", message.to, "",
         rate.fireKey,
-        rate.cap
+        rate.cap, expectedBinding
       ) as [number, string, string?];
       if (raw[0] === 1) return { status: "sent", messageId: raw[1] };
       if (raw[0] === 2) return { status: "duplicate", messageId: raw[1] };
       if (raw[0] === 3) return { status: "limited", messageId: raw[1] };
+      if (raw[0] === -6) throw new GptQueueError("RECIPIENT_UNAVAILABLE",
+        "Recipient cannot accept automatic tasks. Refresh discovery and verify the exact owner.",
+        { recipient: current.to, reason: raw[1] });
       if (raw[0] === -1) {
         current = forwardedMessage(current, raw[1]);
         continue;

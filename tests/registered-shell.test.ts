@@ -141,9 +141,17 @@ describe("registered shell boundaries", () => {
     }
   });
 
+  it("reports an unbound Codex shell in discovery and refuses new tasks", async () => {
+    const { shell, client } = await connected();
+    const page = json(await client.callTool({ name: "list_agents", arguments: { name_prefix: shell.agentName } }));
+    expect(page[0]).toMatchObject({ name: shell.agentName, online: true, routing: "unbound" });
+    const sent = json(await client.callTool({ name: "send_message", arguments: { to: shell.agentName, content: "task" } }));
+    expect(sent.error).toMatchObject({ code: "RECIPIENT_UNAVAILABLE" });
+  });
+
   it("preserves mailbox after close and closes transport lease", async () => {
     const { shell, client, redis, serverTransport } = await connected();
-    const sent = json(await client.callTool({ name: "send_message", arguments: { to: shell.agentName, content: "kept" } }));
+    const sent = json(await client.callTool({ name: "send_message", arguments: { to: shell.agentName, type: "status", content: "kept" } }));
     expect(sent.message_id).toBeTruthy(); await serverTransport.close(); await shell.close();
     expect(await redis.scard(SESSION_KEYS.agentSessions(shell.agentName))).toBe(0);
     const probe = new (await import("../src/mcp-server/redis-client.js")).RedisClient(null, URL15);
@@ -186,7 +194,7 @@ describe("registered shell boundaries", () => {
     await shell.closed;
     expect(await pending).toBeInstanceOf(Error);
     expect(await redis.scard(SESSION_KEYS.agentSessions(shell.agentName))).toBe(0);
-    const sent = json(await peer.client.callTool({ name: "send_message", arguments: { to: shell.agentName, content: "late" } }));
+    const sent = json(await peer.client.callTool({ name: "send_message", arguments: { to: shell.agentName, type: "status", content: "late" } }));
     await delay(100);
     expect(await redis.llen(SESSION_KEYS.queue(shell.agentName))).toBe(1);
     expect(JSON.parse((await redis.lindex(SESSION_KEYS.queue(shell.agentName), 0))!).id).toBe(sent.message_id);

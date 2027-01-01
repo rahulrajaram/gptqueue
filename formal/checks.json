@@ -77,5 +77,11 @@
         "IndependentChildReturn": ["Select", "Send", "Respond", "Wake", "AckReply"]
       }
     }
+  },
+  "ArchiveRouting": {
+    "presence": {
+      "clean": ["NoDuplicate", "NoRejectionResidue", "ReceiptPreserved"],
+      "violations": { "ExactCurrentOwner": ["Observe", "Send"] }
+    }
   }
 }

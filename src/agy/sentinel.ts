@@ -1,3 +1,4 @@
+import { publishRoute } from "../core/wake-route.js";
 import { interactiveMetadata } from "../core/agent-discovery.js";
 /**
  * Detached behind-the-scenes GPTQueue wake sentinel for one Antigravity CLI
@@ -414,6 +415,7 @@ export const startAgySentinel = async (
       const lsOutcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
       });
+      if (!await recordState(lsOutcome)) return;
       const liveness = decideLsLiveness(lsOutcome, consecutiveFailures, maxFailures);
       consecutiveFailures = liveness.consecutiveFailures;
       if (liveness.kind === "exit") {
@@ -482,6 +484,13 @@ export const startAgySentinel = async (
     }
   };
 
+  const reg = registrationOnly ? null : await client.adapterConnection.hget("gptq:registry", mailbox);
+  const registeredAt = reg && JSON.parse(reg).registered_at;
+  const recordState = async (state: GetConversationOutcome) => {
+    if (!registeredAt) return false;
+    return publishRoute(client.adapterConnection, mailbox, registeredAt,
+      state.kind !== "ok" ? "disconnected" : state.archived ? "archived" : "agy", undefined, state.kind === "ok" && state.archived === false);
+  };
   const lsCheckMs = Math.max(
     pollMs,
     config.lsCheckIntervalMs ?? (config.lsPid === null || config.lsStart === null ? 30_000 : pollMs),
@@ -528,6 +537,9 @@ export const startAgySentinel = async (
       const outcome = await queryConversationState(validatedLs.value, csrfToken, config.conversationId, {
         fetchImpl: deps.fetchImpl,
       });
+      // A sticky archive may reject publication. Still run the liveness
+      // policy so a vanished runtime cannot leave its sentinel behind.
+      await recordState(outcome).catch(() => false);
       const decision = decideLsLiveness(outcome, consecutiveFailures, maxFailures);
       consecutiveFailures = decision.consecutiveFailures;
       if (decision.kind === "exit") {

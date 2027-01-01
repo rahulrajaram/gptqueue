@@ -1,3 +1,4 @@
+import { routeKey, liveKey, routeState } from "./wake-route.js";
 import type { Redis } from "ioredis";
 import { resolve } from "path";
 import { SESSION_KEYS, CLAIM_KEYS, DLQ_KEYS } from "./keys.js";
@@ -7,11 +8,11 @@ import { z } from "zod";
 import { runtimeBindingSchema } from "./runtime-binding.js";
 
 export type AgentKind = "controller" | "worker" | "interactive" | "unknown";
-export type ActivationReadiness = "unknown_legacy" | "offline" | "unbound" | "bound_unverified" | "ready";
+export type ActivationReadiness = "archived" | "unknown_legacy" | "offline" | "unbound" | "bound_unverified" | "ready";
 export type DeliveryStatus = "queued" | "claimed" | "claim_expired" | "dead_lettered" | "acknowledged" | "unknown_history";
 
 export type DiagnosticsDetails = Readonly<{
-  name: string; discovery: AgentDiscoveryRecord | null; profile: Readonly<Record<string, unknown>> | null;
+  successor?: string; name: string; discovery: AgentDiscoveryRecord | null; profile: Readonly<Record<string, unknown>> | null;
   capabilities: Readonly<{ protocol_version: string | null; tool_names: readonly string[]; published: boolean }>;
   online: boolean; runtime_binding: Readonly<{ client: "codex" | "pi" | "opencode"; runtime_id: string; epoch: string; working_directory: string }> | null;
   activation: Readonly<{ state: string | null; attempt: number | null }>;
@@ -123,11 +124,20 @@ export class AgentDiagnostics {
     const operation = record(json(await this.redis.get(SESSION_KEYS.activation(agent))));
     const activation = { state: typeof operation.state === "string" ? operation.state : null, attempt: Number.isSafeInteger(operation.attempt) ? operation.attempt as number : null };
     const profile = await safeProfile(this.redis, agent);
-    const derived = deriveReadiness(online, binding, metadata);
+    const [marker, live, successor] = await this.redis.mget(routeKey(agent), liveKey(agent), "gptq:successor:" + agent);
+    const route = routeState(agent, raw, marker ?? null, live ?? null, JSON.stringify(binding), online);
+    const base = deriveReadiness(online, binding, metadata);
+    const archived = route === "archived";
+    const derived = archived || marker === "agy:" + reg.registered_at
+      ? { ...base, readiness: route as ActivationReadiness, activation_ready: route === "bound_unverified" ? null : false }
+      : base;
+    const hint = archived && successor ? record(json(successor)) : {};
+    const target = typeof hint.name === "string" ? record(json(await this.redis.hget(SESSION_KEYS.registry, hint.name))) : {};
     // Display-only cap: published/readiness derive from the full tool list.
     const tools = Array.isArray(metadata.tool_names) ? metadata.tool_names.filter((x): x is string => typeof x === "string").slice(0, 100) : [];
     const [queued, claimed, dead_lettered] = await Promise.all([this.redis.llen(SESSION_KEYS.queue(agent)), this.redis.zcard(CLAIM_KEYS.index(agent)), this.redis.llen(DLQ_KEYS.list(agent))]);
-    return Object.freeze({ name: agent, discovery, profile, capabilities: Object.freeze({ protocol_version: typeof metadata.protocol_version === "string" || typeof metadata.protocol_version === "number" ? String(metadata.protocol_version) : null, tool_names: Object.freeze(tools), published: derived.published }), online, runtime_binding: binding, activation: Object.freeze(activation), readiness: derived.readiness, activation_ready: derived.activation_ready, queue: Object.freeze({ queued, claimed, dead_lettered }), evidence_at: at, snapshot: "bounded_non_atomic", next_action: derived.readiness === "bound_unverified" ? "probe_exact_runtime_before_relying_on_activation" : derived.readiness });
+    return Object.freeze({ name: agent, discovery, profile,
+      ...(hint.at === reg.registered_at && hint.targetAt === target.registered_at && typeof hint.name === "string" ? { successor: hint.name } : {}), capabilities: Object.freeze({ protocol_version: typeof metadata.protocol_version === "string" || typeof metadata.protocol_version === "number" ? String(metadata.protocol_version) : null, tool_names: Object.freeze(tools), published: derived.published }), online, runtime_binding: binding, activation: Object.freeze(activation), readiness: derived.readiness, activation_ready: derived.activation_ready, queue: Object.freeze({ queued, claimed, dead_lettered }), evidence_at: at, snapshot: "bounded_non_atomic", next_action: derived.readiness === "bound_unverified" ? "probe_exact_runtime_before_relying_on_activation" : derived.readiness });
   }
 
   async find(filters: Readonly<{ query?: string; client?: NonNullable<AgentDiscoveryRecord["client"]>; cwd?: string; working_directory?: string; kind?: AgentKind; activation_ready?: boolean; online?: boolean } & DiscoveryPaging> = {}) {
@@ -153,6 +163,7 @@ export class AgentDiagnostics {
     const registry = await this.redis.hgetall(SESSION_KEYS.registry);
     const names = discoveryNames(Object.keys(registry), filters.name_prefix);
 
+    const markers = names.length ? await this.redis.mget(names.map(routeKey)) : [];
     const matched = await withBoundedConcurrency(names, 8, async (name) => {
       const reg = record(json(registry[name] ?? null));
       const metadata = record(reg.metadata);
@@ -200,7 +211,8 @@ export class AgentDiagnostics {
       );
     });
 
-    const matchedNames = names.filter((_, i) => matched[i] === true);
+    const matchedNames = names.filter((name, i) => matched[i] === true &&
+      markers[i] !== "archived:" + record(json(registry[name] ?? null)).registered_at);
     const total = matchedNames.length;
     const window = discoveryPage(matchedNames, filters);
     const page = await withBoundedConcurrency(

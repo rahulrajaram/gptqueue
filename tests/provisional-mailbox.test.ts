@@ -118,18 +118,17 @@ describe("provisional sidecar mailboxes (DL-2)", () => {
     await replyWakesPeer(c, target, "m-retire");
   });
 
-  it("COR-F2: resolve, then retire into the bound mailbox, then push: the send is forwarded, not stranded", async () => {
+  it("COR-F2: resolve, then retire into the bound mailbox, then push: new tasks require explicit recipient selection", async () => {
     const c = client(); const p = `prov-${randomUUID()}`; await c.register("both", p);
     const target = `bound-${randomUUID()}`;
     const peer = client(); await peer.register("both", "peer");
     expect(await peer.sessions.resolveRegistered(p)).toBe(true);
     expect(await c.retireProvisionalMailbox(p, target, await mappingTo(target))).toBe("retired");
-    expect(await peer.sendMessage(task(p, "m-race"))).toBe(true);
-    expect((await peer.sendMessageIdempotent(task(p, "m-race-2"), "idem-1")).status).toBe("sent");
+    await expect(peer.sendMessage(task(p, "m-race"))).rejects.toMatchObject({ code: "RECIPIENT_UNAVAILABLE" });
+    await expect(peer.sendMessageIdempotent(task(p, "m-race-2"), "idem-1")).rejects.toMatchObject({ code: "RECIPIENT_UNAVAILABLE" });
     expect(await ids(redis, p)).toEqual([]);
-    const moved = (await redis.lrange(SESSION_KEYS.queue(target), 0, -1)).map((raw) => JSON.parse(raw));
-    expect(moved.map((m) => [m.id, m.to])).toEqual([["m-race", target], ["m-race-2", target]]);
-    expect(await redis.get(SESSION_KEYS.outstanding("peer", "m-race"))).toBe(target);
+    expect(await ids(redis, target)).toEqual([]);
+    expect(await redis.get(SESSION_KEYS.outstanding("peer", "m-race"))).toBeNull();
   });
 
   it("F1: retirement is fenced on the runtime mapping still naming the target, writing nothing otherwise", async () => {

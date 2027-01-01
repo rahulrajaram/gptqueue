@@ -51,7 +51,7 @@ describe("send-path correlation records (S8)", () => {
     const { store, calls } = recorded();
     const task = msg(a, b, "task", "first line\nsecond \"quoted\" line");
     expect(await store.send(task)).toBe(true);
-    expect(calls).toEqual(["eval"]);
+    expect(calls).toEqual(["mget", "hget", "eval"]);
     expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toEqual({ task_id: task.id, from: a, to: b, original_to: b, subject: "first line second \"quoted\" line", sent_at: task.timestamp });
     expect(await redis.ttl(SESSION_KEYS.taskLedger(task.id))).toBeGreaterThan(604800 - 60);
   });
@@ -71,18 +71,16 @@ describe("send-path correlation records (S8)", () => {
     expect(await redis.exists(SESSION_KEYS.taskLedger(stranger.id))).toBe(0);
   });
 
-  it("retains the original requested address when provisional forwarding changes delivery", async () => {
+  it("refuses a retired task address without creating a ledger or forwarding", async () => {
     const { a, b } = names();
     const old = `corr-old-${randomUUID().slice(0, 8)}`;
     keys.push(SESSION_KEYS.forward(old));
     await redis.set(SESSION_KEYS.forward(old), `to:${b}`);
     const task = msg(a, old, "task", "forwarded");
     const { store } = recorded();
-    expect(await store.send(task)).toBe(true);
-    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toMatchObject({
-      task_id: task.id, from: a, to: b, original_to: old,
-    });
-    expect(JSON.parse((await redis.lindex(SESSION_KEYS.queue(b), 0))!).to).toBe(b);
+    await expect(store.send(task)).rejects.toMatchObject({ code: "RECIPIENT_UNAVAILABLE" });
+    expect(await redis.exists(SESSION_KEYS.taskLedger(task.id))).toBe(0);
+    expect(await redis.llen(SESSION_KEYS.queue(b))).toBe(0);
   });
 
   it("an idempotent duplicate leaves both records unchanged", async () => {
@@ -118,7 +116,7 @@ describe("send-path correlation records (S8)", () => {
     keys.push(sessionKey, leaseKey, mappingKey, sessionsKey);
     await redis.hset(sessionKey, "agent_name", a);
     await redis.hset(SESSION_KEYS.registry, a, "registered");
-    await redis.hset(SESSION_KEYS.registry, b, "recipient-v1");
+    await redis.hset(SESSION_KEYS.registry, b, '{"registered_at":"recipient-v1"}');
     await redis.sadd(sessionsKey, sid);
     await redis.set(leaseKey, "alive");
     await redis.set(mappingKey, mappingValue);
@@ -128,11 +126,11 @@ describe("send-path correlation records (S8)", () => {
     expect((await store.sendWithOutcome(task, 1, identity)).status).toBe("sent");
     expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toMatchObject({
       task_id: task.id, from: a, to: b, original_to: b, from_session_tag: sessionFingerprint(sid),
-      to_registration_value: "recipient-v1",
+      to_registration_value: '{"registered_at":"recipient-v1"}',
       from_runtime_mapping_key: mappingKey, from_runtime_mapping_value: mappingValue,
     });
-    await redis.hset(SESSION_KEYS.registry, b, "recipient-v2");
-    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe("recipient-v1");
+    await redis.hset(SESSION_KEYS.registry, b, '{"registered_at":"recipient-v2"}');
+    expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe('{"registered_at":"recipient-v1"}');
     expect(await redis.ttl(SESSION_KEYS.taskLedger(task.id))).toBeGreaterThan(604800 - 60);
     expect((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).not.toContain(sid);
 

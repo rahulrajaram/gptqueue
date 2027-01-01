@@ -1,3 +1,4 @@
+import { publishRoute } from "../core/wake-route.js";
 import { interactiveMetadata } from "../core/agent-discovery.js";
 import { randomUUID } from "node:crypto";
 import { basename, resolve } from "node:path";
@@ -131,7 +132,15 @@ export const startRegisteredShell = async (
   let bindingState: CodexBindingState | undefined;
   const runtime = createRuntimeController(redis,
     { client: options.client, working_directory: identity.working_directory }, async (binding) => {
-      if (binding.client === "codex") return createCodexRuntime(binding, { expectedAgent: () => redis.requireRegistered() });
+      if (binding.client === "codex") return createCodexRuntime(binding, {
+        expectedAgent: () => redis.requireRegistered(),
+        publishArchive: async archived => {
+          const name = redis.requireRegistered();
+          const raw = await redis.adapterConnection.hget(SESSION_KEYS.registry, name);
+          if (raw) await publishRoute(redis.adapterConnection, name, JSON.parse(raw).registered_at,
+            archived ? "archived" : "codex", binding);
+        },
+      });
       return {
         binding,
         activate: async (request, signal) => {
@@ -214,6 +223,7 @@ export const startRegisteredShell = async (
     // Publishing a completed value also drops the name's rollback bookkeeping (R2).
     await redis.sessions.publishRegistration(agentName, JSON.stringify({ ...registration,
       metadata: { ...registration.metadata, protocol_version: 2,
+        delivery: identity.fixed || process.env.GPTQ_DELIVERY_MODE === "polling" ? "polling" : "automatic",
         tool_names: ["send_message", "receive_message", "list_agents", "get_queue_status",
           "claim_tasks", "acknowledge_tasks", "renew_claim", "bind_runtime", "get_runtime_status",
           "acknowledge_messages", "dlq_requeue", "find_agents", "get_agent_details", "get_delivery_status", "set_agent_profile",

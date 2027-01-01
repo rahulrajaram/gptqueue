@@ -1,3 +1,4 @@
+import { archiveStatus } from "../core/wake-route.js";
 import { spawn } from "node:child_process";
 import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { homedir } from "node:os";
@@ -31,6 +32,7 @@ type Config = z.infer<typeof hubConfig>;
 type Pin = z.infer<typeof pinSchema>;
 export class HubDrift extends Error {}
 export class PinUnavailable extends HubDrift {}
+export class ArchivedConversation extends PinUnavailable {}
 
 // Track failures independently so one unavailable conversation never
 // delays another. Never retry an ambiguous dispatch for the same event.
@@ -96,7 +98,8 @@ const sameRuntime = (a: Runtime, b: Runtime) =>
 /** Only the explicitly approved runtime file may replace a departed Hub.
  * A missing record or listener is normal while the replacement starts.
  * Never follow another record, build, user, redirect or competing process. */
-export function nativeHub(config: Config, home = homedir()): Hub {
+export function nativeHub(config: Config, home = homedir(),
+  observe?: (id: string, archived: boolean | undefined) => Promise<void>): Hub {
   const dir = join(home, ".gemini/antigravity/daemon");
   const file = join(dir, config.daemon);
   const server = join(home, ".antigravity-hub-server/bin", config.version + "-x64", "language_server");
@@ -143,6 +146,9 @@ export function nativeHub(config: Config, home = homedir()): Hub {
     if (!r.ok) throw new Error("Hub unavailable");
     const data = await r.json() as { id?: string; metadata?: { rootConversationId?: string }; state?: { runState?: string } };
     if (data.id !== id || data.metadata?.rootConversationId !== id) throw new PinUnavailable();
+    const archived = archiveStatus(data);
+    if (archived) throw new ArchivedConversation();
+    await observe?.(id, archived);
     if (data.state?.runState !== "RUN_STATE_IDLE") return null;
     return () => {
       const current = endpoint();

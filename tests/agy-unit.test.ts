@@ -425,3 +425,11 @@ describe("Sentinel & Stop hook pure state machines (T2.3, T2.6, T3.1, T3.3, T3.4
     }
   });
 });
+
+it("keeps an archived AGY owner quiet even when its run state says idle", () => {
+  const snapshot = classifyGetConversationResponse(200, {
+    metadata: { isArchived: true }, state: { runState: "RUN_STATE_IDLE" },
+  });
+  expect(snapshot).toMatchObject({ kind: "ok", archived: true, runState: "RUN_STATE_ARCHIVED" });
+  expect(decideLsLiveness(snapshot, 0)).toMatchObject({ runState: "RUN_STATE_ARCHIVED" });
+});
