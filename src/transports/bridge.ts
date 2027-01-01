@@ -3,8 +3,8 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 import { z } from "zod";
-import { SESSION_KEYS } from "../core/keys.js";
-import { InboxEvents } from "../core/inbox-events.js";
+import { CLAIM_KEYS, DLQ_KEYS, SESSION_KEYS } from "../core/keys.js";
+import { InboxEvents, parseQueueEntry } from "../core/inbox-events.js";
 import { InactiveClaimError } from "../core/mailbox-store.js";
 import { fixedShellName } from "../registered-shell/server.js";
 import { RedisClient } from "../mcp-server/redis-client.js";
@@ -19,13 +19,14 @@ import { sendMessage, sendMessageSchema } from "../mcp-server/tools/send-message
 
 const usage = `gptqueue bridge MAILBOX RUNTIME_ID [GUEST_BIN [HOST_WAKE_BIN]] -- PROGRAM [ARGS...]
 Use absolute executable paths or "gptqueue" for GUEST_BIN. Keep stdin open.
-One JSON object per line. Operations: pending, peek, send, claim, renew, reply, ack, release.
+One JSON object per line. Operations: pending, inspect, peek, send, claim, renew, reply, ack, release.
 Events: ready, inbox. See README for fields and ownership requirements.`;
 
 const claim_id = z.string().uuid();
 const ttl_seconds = claimTasksSchema.shape.ttl_seconds;
 const request = z.discriminatedUnion("op", [
   z.strictObject({ op: z.literal("pending") }),
+  z.strictObject({ op: z.literal("inspect") }),
   z.strictObject({ op: z.literal("peek") }),
   z.strictObject({ op: z.literal("claim"), ttl_seconds }),
   z.strictObject({ op: z.literal("renew"), claim_id, ttl_seconds }),
@@ -45,6 +46,40 @@ async function dispatch(client: RedisClient, input: z.infer<typeof request>) {
       const keys = items.map(item => item.key);
       return { status: "ok", depth: keys.length, generation: keys.length
         ? createHash("sha256").update(JSON.stringify(keys)).digest("hex") : null };
+    }
+    case "inspect": {
+      const events = new InboxEvents(client.adapterConnection);
+      const [messages, items, rawHead, activeClaims, dlqDepth] = await Promise.all([
+        events.pending(agent),
+        events.pendingDeliveries(agent),
+        client.adapterConnection.lrange(SESSION_KEYS.queue(agent), 0, 0),
+        client.adapterConnection.zcard(CLAIM_KEYS.index(agent)),
+        client.adapterConnection.llen(DLQ_KEYS.list(agent)),
+      ]);
+      const keys = items.map(item => item.key);
+      const head = rawHead[0] ? parseQueueEntry(rawHead[0]) : null;
+      let oldestMs: number | null = null;
+      let oldestTimestamp: string | null = null;
+      for (const message of messages) {
+        const parsed = Date.parse(message.timestamp);
+        if (Number.isFinite(parsed) && (oldestMs === null || parsed < oldestMs)) {
+          oldestMs = parsed;
+          oldestTimestamp = message.timestamp;
+        }
+      }
+      const now = Date.now();
+      return {
+        status: "ok",
+        depth: keys.length,
+        generation: keys.length ? createHash("sha256").update(JSON.stringify(keys)).digest("hex") : null,
+        oldest_timestamp: oldestTimestamp,
+        oldest_age_ms: oldestMs === null ? null : Math.max(0, now - oldestMs),
+        head_sender: head?.from ?? null,
+        head_id: head?.id ?? null,
+        head_type: head?.type ?? null,
+        active_claims: activeClaims,
+        dlq_depth: dlqDepth,
+      };
     }
     case "peek": {
       const [head] = await client.adapterConnection.lrange(SESSION_KEYS.queue(agent), 0, 0);

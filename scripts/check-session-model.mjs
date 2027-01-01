@@ -14,6 +14,7 @@ const invariantCounts = {
   ConcurrentResumes: 3,
   ForkDelivery: 5,
   ArchiveRouting: 4,
+  BridgeDelivery: 5,
 };
 
 // Each pair gives the required numbers of clean invariants and counterexamples.
@@ -25,6 +26,7 @@ const historicalCoverage = {
   ConcurrentResumes: { c606011: [1, 2] },
   ForkDelivery: { sessionOnly: [2, 3] },
   ArchiveRouting: { presence: [3, 1] },
+  BridgeDelivery: { ephemeral: [3, 2] },
 };
 
 function requireKeys(record, keys, label) {
@@ -84,7 +86,13 @@ function readChecks() {
         })),
       ];
     });
-    const finalRevision = ["ForkDelivery", "ArchiveRouting"].includes(module) ? "checked" : module === "BindingLifecycle" ? "fenced" : "bdaec76";
+    const finalRevision = module === "BridgeDelivery"
+      ? "supervised"
+      : ["ForkDelivery", "ArchiveRouting"].includes(module)
+        ? "checked"
+        : module === "BindingLifecycle"
+          ? "fenced"
+          : "bdaec76";
     const checks = [...historical, { module, revision: finalRevision, invariants }];
     if (module === "BindingLifecycle") {
       const violation = "DiagnosticNoAdoptionSurvivingStaleClose";
@@ -110,6 +118,12 @@ function readChecks() {
     if (module === "ForkDelivery") {
       for (const violation of ["DiagnosticNoRoundTrip", "DiagnosticNoCopiedPair",
         "DiagnosticNoStrandedReply", "DiagnosticTaskAckImpliesReply"]) {
+        checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
+      }
+    }
+    if (module === "BridgeDelivery") {
+      for (const violation of ["DiagnosticNoWakeCrashRecovery", "DiagnosticNoReconnectRecovery",
+        "DiagnosticNoArchiveHold", "DiagnosticNoForeignBlock"]) {
         checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
       }
     }

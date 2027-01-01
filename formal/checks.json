@@ -83,5 +83,14 @@
       "clean": ["NoDuplicate", "NoRejectionResidue", "ReceiptPreserved"],
       "violations": { "ExactCurrentOwner": ["Observe", "Send"] }
     }
+  },
+  "BridgeDelivery": {
+    "ephemeral": {
+      "clean": ["ArchivedNeverWoken", "OnlyConsentingPeerClaimed", "BoundedWakeState"],
+      "violations": {
+        "SurvivesProcessRestart": ["LocalCrash"],
+        "NoStrandedAfterWakeCrash": ["EnqueuePeer", "ReconcileWake", "LocalCrash", "LocalRestart", "CheckStranded"]
+      }
+    }
   }
 }
