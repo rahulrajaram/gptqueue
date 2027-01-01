@@ -26,8 +26,8 @@ jobs:
         run: |
           # The v1.8.0 download URL can be republished. Pin the release asset and its SHA-256.
           curl -fsSL --retry 2 -H 'Accept: application/octet-stream' -o tla2tools.jar \
-            'https://api.github.com/repos/tlaplus/tlaplus/releases/assets/949717512'
-          echo '660e7b331afbf57249801377f8352d12d953c838bf94e1dedd6b4c42bc6766c8  tla2tools.jar' | sha256sum -c -
+            'https://api.github.com/repos/tlaplus/tlaplus/releases/assets/978605354'
+          echo '31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  tla2tools.jar' | sha256sum -c -
           curl -fsSL --retry 2 -o java25.tar.gz 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz'
           echo '2edef9e4f81ec5ee426d023336d4cfbd7b4644e99884e7a73a6a867b70b17acf  java25.tar.gz' | sha256sum -c -
           mkdir java25

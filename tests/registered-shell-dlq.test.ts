@@ -11,7 +11,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Redis } from "ioredis";
 import { setTimeout as delay } from "node:timers/promises";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CLAIM_KEYS, DLQ_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { DLQ_PROVISIONAL } from "../src/core/keys.js";
 import { TaskClaimStore } from "../src/core/task-claim-store.js";
@@ -21,7 +21,7 @@ import { registerRuntimeTools, type RuntimeTools } from "../src/registered-shell
 
 const URL = testRedisUrl();
 const cleanups: Array<() => Promise<void>> = [];
-afterEach(async () => { for (const fn of cleanups.splice(0).reverse()) await fn(); });
+afterEach(async () => { vi.unstubAllEnvs(); for (const fn of cleanups.splice(0).reverse()) await fn(); });
 
 const data = (result: unknown): Record<string, unknown> => {
   const r = result as { structuredContent?: Record<string, unknown>; content?: Array<{ text: string }> };
@@ -37,6 +37,8 @@ const shellKeys = (agent: string, ids: readonly string[]) => [
 
 const connectedShell = async (ids: readonly string[]) => {
   const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  // This fixture claims notices directly without a desktop runtime.
+  vi.stubEnv("GPTQ_DELIVERY_MODE", "polling");
   const shell = await startRegisteredShell({ client: "codex", redisUrl: URL, cwd: "/tmp/dlq-parity" }, undefined, () => serverTransport);
   const client = new Client({ name: "dlq-parity-test", version: "1" });
   await client.connect(clientTransport);
