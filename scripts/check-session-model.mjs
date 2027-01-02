@@ -14,7 +14,7 @@ const invariantCounts = {
   ConcurrentResumes: 3,
   ForkDelivery: 5,
   ArchiveRouting: 4,
-  BridgeDelivery: 5,
+  BridgeDelivery: 6,
 };
 
 // Each pair gives the required numbers of clean invariants and counterexamples.
@@ -26,7 +26,7 @@ const historicalCoverage = {
   ConcurrentResumes: { c606011: [1, 2] },
   ForkDelivery: { sessionOnly: [2, 3] },
   ArchiveRouting: { presence: [3, 1] },
-  BridgeDelivery: { ephemeral: [3, 2] },
+  BridgeDelivery: { ephemeral: [0, 6] },
 };
 
 function requireKeys(record, keys, label) {
@@ -122,8 +122,13 @@ function readChecks() {
       }
     }
     if (module === "BridgeDelivery") {
-      for (const violation of ["DiagnosticNoWakeCrashRecovery", "DiagnosticNoReconnectRecovery",
-        "DiagnosticNoArchiveHold", "DiagnosticNoForeignBlock"]) {
+      for (const violation of [
+        "DiagnosticNoWakeCrashRecovery",
+        "DiagnosticNoQuietBeforeTaskDrain",
+        "DiagnosticNoReconnectRecovery",
+        "DiagnosticNoLeaseExpireRecovery",
+        "DiagnosticNoArchiveHold",
+      ]) {
         checks.push({ module, revision: finalRevision, invariants: [violation], violation, coverage: true });
       }
     }

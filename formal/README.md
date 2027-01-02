@@ -1,6 +1,6 @@
 # Model checking the GPTQueue session lifecycle
 
-CI checks 39 safety properties across eight bounded models, including the
+CI checks 40 safety properties across eight bounded models, including the
 [close and adoption race](#close-and-adoption) first reproduced on `bdaec76` and
 `BridgeDelivery.tla` for supervised consenting-party bridge delivery.
 

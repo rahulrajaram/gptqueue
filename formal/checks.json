@@ -86,10 +86,13 @@
   },
   "BridgeDelivery": {
     "ephemeral": {
-      "clean": ["ArchivedNeverWoken", "OnlyConsentingPeerClaimed", "BoundedWakeState"],
       "violations": {
         "SurvivesProcessRestart": ["LocalCrash"],
-        "NoStrandedAfterWakeCrash": ["EnqueuePeer", "ReconcileWake", "LocalCrash", "LocalRestart", "CheckStranded"]
+        "NoStrandedAfterWakeCrash": ["EnqueuePeerTask", "ObserveLocal", "SendWake", "LocalCrash", "LocalRestart", "CheckStranded"],
+        "ArchivedNeverWoken": ["EnqueuePeerTask", "ObserveLocal", "ArchiveLocal", "SendWake"],
+        "OnlyConsentingPeerClaimed": ["EnqueueQuietBeforeForeignTask", "Claim"],
+        "NoOwnedClaimLeak": ["EnqueuePeerTask", "Claim", "RemoteDisconnect"],
+        "IdentityMismatchFailsClosed": ["RemoteIdentityMismatch"]
       }
     }
   }

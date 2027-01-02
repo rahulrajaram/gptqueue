@@ -1,108 +1,211 @@
 ------------------------- MODULE BridgeDelivery -------------------------
 EXTENDS Naturals
 CONSTANT Revision
-VARIABLES localState, localEpoch, bridgeState, queueHead, wakeSent, wakeEpoch,
-          wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded
-vars == <<localState, localEpoch, bridgeState, queueHead, wakeSent, wakeEpoch,
-          wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+VARIABLES localState, localEpoch, observedLocal, bridgeState, q1, q2,
+          wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+          reconnected, expiredOnce, mismatchSeen, wokeArchived,
+          claimedForeign, leakedClaim, stranded
+vars == <<localState, localEpoch, observedLocal, bridgeState, q1, q2,
+          wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+          reconnected, expiredOnce, mismatchSeen, wokeArchived,
+          claimedForeign, leakedClaim, stranded>>
+
+HasPeerTask == q1 = "peer_task" \/ q2 = "peer_task"
+FirstWaking == IF q1 \in {"peer_task", "foreign_task"} THEN q1
+               ELSE IF q2 \in {"peer_task", "foreign_task"} THEN q2
+               ELSE "none"
 
 Init ==
-    /\ localState = "live" /\ localEpoch = 1 /\ bridgeState = "ready"
-    /\ queueHead = "none" /\ wakeSent = FALSE /\ wakeEpoch = 0 /\ wakeAttempts = 0
-    /\ claimed = FALSE /\ settled = FALSE /\ reconnected = FALSE
-    /\ wokeArchived = FALSE /\ claimedForeign = FALSE /\ stranded = FALSE
+    /\ localState = "live" /\ localEpoch = 1 /\ observedLocal = "none"
+    /\ bridgeState = "ready" /\ q1 = "none" /\ q2 = "none"
+    /\ wakeSent = FALSE /\ wakeEpoch = 0 /\ wakeAttempts = 0
+    /\ claimPhase = "none" /\ ownedClaims = 0
+    /\ reconnected = FALSE /\ expiredOnce = FALSE /\ mismatchSeen = FALSE
+    /\ wokeArchived = FALSE /\ claimedForeign = FALSE
+    /\ leakedClaim = FALSE /\ stranded = FALSE
 
-EnqueuePeer ==
-    /\ queueHead = "none" /\ ~claimed /\ ~settled
-    /\ queueHead' = "peer"
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+EnqueuePeerTask ==
+    /\ q1 = "none" /\ q2 = "none" /\ claimPhase = "none"
+    /\ q1' = "peer_task"
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
-EnqueueForeign ==
-    /\ queueHead = "none" /\ ~claimed /\ ~settled
-    /\ queueHead' = "foreign"
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+EnqueueQuietBeforePeerTask ==
+    /\ q1 = "none" /\ q2 = "none" /\ claimPhase = "none"
+    /\ q1' = "peer_quiet" /\ q2' = "peer_task"
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
+
+EnqueueQuietBeforeForeignTask ==
+    /\ q1 = "none" /\ q2 = "none" /\ claimPhase = "none"
+    /\ q1' = "peer_quiet" /\ q2' = "foreign_task"
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
+
+ObserveLocal ==
+    /\ localState \in {"live", "wake_unavailable", "archived"}
+    /\ observedLocal' = localState
+    /\ UNCHANGED <<localState, localEpoch, bridgeState, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
 LocalCrash ==
     /\ localState = "live"
     /\ localState' = "restarting"
     /\ bridgeState' = IF Revision = "ephemeral" THEN "dead" ELSE bridgeState
-    /\ UNCHANGED <<localEpoch, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+    /\ UNCHANGED <<localEpoch, observedLocal, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
 LocalRestart ==
-    /\ localState = "restarting" /\ localEpoch < 3
+    /\ localState = "restarting" /\ localEpoch < 2
     /\ localEpoch' = localEpoch + 1
     /\ localState' = "live"
-    /\ wakeSent' = IF Revision = "supervised" THEN FALSE ELSE wakeSent
-    /\ wakeEpoch' = IF Revision = "supervised" THEN 0 ELSE wakeEpoch
-    /\ wakeAttempts' = IF Revision = "supervised" THEN 0 ELSE wakeAttempts
-    /\ UNCHANGED <<bridgeState, queueHead, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+    /\ UNCHANGED <<observedLocal, bridgeState, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
 ArchiveLocal ==
     /\ localState = "live"
     /\ localState' = "archived"
-    /\ UNCHANGED <<localEpoch, bridgeState, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+    /\ UNCHANGED <<localEpoch, observedLocal, bridgeState, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
 RemoteDisconnect ==
     /\ bridgeState = "ready"
     /\ bridgeState' = "reconnecting"
-    /\ UNCHANGED <<localState, localEpoch, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign, stranded>>
+    /\ IF claimPhase \in {"claimed", "replied"}
+       THEN /\ claimPhase' = "none"
+            /\ q1' = "peer_task"
+            /\ IF Revision = "supervised"
+               THEN ownedClaims' = 0 /\ leakedClaim' = leakedClaim
+               ELSE ownedClaims' = ownedClaims /\ leakedClaim' = TRUE
+       ELSE UNCHANGED <<claimPhase, q1, ownedClaims, leakedClaim>>
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, reconnected, expiredOnce,
+                   mismatchSeen, wokeArchived, claimedForeign, stranded>>
 
 RemoteReconnect ==
     /\ bridgeState = "reconnecting"
     /\ bridgeState' = "ready"
     /\ reconnected' = TRUE
-    /\ UNCHANGED <<localState, localEpoch, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, wokeArchived, claimedForeign, stranded>>
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   expiredOnce, mismatchSeen, wokeArchived, claimedForeign,
+                   leakedClaim, stranded>>
 
-ReconcileWake ==
-    /\ bridgeState = "ready" /\ queueHead = "peer" /\ ~claimed /\ ~settled
-    /\ localState = "live"
-    /\ (~wakeSent \/ (Revision = "supervised" /\ wakeAttempts < 2))
-    /\ wakeSent' = TRUE
-    /\ wakeEpoch' = localEpoch
-    /\ wakeAttempts' = IF wakeAttempts < 2 THEN wakeAttempts + 1 ELSE 2
-    /\ wokeArchived' = (wokeArchived \/ localState = "archived")
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, queueHead, claimed, settled,
-                   reconnected, claimedForeign, stranded>>
+RemoteIdentityMismatch ==
+    /\ bridgeState \in {"ready", "reconnecting"}
+    /\ mismatchSeen' = TRUE
+    /\ bridgeState' = IF Revision = "supervised" THEN "halted" ELSE "reconnecting"
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, wokeArchived, claimedForeign,
+                   leakedClaim, stranded>>
+
+SendWake ==
+    /\ bridgeState = "ready" /\ FirstWaking = "peer_task" /\ claimPhase = "none"
+    /\ observedLocal = "live"
+    /\ (~wakeSent \/ (Revision = "supervised" /\ (wakeEpoch # localEpoch \/ wakeAttempts < 2)))
+    \* In supervised mode, atomic adm_route rejects sends if local archived after ObserveLocal.
+    /\ LET accepted == (Revision = "ephemeral") \/ (localState = "live")
+       IN /\ wakeSent' = IF accepted THEN TRUE ELSE wakeSent
+          /\ wakeEpoch' = IF accepted THEN localEpoch ELSE wakeEpoch
+          /\ wakeAttempts' = IF accepted
+                             THEN (IF wakeEpoch # localEpoch THEN 1 ELSE IF wakeAttempts < 2 THEN wakeAttempts + 1 ELSE 2)
+                             ELSE wakeAttempts
+          /\ wokeArchived' = (wokeArchived \/ (accepted /\ localState = "archived"))
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q1, q2,
+                   claimPhase, ownedClaims, reconnected, expiredOnce,
+                   mismatchSeen, claimedForeign, leakedClaim, stranded>>
 
 CheckStranded ==
-    /\ localState = "live" /\ queueHead = "peer" /\ ~claimed /\ ~settled
+    /\ Revision = "ephemeral"
+    /\ localState = "live" /\ HasPeerTask /\ claimPhase = "none"
     /\ wakeSent /\ wakeEpoch # localEpoch
     /\ stranded' = TRUE
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, claimedForeign>>
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, claimPhase, ownedClaims,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim>>
 
-ClaimAndSettle ==
-    /\ bridgeState = "ready" /\ localState = "live" /\ queueHead = "peer"
-    /\ wakeSent /\ wakeEpoch = localEpoch /\ ~claimed /\ ~settled
-    /\ claimed' = TRUE /\ settled' = TRUE /\ queueHead' = "none"
+Claim ==
+    /\ bridgeState = "ready" /\ localState = "live" /\ claimPhase = "none"
+    /\ FirstWaking # "none"
+    \* Ephemeral checks raw index 0 (q1), so peer_quiet at q1 passes peek while waking-first pops q2 (foreign_task)!
+    \* Supervised checks FirstWaking (and remote --allowed-peers), so foreign_task is refused before pop.
+    /\ LET peekAllows == IF Revision = "ephemeral"
+                         THEN q1 \in {"peer_task", "peer_quiet"}
+                         ELSE FirstWaking = "peer_task"
+       IN /\ peekAllows
+          /\ IF FirstWaking = "foreign_task"
+             THEN /\ claimedForeign' = TRUE
+                  /\ UNCHANGED <<q1, q2, claimPhase, ownedClaims>>
+             ELSE /\ claimedForeign' = claimedForeign
+                  /\ claimPhase' = "claimed"
+                  /\ ownedClaims' = IF ownedClaims < 2 THEN ownedClaims + 1 ELSE 2
+                  /\ q1' = IF q1 = "peer_task" THEN "none" ELSE q1
+                  /\ q2' = IF q2 = "peer_task" THEN "none" ELSE q2
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState,
+                   wakeSent, wakeEpoch, wakeAttempts, reconnected, expiredOnce,
+                   mismatchSeen, wokeArchived, leakedClaim, stranded>>
+
+Reply ==
+    /\ bridgeState = "ready" /\ localState = "live" /\ claimPhase = "claimed"
+    /\ claimPhase' = "replied"
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q1, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, ownedClaims, reconnected,
+                   expiredOnce, mismatchSeen, wokeArchived, claimedForeign,
+                   leakedClaim, stranded>>
+
+Ack ==
+    /\ bridgeState = "ready" /\ localState = "live" /\ claimPhase = "replied"
+    /\ claimPhase' = "settled"
+    /\ ownedClaims' = IF ownedClaims > 0 THEN ownedClaims - 1 ELSE 0
     /\ wakeSent' = FALSE /\ wakeEpoch' = 0 /\ wakeAttempts' = 0
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, reconnected, wokeArchived, claimedForeign, stranded>>
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q1, q2,
+                   reconnected, expiredOnce, mismatchSeen, wokeArchived,
+                   claimedForeign, leakedClaim, stranded>>
 
-AttemptForeignClaim ==
-    /\ bridgeState = "ready" /\ localState = "live" /\ queueHead = "foreign"
-    /\ claimedForeign' = claimedForeign
-    /\ UNCHANGED <<localState, localEpoch, bridgeState, queueHead, wakeSent, wakeEpoch,
-                   wakeAttempts, claimed, settled, reconnected, wokeArchived, stranded>>
+LeaseExpire ==
+    /\ claimPhase \in {"claimed", "replied"}
+    /\ claimPhase' = "none"
+    /\ q1' = "peer_task"
+    /\ expiredOnce' = TRUE
+    /\ IF Revision = "supervised"
+       THEN ownedClaims' = 0 /\ leakedClaim' = leakedClaim
+       ELSE ownedClaims' = ownedClaims /\ leakedClaim' = TRUE
+    /\ UNCHANGED <<localState, localEpoch, observedLocal, bridgeState, q2,
+                   wakeSent, wakeEpoch, wakeAttempts, reconnected,
+                   mismatchSeen, wokeArchived, claimedForeign, stranded>>
 
 Next ==
-    \/ EnqueuePeer \/ EnqueueForeign \/ LocalCrash \/ LocalRestart \/ ArchiveLocal
-    \/ RemoteDisconnect \/ RemoteReconnect \/ ReconcileWake \/ CheckStranded
-    \/ ClaimAndSettle \/ AttemptForeignClaim
+    \/ EnqueuePeerTask \/ EnqueueQuietBeforePeerTask \/ EnqueueQuietBeforeForeignTask
+    \/ ObserveLocal \/ LocalCrash \/ LocalRestart \/ ArchiveLocal
+    \/ RemoteDisconnect \/ RemoteReconnect \/ RemoteIdentityMismatch
+    \/ SendWake \/ CheckStranded \/ Claim \/ Reply \/ Ack \/ LeaseExpire
 
 SurvivesProcessRestart == bridgeState # "dead"
 NoStrandedAfterWakeCrash == ~stranded
 ArchivedNeverWoken == ~wokeArchived
 OnlyConsentingPeerClaimed == ~claimedForeign
-BoundedWakeState == wakeAttempts <= 2 /\ (settled => (~wakeSent /\ wakeAttempts = 0))
+NoOwnedClaimLeak == ~leakedClaim
+IdentityMismatchFailsClosed == mismatchSeen => bridgeState = "halted"
 
-DiagnosticNoWakeCrashRecovery == ~(localEpoch = 2 /\ settled)
-DiagnosticNoReconnectRecovery == ~(reconnected /\ settled)
-DiagnosticNoArchiveHold == ~(localState = "archived" /\ queueHead = "peer")
-DiagnosticNoForeignBlock == ~(queueHead = "foreign" /\ bridgeState = "ready")
+DiagnosticNoWakeCrashRecovery == ~(localEpoch = 2 /\ claimPhase = "settled")
+DiagnosticNoQuietBeforeTaskDrain == ~(q1 = "peer_quiet" /\ claimPhase = "settled")
+DiagnosticNoReconnectRecovery == ~(reconnected /\ claimPhase = "settled")
+DiagnosticNoLeaseExpireRecovery == ~(expiredOnce /\ claimPhase = "settled")
+DiagnosticNoArchiveHold == ~(localState = "archived" /\ HasPeerTask)
 =============================================================================

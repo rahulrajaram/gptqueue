@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -12,6 +12,7 @@ import { sendMessage } from "../src/mcp-server/tools/send-message.js";
 import {
   BridgeConfigSchema,
   authorizeSocketRequest,
+  bridgeStateSemanticallyChanged,
   evaluateReconcile,
   initialBridgeState,
   parsePersistedState,
@@ -73,6 +74,7 @@ const makeSnapshot = (overrides: Partial<RemoteInboxSnapshot> = {}): RemoteInbox
     head_sender: "remote-peer-a",
     head_id: randomUUID(),
     head_type: "task",
+    unrelated_count: 0,
     active_claims: 0,
     dlq_depth: 0,
     ...overrides,
@@ -159,6 +161,7 @@ describe("bridge-state pure state machine and threat-model policy", () => {
         generation: snap.generation!,
         local_session_id: "sess-1",
         attempts: 1,
+        generation_attempts: 1,
         last_wake_at_ms: 1000,
         last_message_id: "msg-1",
       },
@@ -188,7 +191,7 @@ describe("bridge-state pure state machine and threat-model policy", () => {
     expect(r1.action.kind).toBe("send_wake");
     state = recordWakeAccepted(
       r1.state,
-      { generation: snap.generation!, local_session_id: "sess-1", attempts: 1, last_wake_at_ms: 1000, last_message_id: "m1" },
+      { generation: snap.generation!, local_session_id: "sess-1", attempts: 1, generation_attempts: 1, last_wake_at_ms: 1000, last_message_id: "m1" },
       1000,
     );
 
@@ -197,7 +200,7 @@ describe("bridge-state pure state machine and threat-model policy", () => {
     if (r2.action.kind === "send_wake") expect(r2.action.attempt).toBe(2);
     state = recordWakeAccepted(
       r2.state,
-      { generation: snap.generation!, local_session_id: "sess-1", attempts: 2, last_wake_at_ms: 7000, last_message_id: "m2" },
+      { generation: snap.generation!, local_session_id: "sess-1", attempts: 2, generation_attempts: 2, last_wake_at_ms: 7000, last_message_id: "m2" },
       7000,
     );
 
@@ -279,7 +282,10 @@ describe("bridge-state pure state machine and threat-model policy", () => {
 
     // Persisted state round-trip respects bounds.
     const reloaded = parsePersistedState(JSON.parse(JSON.stringify(state)), 1, 2000);
-    expect(Object.keys(reloaded.owned_claims).length).toBeLessThanOrEqual(1);
+    expect(reloaded.corrupt).toBe(false);
+    expect(Object.keys(reloaded.state.owned_claims).length).toBeLessThanOrEqual(1);
+    expect(bridgeStateSemanticallyChanged(state, { ...state, updated_at_ms: state.updated_at_ms + 5000 })).toBe(false);
+    expect(bridgeStateSemanticallyChanged(state, { ...state, blocked_reason: "local_archived" })).toBe(true);
 
     const unit = renderSystemdUnit(config, "/usr/bin/node", "/opt/gptqueue/bin/gptqueue", "/etc/bridge.json");
     expect(unit).toContain("UMask=0077");
@@ -344,7 +350,7 @@ exec "$@"
     const peerClient = new RedisClient(null, redisUrl);
     const strangerClient = new RedisClient(null, redisUrl);
     const logs: string[] = [];
-    const supervisor = new BridgeSupervisor(config, (line) => logs.push(line));
+    const supervisor = new BridgeSupervisor(config, { log: (line) => logs.push(line) });
     const socketPath = join(stateDir, "control");
 
     const runBridgeClient = async (caller: string, payload: object) => {
@@ -439,11 +445,16 @@ exec "$@"
       expect(badSend.body).toMatchObject({ status: "error", error: { code: "pair_only" } });
       expect(await strangerClient.getQueueDepth()).toBe(0);
 
-      // 5. Quiet traffic preservation: status update from peer does NOT wake local agent.
+      // 5. Quiet traffic preservation & zero idle disk-write amplification.
       const wakesBeforeQuiet = await localClient2.getQueueDepth();
       await sendMessage(peerClient, { type: "status", to: roleMailbox, content: "quiet-progress" });
-      await new Promise((r) => setTimeout(r, 1500));
+      await supervisor.reconcile();
+      const statePath = join(stateDir, "state.json");
+      const mtimeBeforeIdle = statSync(statePath).mtimeMs;
+      await new Promise((r) => setTimeout(r, 1200));
       expect(await localClient2.getQueueDepth()).toBe(wakesBeforeQuiet);
+      // Repeated idle reconcile ticks without semantic state transitions must not rewrite state.json.
+      expect(statSync(statePath).mtimeMs).toBe(mtimeBeforeIdle);
 
       // 6. Remote bridge process disconnect & automatic reconnect!
       const childPid = Number(readFileSync(pidFile, "utf8").trim());
