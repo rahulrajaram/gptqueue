@@ -1,3 +1,4 @@
+import { archiveStatus } from "../core/wake-route.js";
 import { resolve } from "node:path";
 import type { ActivationRequest, ActivationOutcome, RuntimeAdapter, RuntimeBinding } from "./runtime.js";
 import { CodexSocketClient } from "./codex-socket.js";
@@ -18,6 +19,7 @@ export interface CodexRpcClient {
 }
 
 export interface CodexRuntimeOptions {
+  readonly publishArchive?: (archived: boolean) => Promise<void>;
   readonly client?: CodexRpcClient;
   readonly timeoutMs?: number;
   /** Read the current registered name after continuity may have adopted a mailbox. */
@@ -165,6 +167,7 @@ export const createCodexRuntime = async (
   let raw: Record_;
   try { raw = await readMetadata(signal); } catch (error) { await client.close(); throw error; }
   if (!sameThread(raw)) { await client.close(); throw new Error("Codex thread identity does not match binding"); }
+  if (archiveStatus(raw)) { await client.close(); throw new Error("Codex thread is archived"); }
   const expectedAgent = options.expectedAgent;
   const registeredAgent = typeof expectedAgent === "function" ? expectedAgent : () => expectedAgent;
   const ownsMailbox = async (abortSignal: AbortSignal): Promise<boolean> => {
@@ -200,6 +203,34 @@ export const createCodexRuntime = async (
   const markStale = (): void => { if (!stale) { stale = true; emit(staleListeners); } };
   // v2 ServerNotification.json: turn/completed {threadId, turn}, thread/status/changed {threadId, status},
   // thread/closed {threadId}. Notifications for other threads are ignored.
+  // Preserve notification order even when the registry read is slow.
+  let publishing = Promise.resolve();
+  const publish = (value: boolean) => {
+    const next = publishing.then(() => options.publishArchive?.(value));
+    publishing = next.catch(() => undefined);
+    return next;
+  };
+  let archived = false;
+  let generation = 0;
+  let observing = false;
+  const observe = async (abortSignal: AbortSignal) => {
+    const before = generation;
+    const thread = await readMetadata(abortSignal);
+    if (!sameThread(thread) || before !== generation || stale) return;
+    const status = archiveStatus(thread);
+    if (status === undefined) return;
+    if (!status && expectedAgent !== undefined && !await ownsMailbox(abortSignal)) return;
+    if (before !== generation || stale) return;
+    archived = status;
+    await publish(status);
+  };
+  const reconcile = () => {
+    if (observing || stale) return;
+    observing = true;
+    void observe(AbortSignal.timeout(5000)).catch(() => undefined).finally(() => { observing = false; });
+  };
+  const timer = options.publishArchive ? setInterval(reconcile, 30_000) : undefined;
+  timer?.unref();
   const unsubscribe = client.onNotification?.((notification) => {
     if (notification.params.threadId !== binding.runtime_id) return;
     switch (notification.method) {
@@ -209,6 +240,15 @@ export const createCodexRuntime = async (
         if (type === "idle") emit(idleListeners);
         return;
       }
+      case "thread/archived":
+        generation++;
+        archived = true;
+        void publish(true).catch(() => undefined);
+        return;
+      case "thread/unarchived":
+        generation++;
+        reconcile();
+        return;
       case "thread/closed": markStale(); return;
       default: return;
     }
@@ -216,7 +256,7 @@ export const createCodexRuntime = async (
 
   /** Attach this connection to an already loaded thread so turn notifications reach it. */
   const subscribe = async (abortSignal: AbortSignal): Promise<void> => {
-    if (!idleListeners.size || !client.onNotification) return;
+    if (archived || stale || !idleListeners.size || !client.onNotification) return;
     const generation = client.connectionGeneration ?? 0;
     if (subscribedOn === generation) return;
     subscribedOn = generation;
@@ -231,9 +271,14 @@ export const createCodexRuntime = async (
   return {
     binding,
     async activate(request: ActivationRequest, abortSignal: AbortSignal): Promise<ActivationOutcome> {
-      if (stale) return { status: "unavailable" };
+      if (stale || archived) return { status: "unavailable" };
       const current = await readMetadata(abortSignal);
       if (!sameThread(current)) throw new Error("Codex thread identity does not match binding");
+      if (archiveStatus(current)) {
+        archived = true;
+        await publish(true);
+        return { status: "unavailable" };
+      }
       const statusType = threadStatusType(current);
       hostState = statusType ?? "unknown";
       if (statusType !== "systemError") errorEpisode = undefined;
@@ -255,7 +300,7 @@ export const createCodexRuntime = async (
       // The native thread can reconnect to a different claim inbox after startup.
       // Reconcile history above, but require current ownership before submitting new work.
       if (expectedAgent !== undefined && !await ownsMailbox(abortSignal).catch(() => false)) return { status: "unavailable" };
-      if (stale || abortSignal.aborted) return { status: "unavailable" };
+      if (stale || archived || abortSignal.aborted) return { status: "unavailable" };
       if (seen.has(request.operation_id)) return { status: "ambiguous" };
       // systemError means the last turn failed (e.g. "model at capacity"), and only a
       // new turn clears it, so deferring until it clears would never wake the thread.
@@ -287,8 +332,8 @@ export const createCodexRuntime = async (
       }
     },
     describe: () => Object.freeze({
-      host_state: hostState,
-      attached: hostState === "idle" || hostState === "active",
+      host_state: archived ? "archived" : hostState,
+      attached: !archived && (hostState === "idle" || hostState === "active"),
       stale,
     }),
     onIdle(listener: () => void): () => void {
@@ -300,6 +345,6 @@ export const createCodexRuntime = async (
       if (stale) queueMicrotask(listener);
       return () => { staleListeners.delete(listener); };
     },
-    close: async () => { unsubscribe?.(); idleListeners.clear(); staleListeners.clear(); await client.close(); },
+    close: async () => { generation++; clearInterval(timer); unsubscribe?.(); idleListeners.clear(); staleListeners.clear(); await client.close(); },
   };
 };

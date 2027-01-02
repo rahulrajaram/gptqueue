@@ -11,6 +11,7 @@ import { CodexSocketClient } from "../src/registered-shell/codex-socket.js";
 import { runCodexStop } from "../src/registered-shell/codex-stop-gate.js";
 import { createPiRuntime, type PiRuntimeHost } from "../src/registered-shell/pi-runtime.js";
 import type { RuntimeAdapter, RuntimeBinding } from "../src/registered-shell/runtime.js";
+import { activationOperationId } from "../src/registered-shell/runtime.js";
 
 const url = testRedisUrl();
 const redis = new Redis(url);
@@ -480,6 +481,8 @@ describe("inbox dispatcher", () => {
     await eventually(async () => requests.length === 1);
     const activation = JSON.parse((await redis.get(`gptq:activation:${agent}`))!);
     expect(activation.message_ids).toEqual([work.id]);
+    expect(requests[0]).not.toBe(activationOperationId(agent, adapter.binding, [work.id], 1));
+    expect(activation.delivery_keys).toHaveLength(1);
     expect(await redis.llen(SESSION_KEYS.queue(agent))).toBe(2);
   });
 

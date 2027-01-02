@@ -78,7 +78,7 @@ export const createRuntimeController = (
   let continuity: ContinuityState | null = null;
   let operation: Promise<unknown> = Promise.resolve();
   const status = (): Record<string, unknown> => {
-    const running = !!dispatcher && !closed;
+    const running = !!dispatcher && !closed && host?.describe?.().host_state !== "archived";
     return {
       status: "ok", agent: client.agentName, activation_ready: running,
       wake_capable: running,

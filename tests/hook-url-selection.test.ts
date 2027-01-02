@@ -97,7 +97,8 @@ const invokeAgy = async (runtimeDir: string, redisUrl?: string) => {
   })).toBe(true);
   evalMock
     .mockResolvedValueOnce(1)
-    .mockResolvedValueOnce([0, 0, "", [], [], []])
+    // Empty AGY snapshot, including eligibility, newest message and expired claims.
+    .mockResolvedValueOnce([0, 0, "", [], [], [], 0, "", []])
     .mockResolvedValueOnce(1);
   const invoke = (event: "pre-invocation" | "stop") =>
     runAgyHook([event], JSON.stringify({ conversationId }), runtimeDir, env, { alive: () => true, deadlineMs: 1000 });

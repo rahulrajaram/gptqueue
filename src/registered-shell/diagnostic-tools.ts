@@ -43,6 +43,7 @@ export const registerDiagnosticTools = (server: McpServer, client: RedisClient, 
     agentDetailsSchema.shape, READ_ONLY, params => safe(async () => {
       const agent = params.agent ?? client.requireRegistered();
       const observed = await diagnostics.details(agent);
+      if (observed.readiness === "archived") return observed;
       if (agent === client.requireRegistered()) {
         const local = runtime.status();
         return { ...observed, activation_ready: local.activation_ready === true,

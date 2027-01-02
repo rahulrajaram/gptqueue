@@ -79,6 +79,10 @@ end
 -- KEYS[6] (COR-F2): the recipient's forwarding tombstone; see bounded-push.lua.
 local forwarded = redis.call('GET', KEYS[6])
 if forwarded then return {-1, forwarded} end
+if envelope.type == 'task' then
+  local blocked = adm_route(envelope.to, (#KEYS == 9 and ARGV[20] or ARGV[18]))
+  if blocked then return {-6,blocked} end
+end
 local current = redis.call('LLEN', KEYS[1])
 local refusal = adm_refusal(KEYS[1], current, tonumber(ARGV[2]), ARGV[6] == 'task' or (ARGV[5] == '1' and adm_owner(KEYS[5]) == ARGV[9]), ARGV[8], ARGV[12])
 if refusal then return {0, ARGV[3], refusal} end

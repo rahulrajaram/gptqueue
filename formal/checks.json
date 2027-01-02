@@ -67,5 +67,33 @@
         "RecoveryAfterLaterRefusal": ["Retire", "Reply", "Drain"]
       }
     }
+  },
+  "ForkDelivery": {
+    "sessionOnly": {
+      "clean": ["ReplyToSender", "ChildWakeRequiresRoute"],
+      "violations": {
+        "DeclarationRequired": ["Send"],
+        "SenderMatches": ["Select", "Send"],
+        "IndependentChildReturn": ["Select", "Send", "Respond", "Wake", "AckReply"]
+      }
+    }
+  },
+  "ArchiveRouting": {
+    "presence": {
+      "clean": ["NoDuplicate", "NoRejectionResidue", "ReceiptPreserved"],
+      "violations": { "ExactCurrentOwner": ["Observe", "Send"] }
+    }
+  },
+  "BridgeDelivery": {
+    "ephemeral": {
+      "violations": {
+        "SurvivesProcessRestart": ["LocalCrash"],
+        "NoStrandedAfterWakeCrash": ["EnqueuePeerTask", "ObserveLocal", "SendWake", "LocalCrash", "LocalRestart", "CheckStranded"],
+        "ArchivedNeverWoken": ["EnqueuePeerTask", "ObserveLocal", "ArchiveLocal", "SendWake"],
+        "OnlyConsentingPeerClaimed": ["EnqueueQuietBeforeForeignTask", "Claim"],
+        "NoOwnedClaimLeak": ["EnqueuePeerTask", "Claim", "RemoteDisconnect"],
+        "IdentityMismatchFailsClosed": ["RemoteIdentityMismatch"]
+      }
+    }
   }
 }

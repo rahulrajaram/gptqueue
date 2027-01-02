@@ -67,7 +67,17 @@ describe("ID-1/ID-5 same-directory sessions", () => {
     // name comes from shellIdentity, so register those exact names instead.
     const cwd = mkdtempSync(join(tmpdir(), "gptq-e2e-id-codex-"));
     const ids = [shellIdentity("codex", cwd), shellIdentity("codex", cwd)];
-    for (const id of ids) { const c = client(); await c.register("both", id.name, "codex shell", id); open.push(() => c.closeCurrentSession()); }
+    for (const id of ids) {
+      const c = client();
+      await c.register("both", id.name, "codex shell", id);
+      open.push(() => c.closeCurrentSession());
+      // Each automatic recipient needs its own live runtime binding.
+      const key = SESSION_KEYS.runtimeBinding(id.name);
+      await c.adapterConnection.set(key, JSON.stringify({
+        client: "codex", runtime_id: randomUUID(), epoch: randomUUID(), working_directory: id.working_directory,
+      }), "EX", 60);
+      open.push(async () => { await c.adapterConnection.del(key); });
+    }
     await expectIsolatedMailboxes([ids[0]!.name, ids[1]!.name]);
   });
 

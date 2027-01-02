@@ -7,7 +7,7 @@ export const listAgentsSchema = z.object(discoveryPagingShape).strict();
 
 export const LIST_AGENTS_DESCRIPTION =
   "[safety: readonly] List agents with readable labels, exact messaging names, public UUIDs, working directories, clients, registration times, process IDs, and presence, in name order. " +
-  "Bounded: returns at most `limit` agents (default 50, max 500); filter with name_prefix and online_only, and page with the returned next_cursor. Send messages to the full name; labels are for display.";
+  "Bounded: returns at most `limit` agents (default 50, max 500); filter with name_prefix and online_only, and page with the returned next_cursor. Use the exact name. Never choose by directory alone. Online is presence only. Check routing and verify a bound_unverified runtime before relying on wakes.";
 
 /**
  * The first text item stays the JSON array of agents (legacy shape). When

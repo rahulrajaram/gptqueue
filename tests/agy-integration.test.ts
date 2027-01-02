@@ -14,11 +14,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { AGY_MCP_INSTRUCTIONS } from "../src/agy/mcp.js";
 import { GPTQUEUE_INSTRUCTIONS } from "../src/transports/setup-tools.js";
 import { runAgyAttachCli } from "../src/agy/attach.js";
+import { matchesCliPin, reserveCliReminder, upgradeLeaseClear } from "../src/agy/cli-upgrade.js";
 import { runAgyHook } from "../src/agy/hook.js";
 import { createAgyClientRouter, registerAgyMcpTools } from "../src/agy/mcp.js";
 import { startAgySentinel, type SentinelHandle } from "../src/agy/sentinel.js";
 import {
   acquireAttachLock,
+  probeAgyInbox,
   attachLockPath,
   conversationRecordPath,
   ensureAgyRuntimeDir,
@@ -26,7 +28,7 @@ import {
   noteIdentityDelivery,
   writeConversationRecord,
 } from "../src/agy/state.js";
-import { SESSION_KEYS } from "../src/core/keys.js";
+import { CLAIM_KEYS, SESSION_KEYS } from "../src/core/keys.js";
 import { TurnStateStore } from "../src/core/turn-state.js";
 import { RedisClient } from "../src/mcp-server/redis-client.js";
 import { sendMessage } from "../src/mcp-server/tools/send-message.js";
@@ -186,9 +188,8 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     expect(bodyA.status).toBe("connected");
     expect(bodyB.status).toBe("connected");
     expect(bodyA.mailbox).not.toBe(bodyB.mailbox);
-    const names = [bodyA.mailbox, bodyB.mailbox].sort();
-    expect(names[0]).toBe("agy-demo-workspace");
-    expect(names[1]).toMatch(/^gptqueue-shell-agy-demo-workspace-/u);
+    expect(bodyA.mailbox).toBe(`gptqueue-shell-agy-demo-workspace-${cidA}`);
+    expect(bodyB.mailbox).toBe(`gptqueue-shell-agy-demo-workspace-${cidB}`);
     expect(bodyA.session_id).not.toBe(bodyB.session_id);
 
     // Record permissions 0600 and ZERO CSRF token persisted anywhere on disk
@@ -258,6 +259,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
         "send_message",
         "list_agents",
         "get_queue_status",
+        "get_delivery_status",
         "list_my_claims",
       ]),
     );
@@ -272,6 +274,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       name: "send_message",
       arguments: {
         session_id: regSender.session_id,
+        expected_sender: "agy-peer-sender",
         to: "agy-conv-alpha",
         content: "alpha-only-payload",
         type: "task",
@@ -284,6 +287,7 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       name: "send_message",
       arguments: {
         session_id: regSender.session_id,
+        expected_sender: "agy-peer-sender",
         to: "agy-conv-beta",
         content: "beta-only-payload",
         type: "task",
@@ -357,6 +361,8 @@ describe("AGY end-to-end acceptance & integration suite", () => {
     });
     expect(detailsBadSession.isError).toBe(true);
     expect(JSON.stringify(detailsBadSession.content)).toContain("SESSION_UNAVAILABLE");
+    expect(JSON.stringify(detailsBadSession.content)).toContain("Discard inherited IDs");
+    expect(AGY_MCP_INSTRUCTIONS).toContain("MUST connect to GPTQueue at startup");
 
     // register_agent honors injected router redisUrl (Finding 4)
     const registeredManual = await mcpClient.callTool({
@@ -364,6 +370,17 @@ describe("AGY end-to-end acceptance & integration suite", () => {
       arguments: { name: "agy-manual-role", role: "both", description: "manual test role" },
     });
     expect(registeredManual.isError).toBeFalsy();
+    const register = (name?: string, shared?: boolean) => mcpClient.callTool({ name: "register_agent",
+      arguments: { name, shared, working_directory: "/example/demo", role: "both", description: "test" } });
+    const generated = await Promise.all([register(), register()]);
+    const names = generated.map(r => (r.structuredContent as { name: string }).name);
+    expect(new Set(names).size).toBe(2);
+    for (const name of names) expect(name).toMatch(/^gptqueue-shell-agy-demo-[a-f0-9-]{36}$/);
+    expect((await register(String(names[0]))).isError).toBe(true);
+    expect((await register("agy-manual-role", true)).isError).toBe(true);
+    const race = await Promise.all([register("agy-test-exclusive"), register("agy-test-exclusive")]);
+    expect(race.filter(r => !r.isError)).toHaveLength(1);
+    expect(race.find(r => r.isError)?.structuredContent).toMatchObject({ error: { code: "AGENT_NAME_HELD" } });
 
     // T1.4: list_agents and get_queue_status never leak session_id
     const agentsRes = await mcpClient.callTool({ name: "list_agents", arguments: { name_prefix: "agy-conv-" } });
@@ -802,6 +819,41 @@ it("holds a registration without idle wake credentials only for a pinned owner",
     expect(record?.ls_pid).toBe(process.pid);
     expect(record?.ls_address).toBe("");
     expect((await start()).stdout).toContain(record!.session_id);
+    const redis = new Redis(REDIS_URL);
+    const pinFile = join(dir, "pins.json");
+    try {
+      const owner = record!;
+      expect(await upgradeLeaseClear(redis, owner)).toBe(true);
+      expect(await upgradeLeaseClear(redis, { ...owner, sentinel_pid: -1 })).toBe(false);
+      await redis.zadd(CLAIM_KEYS.index(owner.mailbox), Date.now(), "held");
+      expect(await upgradeLeaseClear(redis, owner)).toBe(false);
+      await redis.zrem(CLAIM_KEYS.index(owner.mailbox), "held");
+      writeFileSync(pinFile, JSON.stringify({ [cid]: { pane: "%1", tty: "/dev/pts/1",
+        pid: process.pid, start: owner.ls_start, mailbox: "wrong" } }), { mode: 0o600 });
+      expect(matchesCliPin(owner, pinFile)).toBe(false);
+      const attempt = await runAgyAttachCli([], ATTACH_BIN, { ...env, GPTQ_AGY_UPGRADE_PINS: pinFile,
+        ANTIGRAVITY_CONVERSATION_ID: cid, ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:1",
+        ANTIGRAVITY_CSRF_TOKEN: "fixture" }, dir);
+      expect(attempt.stderr).toContain("UPGRADE_REFUSED");
+      expect(readConversationRecord(dir, cid)?.session_id).toBe(owner.session_id);
+      expect(reserveCliReminder(dir, owner, "unsafe;file", dir)).toBeNull();
+      const reminder = reserveCliReminder(dir, owner, pinFile, dir);
+      expect(reminder).toContain("GPTQ_AGY_UPGRADE_PINS=" + pinFile);
+      expect(reminder).not.toContain(owner.session_id);
+      expect(reserveCliReminder(dir, owner, pinFile, dir)).toBeNull();
+      const { lsAddress } = await startMockLs();
+      const payload = { config: {
+        runtimeDir: dir, conversationId: cid, lsAddress, lsPid: owner.ls_pid, lsStart: owner.ls_start,
+        projectId: "", cwd: dir, requestedMailbox: owner.mailbox, requestedOrigin: "explicit" as const,
+        forceFallback: false, shared: false, redisUrl: REDIS_URL, watchOwner: owner,
+      }, csrfToken: "fixture" };
+      await expect(startAgySentinel({ ...payload, config: { ...payload.config,
+        watchOwner: { ...owner, mailbox: "wrong" } } })).rejects.toThrow("Registration changed");
+      const helper = await startAgySentinel(payload);
+      try { expect(helper.sessionId).toBe(owner.session_id); } finally { await helper.stop(); }
+      expect(readConversationRecord(dir, cid)?.sentinel_pid).toBe(owner.sentinel_pid);
+      expect(await upgradeLeaseClear(redis, owner)).toBe(true);
+    } finally { redis.disconnect(); }
   } finally {
     const record = readConversationRecord(dir, cid);
     if (record) {
@@ -895,7 +947,7 @@ it("retires a stale attachment receipt when the conversation record is replaced"
 
 it.runIf(process.platform === "linux")("registers a shared daemon hook and retires inactive conversations independently", async () => {
   const dir = mkdtempSync(join(tmpdir(), "gptq-server-"));
-  // Match Chasm's argv exactly, with no PID override or model involved.
+  // Match the shared server argv, with no PID override or model involved.
   writeFileSync(join(dir, "remote-control"), `
     const { execFileSync } = require("node:child_process");
     process.on("message", ({ event, id, watch }) => {
@@ -952,3 +1004,157 @@ it.runIf(process.platform === "linux")("registers a shared daemon hook and retir
     rmSync(dir, { recursive: true, force: true });
   }
 }, 25000);
+
+it("filters quiet AGY backlog, validates reply ownership and deduplicates tasks without stream entries", async () => {
+  const redis = new Redis(REDIS_URL);
+  const mailbox = "agy-wake-test-" + process.pid;
+  const key = SESSION_KEYS.queue(mailbox);
+  const owner = SESSION_KEYS.outstanding(mailbox, "req");
+  const post = (type: string, id: string) => redis.rpush(key, JSON.stringify({
+    type, id, from: "sender", to: mailbox, payload: { content: "test", in_reply_to: "req" },
+  }));
+  const probe = async () => {
+    const result = await probeAgyInbox(redis, mailbox, null);
+    if (!result.ok) throw new Error(result.message);
+    return result.snapshot;
+  };
+  try {
+    await redis.set(owner, "other");
+    for (const type of ["status", "ping", "result", "error"]) await post(type, type);
+    await redis.rpush(key, "bad json");
+    expect(await probe()).toMatchObject({ unclaimed: 5, wake_eligible: 0, previews: [] });
+    await post("task", "first");
+    const first = await probe();
+    expect(first).toMatchObject({ wake_eligible: 1, previews: [{ id: "first" }] });
+    expect(first.latest_event_id).toBeTruthy();
+    await post("status", "quiet");
+    expect((await probe()).latest_event_id).toBe(first.latest_event_id);
+    await post("task", "second");
+    expect((await probe()).latest_event_id).not.toBe(first.latest_event_id);
+    await redis.set(owner, "sender");
+    expect((await probe()).wake_eligible).toBe(4);
+  } finally {
+    await redis.del(key, owner);
+    redis.disconnect();
+  }
+});
+
+it("reserves one Hub reminder for an exact live pin without disclosing or assuming its session", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hub-pin-"));
+  const owner = new RedisClient(null, REDIS_URL);
+  const peer = new RedisClient(null, REDIS_URL);
+  const mailbox = "agy-hub-" + process.pid;
+  try {
+    const { session_id } = await owner.register("both", mailbox);
+    await peer.register("both", "hub-peer-" + process.pid);
+    const { registered_at } = JSON.parse((await owner.adapterConnection.hget(SESSION_KEYS.registry, mailbox))!);
+    const event = (op: string, at = registered_at, root = "hub-id") => runAgyHook([op],
+      JSON.stringify({ conversationId: "hub-id", rootConversationId: root }), join(REPO_ROOT, "bin"),
+      { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir,
+        GPTQ_AGY_HUB_BINDINGS: JSON.stringify({ "hub-id": { mailbox, registered_at: at } }) });
+    await sendMessage(peer, { to: mailbox, content: "quiet", type: "status" });
+    expect((await event("stop")).stdout).toBe('{"decision":"allow"}');
+    await sendMessage(peer, { to: mailbox, content: "never inject this", type: "task" });
+    expect((await event("pre-invocation", "stale")).stdout).toBe("{}");
+    expect((await event("pre-invocation", registered_at, "other")).stdout).toBe("{}");
+    const results = await Promise.all([event("pre-invocation"), event("stop")]);
+    expect(results.filter(r => r.stdout.includes("claim_tasks"))).toHaveLength(1);
+    expect(JSON.stringify(results)).not.toContain(session_id);
+    expect(JSON.stringify(results)).not.toContain("never inject this");
+    expect((await event("session-start")).stdout).toBe("{}");
+    await sendMessage(peer, { to: mailbox, content: "new", type: "task" });
+    expect(JSON.parse((await event("stop")).stdout).decision).toBe("continue");
+    expect(await owner.getQueueDepth()).toBe(3);
+    await owner.closeCurrentSession();
+    await owner.register("both", mailbox);
+    await sendMessage(peer, { to: mailbox, content: "another", type: "task" });
+    expect((await event("pre-invocation")).stdout).toBe("{}");
+  } finally {
+    owner.forceDisconnect();
+    peer.forceDisconnect();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("isolates forked roots with inherited roles and registers a fresh shell on its first invocation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gptq-fork-"));
+  const ids = ["parent-root", "fork-root", "fresh-root"];
+  const env = { GPTQUEUE_WORKER: "0", REDIS_URL, GPTQ_AGY_RUNTIME_DIR: dir, HOME: dir,
+    GPTQ_AGY_LS_PID: String(process.pid), GPTQ_AGENT_NAME: "agy-test-parent" };
+  const hook = (conversationId: string, event = "session-start", rootConversationId = conversationId) =>
+    runAgyHook([event], JSON.stringify({ conversationId, rootConversationId, workspacePaths: [dir] }),
+      join(REPO_ROOT, "bin"), env);
+  const router = createAgyClientRouter(REDIS_URL);
+  const server = new McpServer({ name: "agy-server", version: "1" });
+  const client = new Client({ name: "agy-client", version: "1" });
+  try {
+    registerAgyMcpTools(server, router);
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await server.connect(a);
+    await client.connect(b);
+    await hook("parent-root");
+    const parent = readConversationRecord(dir, "parent-root")!;
+    expect(parent?.mailbox).toBe(env.GPTQ_AGENT_NAME);
+    expect((await hook("fork-root", "session-start", "parent-root")).stdout).not.toContain(parent.session_id);
+    expect(readConversationRecord(dir, "fork-root")).toBeNull();
+    const first = await hook("fork-root");
+    const child = readConversationRecord(dir, "fork-root")!;
+    expect(first.stdout).toContain(child.session_id);
+    expect(first.stdout).not.toContain(parent.session_id);
+    await hook("fresh-root", "pre-invocation");
+    const records = ids.map(id => readConversationRecord(dir, id)!);
+    expect(new Set(records.map(r => r.mailbox)).size).toBe(3);
+    expect(new Set(records.map(r => r.session_id)).size).toBe(3);
+    await hook("fork-root");
+    expect(readConversationRecord(dir, "fork-root")?.session_id).toBe(child.session_id);
+    const send = { to: parent.mailbox, type: "task", content: "probe", idempotency_key: "fork-probe" };
+    const missing = await client.callTool({ name: "send_message", arguments: send });
+    expect(missing.isError).toBe(true);
+    expect(JSON.stringify(missing.content)).toContain("Discard inherited IDs");
+    for (const type of [undefined, "task"]) {
+      const omitted = await client.callTool({ name: "send_message", arguments: { ...send, type, session_id: parent.session_id } });
+      expect(omitted.structuredContent).toMatchObject({ error: { code: "EXPECTED_SENDER_REQUIRED" } });
+    }
+    const inherited = await client.callTool({ name: "send_message",
+      arguments: { ...send, expected_sender: child.mailbox, session_id: parent.session_id } });
+    expect(inherited.structuredContent).toMatchObject({ error: { code: "SENDER_MISMATCH" } });
+    const sent = await client.callTool({ name: "send_message",
+      arguments: { ...send, expected_sender: child.mailbox, session_id: child.session_id } });
+    expect(sent.isError).toBeFalsy();
+    const message_id = (sent.structuredContent as { message_id: string }).message_id;
+    const delivery = async (status: string) => {
+      const result = await client.callTool({ name: "get_delivery_status",
+        arguments: { agent: parent.mailbox, message_id, session_id: child.session_id } });
+      expect(result.structuredContent).toEqual({ agent: parent.mailbox, message_id, status,
+        snapshot: "bounded_non_atomic", evidence_at: expect.any(String) });
+    };
+    await delivery("queued");
+    const claim = (session_id: string) => client.callTool({ name: "claim_tasks", arguments: { session_id } });
+    expect((await claim(child.session_id)).structuredContent).toMatchObject({ claimed: false });
+    const received = (await claim(parent.session_id)).structuredContent as { claim: { claim_id: string; tasks: string[] } };
+    expect(received.claim.tasks.map(t => JSON.parse(t).from)).toEqual([child.mailbox]);
+    await delivery("claimed");
+    const reply = await client.callTool({ name: "send_message", arguments: {
+      session_id: parent.session_id, to: child.mailbox, content: "done", type: "result", in_reply_to: message_id,
+    } });
+    expect(reply.isError).toBeFalsy();
+    const ack = await client.callTool({ name: "acknowledge_tasks",
+      arguments: { session_id: parent.session_id, claim_id: received.claim.claim_id } });
+    expect(ack.isError).toBeFalsy();
+    await delivery("acknowledged");
+    expect((await claim(parent.session_id)).structuredContent).toMatchObject({ claimed: false });
+    expect((await claim(records[2]!.session_id)).structuredContent).toMatchObject({ claimed: false });
+    const answer = (await claim(child.session_id)).structuredContent as { claim: { claim_id: string; tasks: string[] } };
+    expect(answer.claim.tasks.map(t => JSON.parse(t).payload.in_reply_to)).toEqual([message_id]);
+    expect((await client.callTool({ name: "acknowledge_tasks",
+      arguments: { session_id: child.session_id, claim_id: answer.claim.claim_id } })).isError).toBeFalsy();
+  } finally {
+    await client.close();
+    await server.close();
+    await router.shutdownAll();
+    for (const id of ids) {
+      if (readConversationRecord(dir, id)) await runAgyAttachCli(["--detach", "--conversation", id], ATTACH_BIN, env, dir);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);

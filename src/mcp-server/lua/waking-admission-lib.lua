@@ -82,3 +82,47 @@ local function adm_refusal(queue, length, max_size, incoming_waking, mailbox, pr
   if waking >= max_size then return 'waking_full' end
   return nil
 end
+
+-- Only new tasks require a route. The idempotency lookup precedes this
+-- check. Never infer a destination from cwd, label or a successor hint.
+local function adm_route(name, expected)
+  local raw = redis.call('HGET','gptq:registry',name)
+  local snapshot = expected and cjson.decode(expected) or nil
+  if snapshot and snapshot[3] ~= (raw or '') then return 'registration_changed' end
+  if not raw then
+    if snapshot and snapshot[2] ~= '' then return 'registration_changed' end
+    return nil
+  end
+  local ok, reg = pcall(cjson.decode,raw)
+  if not ok or type(reg) ~= 'table' then return 'invalid_registration' end
+  local meta = type(reg.metadata)=='table' and reg.metadata or {}
+  local at = tostring(reg.registered_at)
+  local marker = redis.call('GET','gptq:wake-route:'..name)
+  if marker == 'archived:'..at then return 'archived' end
+  if snapshot and (snapshot[2] ~= (marker or '')) then return 'registration_changed' end
+  if marker == 'agy:'..at then
+    if redis.call('GET','gptq:wake-live:'..name) ~= marker then return 'disconnected' end
+  elseif meta.delivery ~= 'polling' and (meta.client == 'codex' or meta.client == 'agy') then
+    local automatic = meta.delivery == 'automatic' or string.find(name,'^gptqueue%-shell%-codex%-')
+    if type(meta.tool_names)=='table' then
+      for _,tool in ipairs(meta.tool_names) do if tool=='bind_runtime' then automatic=true end end
+    end
+    if not automatic then return nil end
+    local value = redis.call('GET','gptq:runtime-binding:'..name)
+    if not value then return 'unbound' end
+    if snapshot and snapshot[1] ~= value then return 'binding_changed' end
+    local valid,b = pcall(cjson.decode,value)
+    if not valid or type(b)~='table' or b.client~=meta.client or type(b.runtime_id)~='string'
+      or b.runtime_id=='' or type(b.epoch)~='string' or b.epoch=='' or type(b.working_directory)~='string'
+      or b.working_directory~=meta.working_directory or redis.call('PTTL','gptq:runtime-binding:'..name)<=0 then return 'stale' end
+  else return nil end
+  local owners = 'gptq:agent-sessions:'..name
+  local count = redis.call('SCARD', owners)
+  if count > 1 then return 'ambiguous_owner' end
+  if count == 1 then
+    local id = redis.call('SMEMBERS', owners)[1]
+    if redis.call('PTTL','gptq:lease:'..id)<=0 or
+      redis.call('HGET','gptq:session:'..id,'agent_name')~=name then return 'stale_owner' end
+  elseif marker == 'agy:'..at then return 'stale_owner' end
+  if redis.call('EXISTS','gptq:heartbeat:'..name)==0 then return 'offline' end
+end

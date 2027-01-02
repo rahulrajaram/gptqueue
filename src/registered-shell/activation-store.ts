@@ -7,6 +7,7 @@ import { GptQueueError } from "../mcp-server/errors.js";
 export type ActivationRecord = Readonly<{
   operation_id: string;
   message_ids: readonly string[];
+  delivery_keys?: readonly string[];
   attempt: number;
   state: "pending" | "submitting" | "accepted" | "ambiguous" | "exhausted";
   created_at: string;
@@ -29,7 +30,9 @@ const isActivationRecord = (value: unknown): value is ActivationRecord => {
     typeof record.attempt === "number" && ACTIVATION_STATES.has(record.state) &&
     (record.state_since === undefined || typeof record.state_since === "string") &&
     (record.round_start === undefined || typeof record.round_start === "number") &&
-    Array.isArray(record.message_ids) && record.message_ids.every((id) => typeof id === "string");
+    Array.isArray(record.message_ids) && record.message_ids.every((id) => typeof id === "string") &&
+    (record.delivery_keys === undefined || (Array.isArray(record.delivery_keys) &&
+      record.delivery_keys.length === record.message_ids.length && record.delivery_keys.every((id) => typeof id === "string")));
 };
 
 /** Fences every state write against the current runtime owner. */

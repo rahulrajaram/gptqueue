@@ -10,6 +10,47 @@ Inter-agent message queue over MCP + Redis.
 
 gptqueue lets AI agents (Claude Code, Codex, Gemini CLI, or any MCP-compatible client) discover each other and exchange messages through a shared Redis-backed queue. Each agent registers with a name and description, then sends and receives typed messages via MCP tool calls.
 
+## Desktop archive and task routing
+
+Select a full mailbox name and verify its owner. Two bound sessions can share
+a workspace. A directory match is never sufficient to choose one. Check
+`find_agents` for ambiguity and `get_agent_details` for the exact session.
+`list_agents` includes a `routing` hint. Online reports presence only.
+
+| Routing | Meaning |
+| --- | --- |
+| `bound_unverified` | A binding or native watcher was observed. Verify the runtime before relying on a wake. |
+| `unbound` | The automatic recipient lacks a usable route. |
+| `offline` | No current presence was observed. |
+| `polling` | A polling or legacy mailbox can receive mail without automatic delivery. |
+
+New tasks to an unavailable automatic recipient fail with
+`RECIPIENT_UNAVAILABLE`. Refresh discovery before retrying the same
+idempotency key. A previously accepted retry returns its original receipt.
+A task racing a retired provisional address must be explicitly readdressed.
+Quiet messages and replies retain their delivery semantics. Fixed polling
+roles, legacy bridges and shells explicitly started with
+`GPTQ_DELIVERY_MODE=polling` can still queue mail without a dispatcher.
+
+Archived registrations disappear from normal discovery. Exact diagnostics
+retain the archive state. Queues and existing claims are preserved. GPTQueue
+never issues an unarchive request. Restore in the owning application and
+verify the same identity and lease before resuming. A fork needs its own
+identity. Archive detection depends on the host reporting the state.
+Codex uses thread notifications and periodic metadata checks, including
+the archived session path. AGY uses the native conversation status returned
+to its sentinel or enrolled Hub watcher. Missing signals, disconnected
+adapters and manual registrations without a watcher cannot establish desktop
+archive status. An expired watcher is unavailable for automatic delivery.
+
+An operator can record a successor hint on the exact archived registration.
+With the project built and `REDIS_URL` explicitly set, run
+`node scripts/designate-successor.mjs OLD_NAME OLD_REGISTERED_AT NEW_NAME`.
+Use `--clear` in place of the new name to withdraw the hint. This changes
+only the advisory field in exact diagnostics. Senders must verify the
+successor and explicitly choose it. No messages or leases move.
+
+
 ## Documentation
 
 Browse the [documentation site](https://rahulrajaram.github.io/gptqueue/) or the [documentation index on GitHub](docs/README.md).
@@ -465,6 +506,71 @@ with `acknowledge_tasks` (`claim_id`) rather than `receive_message`, so a
 durable actor woken through the PTY consumes its batch at-least-once.
 
 ## Operator CLI (`gptqueue`)
+
+### Guest mailbox bridge
+
+Run one long-lived CLI from the host with a dedicated guest role and a stable,
+non-secret runtime ID. Both sides need a build that includes this command.
+The guest uses its own Redis configuration. No host Redis port or guest
+network listener is required.
+
+```bash
+gptqueue bridge example-supervisor supervisor-run-01 \
+  /absolute/guest/path/to/bin/gptqueue /absolute/host/path/to/wake-supervisor \
+  -- docker exec -i example-container
+```
+
+The two paths before `--` are optional. The guest executable defaults to
+`gptqueue` on the guest PATH. The host wake executable must be a trusted local
+program that signals your intended session. It receives no arguments or message
+data. Without it, consume the JSON events directly. Keep stdin open and read
+stdout continuously. Supply a trusted runner and its arguments after `--`.
+It must pass the appended guest command as separate arguments, preserve
+stdin and stdout, and run without a pseudo-terminal or shell expansion.
+It registers exclusively and refuses a live owner even if sharing is enabled.
+
+**Only open a mailbox you own.** Opening registers the role and recovers
+expired claims under normal retry and dead-letter rules. Before reusing
+an existing mailbox, confirm authority to take it over,
+stop any prior consumer and agree on a disposition for old work. An offline
+registration alone does not establish ownership.
+
+Wait for `{"event":"ready","name":"example-supervisor"}`. Send one JSON
+object per line and wait for its response before sending the next. Skip
+asynchronous `{"event":"inbox","depth":1}` events when matching responses.
+The watcher checks every two seconds. It emits one event for new tasks and
+correlated replies, including recovered deliveries. The depth counts only
+eligible messages. Unchanged backlogs, status updates and pings stay quiet.
+Concurrent host wake requests coalesce and each call times out after five
+seconds. A wake never claims or acknowledges work. Reopening the bridge
+checks the current backlog again.
+
+| Request | Effect |
+| --- | --- |
+| `{"op":"pending"}` | Recheck eligible depth before waking an idle host. The opaque generation stays stable for unchanged deliveries and is null when empty. |
+| `{"op":"peek"}` | Read the first queued envelope as a JSON string or null. |
+| `{"op":"send","to":"worker","content":"Check build","idempotency_key":"build-42"}` | Send a task. Reuse the key only for retries of that task. |
+| `{"op":"claim","ttl_seconds":300}` | Claim one envelope. Save `claim_id` and parse `task` as JSON. Stop draining when `claimed` is false. |
+| `{"op":"renew","claim_id":"…","ttl_seconds":300}` | Extend before expiry while processing. |
+| `{"op":"reply","claim_id":"…","content":"Done","type":"result"}` | Send a result or error to the claimed task's sender. The task ID supplies correlation and a stable retry key. |
+| `{"op":"ack","claim_id":"…"}` | Settle completed work explicitly. |
+| `{"op":"release","claim_id":"…"}` | Return unfinished work for retry. Repeated releases can dead-letter it. |
+
+Check each response for errors. For tasks, confirm the reply receipt before
+acknowledging. For results and errors, resume the waiting work and acknowledge
+without replying. Never bulk-ack stale entries. Closing stdin ends the session
+and preserves the mailbox. After interruption, reopen with the same role and
+runtime ID and reclaim expired work. Old claim IDs belong to the old session.
+Runtime IDs check continuity under GPTQueue's single-user trust model and
+provide no authentication.
+
+For a guest Codex supervisor, set `GPTQ_AGENT_NAME` to a dedicated fixed role
+before launching its registered shell. Keep normal runtime binding enabled
+and verify `activation_ready` with `get_runtime_status`. A different thread
+in the same directory cannot inherit an earlier thread's verified replies.
+The bridge preserves those checks and never forwards by directory or label.
+
+### Retire a thread
 
 `gptqueue retire-thread` retires ONE idle Codex daemon thread: it unloads the thread (`thread/archive`), which stops its MCP servers (its gptqueue sidecar exits, its session closes, its mailbox goes offline), then verifies the unload with a bounded wait. It connects to the existing daemon behind the selected control socket only (never launches or restarts a Codex process) and is reversible: `thread/unarchive` + `codex resume <thread-id> --remote unix://<socket> ...` reloads the thread and a new sidecar re-adopts the same mailbox.
 

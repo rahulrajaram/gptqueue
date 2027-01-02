@@ -24,9 +24,13 @@ jobs:
       - name: Download and verify Java and TLC
         working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL --retry 2 -o tla2tools.jar 'https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
-          # v1.8.0 release asset 936560269, GitHub release API SHA-256.
-          echo '9b36e67cd0e1200c7c9cb7cb33ee3b23ace9df55d15e90a9a939f04a5a771ea1  tla2tools.jar' | sha256sum -c -
+          # The v1.8.0 download URL can be republished. Pin the release asset and its SHA-256.
+          # The API may rate-limit shared runners. Both URLs must pass the same digest.
+          if ! curl -fsSL --retry 2 -H 'Accept: application/octet-stream' -o tla2tools.jar \
+            'https://api.github.com/repos/tlaplus/tlaplus/releases/assets/978605354'; then
+            curl -fsSL --retry 2 -o tla2tools.jar 'https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar'
+          fi
+          echo '31fe0a81bb10c68f42b1a3fbfb9b3134122e866bfe6191869291b4d41a55191c  tla2tools.jar' | sha256sum -c -
           curl -fsSL --retry 2 -o java25.tar.gz 'https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2/OpenJDK25U-jre_x64_linux_hotspot_25.0.5.1_2.tar.gz'
           echo '2edef9e4f81ec5ee426d023336d4cfbd7b4644e99884e7a73a6a867b70b17acf  java25.tar.gz' | sha256sum -c -
           mkdir java25

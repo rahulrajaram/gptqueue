@@ -7,7 +7,10 @@ import { GPTQUEUE_USAGE, retireThreadMain } from "../dist/core/retire-thread.js"
 
 const [command, ...rest] = process.argv.slice(2);
 
-const run = command === "retire-thread" ? retireThreadMain
+const run = command === "bridge" ? async args => (await import("../dist/transports/bridge.js")).bridgeMain(args)
+  : command === "bridge-daemon" ? async args => (await import("../dist/transports/bridge-supervisor.js")).bridgeDaemonMain(args)
+  : command === "bridge-client" ? async args => (await import("../dist/transports/bridge-supervisor.js")).bridgeClientMain(args)
+  : command === "retire-thread" ? retireThreadMain
   : command === "export-atif" ? exportAtifMain
   : command === "inspect-codex-sidecar" ? inspectCodexSidecarMain : null;
 if (run) {

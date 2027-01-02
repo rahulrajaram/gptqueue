@@ -3,6 +3,7 @@
  * Server validation, and mailbox naming rules for Antigravity CLI (`agy`).
  */
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { accessSync, constants, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -246,8 +247,8 @@ export const deriveDefaultAgyName = (
 };
 
 /**
- * Collision-free per-conversation mailbox name when `agy-<repo>` is already held
- * by another live conversation in the same workspace (REQ-06, REQ-18).
+ * Keep canonical conversation UUIDs readable. If normalization would
+ * collapse two IDs, derive the suffix from the entire original ID.
  */
 export const deriveConversationFallbackName = (
   dirArg: string | undefined,
@@ -258,11 +259,9 @@ export const deriveConversationFallbackName = (
   const base = sanitizeBase(basename(topResolver(dir)))
     .replace(/^-+|-+$/gu, "")
     .slice(0, 48) || "root";
-  const convSlug = conversationId
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/gu, "-")
-    .replace(/^-+|-+$/gu, "")
-    .slice(0, 36) || "conv";
+  const convSlug = /^[a-z0-9][a-z0-9-]{0,35}$/u.test(conversationId)
+    ? conversationId
+    : "id-" + createHash("sha256").update(conversationId).digest("hex").slice(0, 40);
   return `gptqueue-shell-agy-${base}-${convSlug}`.slice(0, 128);
 };
 

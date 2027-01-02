@@ -35,7 +35,8 @@ const TOOL_SITES_BASELINE: Record<string, number> = {
   // The agy CLI client and the Claude peer-details adapter register their own
   // tools; recording their real counts keeps the guard exact (a NEW site still
   // trips it).
-  "src/agy/mcp.ts": 20,
+  // AGY also exposes the read-only get_delivery_status lookup.
+  "src/agy/mcp.ts": 21,
   "src/claude/peer-details.ts": 1,
   "src/experimental-wrapper/bridge.ts": 4,
   "src/experimental-wrapper/pi-tools.ts": 2,

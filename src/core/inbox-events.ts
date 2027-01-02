@@ -1,6 +1,6 @@
 import { Redis } from "ioredis";
 import type { QueueMessage } from "./types.js";
-import { SESSION_KEYS } from "./keys.js";
+import { CLAIM_KEYS, SESSION_KEYS } from "./keys.js";
 
 export type InboxEventType = QueueMessage["type"];
 export type InboxTraceStage = "activation_requested" | "activation_deferred" | "turn_started" | "activation_queued" | "activation_failed" | "activation_rearmed" | "task_claimed" | "task_acknowledged" | "message_acknowledged" | "reply_sent" | "outbound_fence_skipped" | "runtime_bound" | "runtime_unbound";
@@ -83,6 +83,20 @@ export class InboxEvents {
     const messages = raw.flatMap((value) => { const message = parseQueueEntry(value); return message === null ? [] : [message]; });
     const owners = await replyOwners(this.redis, agent, messages);
     return Object.freeze(messages.filter((message, index) => wakesRecipient(agent, message, owners[index] ?? null)));
+  }
+
+  /** Preserve first-delivery operation IDs. A recovered lease or explicit DLQ
+   * restore must not match the completed native turn for the prior delivery. */
+  async pendingDeliveries(agent: string): Promise<readonly { id: string; key: string }[]> {
+    const messages = await this.pending(agent);
+    if (!messages.length) return [];
+    const generations = await this.redis.mget(...messages.flatMap(({ id }) => [
+      CLAIM_KEYS.recoverCount(agent, id), CLAIM_KEYS.requeueGeneration(agent, id),
+    ]));
+    return messages.map(({ id }, i) => {
+      const recovery = generations[2 * i], restore = generations[2 * i + 1];
+      return { id, key: recovery || restore ? JSON.stringify([id, recovery, restore]) : id };
+    });
   }
 
   /**

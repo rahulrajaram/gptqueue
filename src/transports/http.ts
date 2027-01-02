@@ -118,7 +118,50 @@ function extractBearerToken(req: {
     : null;
 }
 
+const LOOPBACK_HOST_HEADER_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+const LOOPBACK_ORIGIN_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
+
 const app = createMcpExpressApp();
+
+// Defend loopback MCP endpoints against browser DNS-rebinding and cross-origin
+// simple-POST SSRF (for example text/plain <form> posts from an untrusted tab).
+app.use("/mcp", (req: unknown, res: unknown, next: unknown) => {
+  const reqTyped = req as {
+    method?: string;
+    headers: { host?: string; origin?: string; "content-type"?: string };
+  };
+  const resTyped = res as { status: (s: number) => { json: (b: unknown) => void } };
+  const nextTyped = next as () => void;
+
+  if (isLoopbackHost(host) && reqTyped.headers.host && !LOOPBACK_HOST_HEADER_RE.test(reqTyped.headers.host)) {
+    resTyped.status(403).json({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32002, message: "Forbidden: invalid Host header for loopback server" },
+    });
+    return;
+  }
+  if (reqTyped.headers.origin && !LOOPBACK_ORIGIN_RE.test(reqTyped.headers.origin)) {
+    resTyped.status(403).json({
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32002, message: "Forbidden: cross-origin browser request rejected" },
+    });
+    return;
+  }
+  if (reqTyped.method === "POST") {
+    const ct = (reqTyped.headers["content-type"] ?? "").toLowerCase();
+    if (!ct.includes("application/json")) {
+      resTyped.status(415).json({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32002, message: "Unsupported Media Type: POST /mcp requires application/json" },
+      });
+      return;
+    }
+  }
+  nextTyped();
+});
 
 // Gate every /mcp request behind the token when it is configured. `/health` is
 // intentionally excluded so process managers can still liveness-check the

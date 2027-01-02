@@ -41,8 +41,10 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
     id: randomUUID(), from, to, timestamp: new Date().toISOString(), type,
     payload: { content: `${type} body`, ...(inReplyTo ? { in_reply_to: inReplyTo } : {}) },
   });
+  const registrationValue = (name: string, version: number) =>
+    JSON.stringify({ name, registered_at: new Date(version * 1000).toISOString() });
   /** A live session holding `name`, written the way registration leaves it. */
-  const liveSession = async (name: string, registration = `${name}-v1`): Promise<string> => {
+  const liveSession = async (name: string, registration = registrationValue(name, 1)): Promise<string> => {
     const sid = randomUUID();
     await redis.hset(SESSION_KEYS.session(sid), "agent_name", name);
     await redis.set(SESSION_KEYS.lease(sid), "alive", "EX", 60);
@@ -143,22 +145,22 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
     /** With `runtime`, the replier has proved a runtime identity, so the ledger records it and ID-5 is enforceable. */
     const ledgered = async (runtime = true) => {
       const requesterSid = await liveSession("requester");
-      const replierSid = await liveSession("replier", "replier-v1");
+      const replierSid = await liveSession("replier", registrationValue("replier", 1));
       if (runtime) {
         const key = SESSION_KEYS.runtimeMailbox("pi", randomUUID());
         const value = JSON.stringify({ agent: "replier", working_directory: "/r" });
         await redis.set(key, value);
-        await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key, value, registration: "replier-v1" }));
+        await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key, value, registration: registrationValue("replier", 1) }));
       }
       const task = msg("requester", "replier", "task");
       expect((await store.sendWithOutcome(task, 1, { sessionId: requesterSid })).status).toBe("sent");
-      expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe("replier-v1");
+      expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_registration_value).toBe(registrationValue("replier", 1));
       return { task, replierSid };
     };
 
     it.each(["result", "error"] as const)("refuses a %s from a re-registered replier with RECIPIENT_REGISTRATION_CHANGED, writing nothing", async (type) => {
       const { task } = await ledgered();
-      const takeoverSid = await liveSession("replier", "replier-v2");
+      const takeoverSid = await liveSession("replier", registrationValue("replier", 2));
       const before = await snapshot("requester", task.id);
       expect(before.outstanding).toBe("replier");
       const reply = msg("replier", "requester", type, task.id);
@@ -174,7 +176,7 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
     it.each(["result", "error"] as const)("accepts and logs a %s from a re-registered replier when the task ledgered no runtime (pre-ID-5 behaviour)", async (type) => {
       const { task } = await ledgered(false);
       expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!).to_runtime_mapping_key).toBeUndefined();
-      const takeoverSid = await liveSession("replier", "replier-v2");
+      const takeoverSid = await liveSession("replier", registrationValue("replier", 2));
       const logged: string[] = [];
       const spy = vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => { logged.push(String(chunk)); return true; });
       try {
@@ -197,17 +199,17 @@ describe("push-path identity proof (ID-2) and replier continuity (ID-5)", () => 
       const mappingValue = JSON.stringify({ agent: "replier", working_directory: "/w" });
       await redis.set(mappingKey, mappingValue);
       const requesterSid = await liveSession("requester");
-      await liveSession("replier", "replier-v1");
-      await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key: mappingKey, value: mappingValue, registration: "replier-v1" }));
+      await liveSession("replier", registrationValue("replier", 1));
+      await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key: mappingKey, value: mappingValue, registration: registrationValue("replier", 1) }));
       const task = msg("requester", "replier", "task");
       await store.sendWithOutcome(task, 1, { sessionId: requesterSid });
       expect(JSON.parse((await redis.get(SESSION_KEYS.taskLedger(task.id)))!)).toMatchObject({ to_runtime_mapping_key: mappingKey });
-      const resumedSid = await liveSession("replier", "replier-v2");
+      const resumedSid = await liveSession("replier", registrationValue("replier", 2));
       const reply = msg("replier", "requester", "result", task.id);
       // Stale proof (still names v1) or no mapping presented: refused.
       await expect(store.sendWithOutcome(reply, 1, { sessionId: resumedSid, runtimeMapping: { key: mappingKey, value: mappingValue } }))
         .rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
-      await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key: mappingKey, value: mappingValue, registration: "replier-v2" }));
+      await redis.set(SESSION_KEYS.runtimeProof("replier"), JSON.stringify({ key: mappingKey, value: mappingValue, registration: registrationValue("replier", 2) }));
       await expect(store.sendWithOutcome(reply, 1, { sessionId: resumedSid })).rejects.toMatchObject({ code: "RECIPIENT_REGISTRATION_CHANGED" });
       expect(await redis.llen(SESSION_KEYS.queue("requester"))).toBe(0);
       expect((await store.sendWithOutcome(reply, 1, { sessionId: resumedSid, runtimeMapping: { key: mappingKey, value: mappingValue } })).status).toBe("sent");

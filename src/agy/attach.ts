@@ -19,6 +19,8 @@ import { matchNamesFile } from "../claude/agent-name.js";
 import { probeClient } from "../claude/inbox-probe.js";
 import { checkResolvedRedisUrl } from "../core/redis-url.js";
 import { processAlive } from "../claude/session-record.js";
+import { matchesCliPin, upgradeLeaseClear } from "./cli-upgrade.js";
+import { queryConversationState } from "./ls-client.js";
 import {
   agyNamesFile,
   deriveDefaultAgyName,
@@ -234,7 +236,7 @@ const probeQuickSummary = async (redisUrl: string, mailbox: string, sessionId: s
       ? {
           unclaimed: res.snapshot.unclaimed,
           claimed_by_session: res.snapshot.claimed_by_session,
-          expired_claims: res.snapshot.expired_by_others,
+          expired_claims: res.snapshot.expired_claims,
           messages: res.snapshot.previews,
         }
       : { unclaimed: 0, claimed_by_session: 0, expired_claims: 0, messages: [] };
@@ -391,6 +393,20 @@ export const runAgyAttachCli = async (
 
   try {
     const existing = readConversationRecord(runtimeDir, conversationId);
+    const pins = env.GPTQ_AGY_UPGRADE_PINS;
+    if (pins) {
+      const refused = { stdout: "", stderr: '{"status":"error","code":"UPGRADE_REFUSED"}\n', exitCode: 1 };
+      if (hookDeadline !== undefined || parsed.explicitName || parsed.redisUrl || !csrfToken || !lsPin ||
+          !isConversationRecordLive(existing, processAlive) || existing.conversation_id !== conversationId ||
+          lsPin.pid !== existing.ls_pid || lsPin.startTicks !== existing.ls_start ||
+          !matchesCliPin(existing, pins) || existing.cwd !== cwd || env.GPTQ_AGENT_SHARED === "1") return refused;
+      const status = await queryConversationState(validatedLs.value, csrfToken, conversationId);
+      if (status.kind !== "ok" || !status.runState) return refused;
+      const redis = probeClient(redisUrl, { commandTimeoutMs: 1500 });
+      try {
+        if (!await upgradeLeaseClear(redis, existing) || !matchesCliPin(existing, pins)) return refused;
+      } finally { redis.disconnect(); }
+    }
     if (isConversationRecordLive(existing, processAlive)) {
       // Reuse the live sentinel when no conflicting explicit --name was requested,
       // AND its LS address still matches the current LS (REQ-01, REQ-06).
@@ -426,14 +442,20 @@ export const runAgyAttachCli = async (
       if (stopDeadline !== undefined && stopDeadline - Date.now() < 500) {
         return { stdout: "", stderr: "", exitCode: 1 };
       }
-      if (!await stopSentinel(existing, stopDeadline)) return stopping;
+      if (!pins && !await stopSentinel(existing, stopDeadline)) return stopping;
     }
 
-    const shared = env.GPTQ_AGENT_SHARED === "1";
+    const shared = target.origin !== "default" && env.GPTQ_AGENT_SHARED === "1";
     const otherLive = listLiveConversationRecords(runtimeDir, processAlive).filter(
       (r) => r.conversation_id !== conversationId,
     );
+    const upgrade = pins ? existing : null;
     const heldByOtherConversation = otherLive.some((r) => r.mailbox === target.mailbox);
+    // A fork may inherit the launcher's fixed role. Only an automatic
+    // hook with a known live sibling may fall back from an inherited name.
+    // Direct --name requests and unrelated name collisions still fail.
+    const inheritedRole = hookDeadline !== undefined && !parsed.explicitName && !shared &&
+      target.origin === "explicit" && otherLive.some(r => r.mailbox === target.mailbox && r.cwd === cwd);
     const pollMs = Number(env.GPTQ_AGY_POLL_MS);
 
     const remaining = hookDeadline === undefined ? undefined : hookDeadline - Date.now() - 100;
@@ -450,9 +472,11 @@ export const runAgyAttachCli = async (
           lsStart: lsPin?.startTicks ?? null,
           projectId: env.ANTIGRAVITY_PROJECT_ID ?? "",
           cwd,
-          requestedMailbox: target.mailbox,
-          requestedOrigin: target.origin,
-          forceFallback: heldByOtherConversation && target.origin !== "explicit" && !shared,
+          requestedMailbox: upgrade?.mailbox ?? target.mailbox,
+          watchOwner: upgrade ?? undefined,
+          requestedOrigin: upgrade ? "explicit" : inheritedRole ? "default" : target.origin,
+          forceFallback: !upgrade && !shared && (target.origin === "default" ||
+            (heldByOtherConversation && (target.origin === "names_file" || inheritedRole))),
           shared,
           redisUrl,
           livenessIntervalMs: Number.isFinite(pollMs) && pollMs >= 100 ? pollMs : 1_500,
@@ -498,6 +522,8 @@ export const runAgyAttachCli = async (
       ls_address: validatedLs.value,
       cwd,
       started_at: new Date().toISOString(),
+      ...(upgrade ? { ...upgrade, ls_address: validatedLs.value, wake_pid: handshake.sentinel_pid,
+        wake_start: handshake.sentinel_start } : {}),
     });
     if (!writeConversationRecord(runtimeDir, record)) {
       try {
@@ -526,7 +552,8 @@ export const runAgyAttachCli = async (
           mailbox: handshake.mailbox,
           session_id: handshake.session_id,
           name_origin: handshake.name_origin,
-          sentinel_pid: handshake.sentinel_pid,
+          sentinel_pid: record.sentinel_pid,
+          wake_pid: record.wake_pid,
           ...summary,
         },
         null,

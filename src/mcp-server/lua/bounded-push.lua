@@ -95,6 +95,10 @@ if (ARGV[4] == 'result' or ARGV[4] == 'error') and type(envelope.payload) == 'ta
 end
 local forwarded = redis.call('GET', KEYS[5])
 if forwarded then return {-1, forwarded} end
+if envelope.type == 'task' then
+  local blocked = adm_route(envelope.to, ARGV[17])
+  if blocked then return {-6,blocked} end
+end
 local current = redis.call('LLEN', KEYS[1])
 local refusal = adm_refusal(KEYS[1], current, tonumber(ARGV[2]), ARGV[4] == 'task' or (ARGV[5] == '1' and adm_owner(KEYS[4]) == ARGV[8]), ARGV[7], ARGV[11])
 if refusal then return {0, '', refusal} end

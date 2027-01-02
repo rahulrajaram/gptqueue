@@ -29,6 +29,8 @@ export type AgentDiscoveryRecord = Readonly<AgentDiscoveryMetadata & {
   online: boolean;
   registered_at: string | null;
   pid: number | null;
+  routing?: import("./wake-route.js").RouteState;
+  successor?: string;
 }>;
 
 const nonblank = (value: unknown): string | null =>

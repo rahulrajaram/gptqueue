@@ -322,3 +322,35 @@ describe("Codex runtime on a never-prompted or ephemeral thread (live 0.160.1)",
     expect(client.calls.filter((c) => c.method === "turn/start")).toHaveLength(0);
   });
 });
+
+it("fences archived threads without resuming or starting turns, even after a missed event", async () => {
+  const client = v2([]);
+  const runtime = await createCodexRuntime(binding, { client });
+  try {
+    client.emit({ method: "thread/archived", params: { threadId: "thread-1" } });
+    expect(await runtime.activate({ operation_id: "archive", prompt: "test" }, new AbortController().signal)).toEqual({ status: "unavailable" });
+    expect(client.calls.some(c => c.method === "thread/resume" || c.method === "turn/start")).toBe(false);
+  } finally { await runtime.close(); }
+  const archived = fake({ "thread/read": { id: "thread-1", cwd: "/workspace", path: "/home/example/archived_sessions/thread.jsonl" } });
+  await expect(createCodexRuntime(binding, { client: archived })).rejects.toThrow(/archived/);
+  expect(archived.calls).toEqual(["thread/read"]);
+});
+
+it("rechecks exact metadata on restore and ignores another thread's archive", async () => {
+  const client = v2([]);
+  const original = client.request;
+  client.request = async (method, params, signal) => method === "thread/read"
+    ? { thread: { ...binding, id: binding.runtime_id, cwd: binding.working_directory, archived: false } }
+    : original(method, params, signal);
+  const states: boolean[] = [];
+  const runtime = await createCodexRuntime(binding, { client, publishArchive: async state => { states.push(state); } });
+  try {
+    client.emit({ method: "thread/archived", params: { threadId: "other" } });
+    expect(states).toEqual([]);
+    client.emit({ method: "thread/archived", params: { threadId: binding.runtime_id } });
+    client.emit({ method: "thread/unarchived", params: { threadId: binding.runtime_id } });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(states).toEqual([true, false]);
+    expect(client.calls).toEqual([]);
+  } finally { await runtime.close(); }
+});
