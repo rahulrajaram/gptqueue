@@ -164,6 +164,21 @@ describe("bridge adversarial security, clock, and config invariants", () => {
     expect(Object.keys(prunedByExpiry.owned_claims)).toEqual([c2]);
     const prunedBySession = pruneOwnedClaims(prunedByExpiry, { nowMs: 3000, remoteSessionId: "rem-2" });
     expect(Object.keys(prunedBySession.owned_claims)).toEqual([]);
+
+    // Local-only health refresh (snapshot=null) while remote_state==="ready" must NOT set blocked_reason="remote_disconnected".
+    const localOnly = evaluateReconcile(st, null, { state: "ready", session_id: "s1" }, cfg, 100_500);
+    expect(localOnly.state.blocked_reason).toBe("none");
+
+    // Bridge names > 116 chars rejected so default wake_sender (`bridge-wake-<name>`) stays <= 128 chars.
+    expect(() =>
+      BridgeConfigSchema.parse({
+        version: 1,
+        name: "a".repeat(117),
+        state_dir: "/tmp/too-long",
+        local: { mailbox: "a", caller_id: "tok", runtime_kind: "generic" },
+        remote: { role_mailbox: "b", runtime_id: "r", allowed_peers: ["p"], runner: ["/bin/sh"] },
+      }),
+    ).toThrow(/116/);
   });
 
   it("refuses 0644 config, symlinked config, non-loopback local.redis_url, and unsafe client socket", async () => {

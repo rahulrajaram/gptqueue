@@ -104,12 +104,14 @@ prove that desktop clients emit notifications or that an adapter sees them.
 
 ### What CI checks
 
-The [matrix](checks.json) checks 22 historical violations individually so the
+The [matrix](checks.json) checks 28 historical violations individually so the
 first violation cannot hide the next one. A historical failure requires TLC
 exit 12, the exact named invariant and a multistate trace containing the
 expected actions. Seven properties must hold on `dd3aec5` and three on
 `c606011`. The final checks require exhaustive completion with an empty queue.
-Besides the four fork and two archive witnesses, six coverage runs must reach completed registration and reconnect,
+Besides the four fork, two archive, and five bridge-delivery witnesses
+(`NoWakeCrashRecovery`, `NoQuietBeforeTaskDrain`, `NoReconnectRecovery`,
+`NoLeaseExpireRecovery`, and `NoArchiveHold`), six coverage runs must reach completed registration and reconnect,
 reversed registration commits, successful same-session sharing, supersession
 with successful replacement, recovery after refusal, and a stale close
 that leaves the adopted session intact. A tool crash,
@@ -124,6 +126,7 @@ invalid specification or unexpectedly passing negative control fails the run.
 | [ConcurrentResumes](ConcurrentResumes.tla) | 3 | 2,720 | Two reconnects, two possible session IDs, stable names, monotone retirement and one retry per caller. |
 | [ForkDelivery](ForkDelivery.tla) | 5 | 69 | One child, one parent, independent name and session choices, one task and one reply. |
 | [ArchiveRouting](ArchiveRouting.tla) | 4 | 62 | Single recipient, repeated sends, archive, disconnect and explicit owner restore. |
+| [BridgeDelivery](BridgeDelivery.tla) | 6 | 2,016 | Two-slot mixed queue, split observe/wake/archive, split claim/reply/ack/expire/disconnect, and fail-closed remote identity mismatch. |
 
 These are separate state spaces. The counts do not describe one combined system.
 Quiescent states are expected, so the runner disables deadlock checks. There is

@@ -170,8 +170,7 @@ async function dispatch(
         !held.claim ||
         held.claim.session_id !== sessionId ||
         held.claim.actor_id !== agent ||
-        held.claim.tasks.length !== 1 ||
-        Date.parse(held.claim.expires_at) <= Date.now()
+        held.claim.tasks.length !== 1
       ) {
         return { status: "error", error: { code: "no_active_claim" } };
       }
@@ -318,6 +317,15 @@ function parseAllowedPeersArg(raw: string): ReadonlySet<string> | null {
   return new Set(peers);
 }
 
+function isValidBridgeName(name: string | undefined): name is string {
+  if (!name) return false;
+  try {
+    return fixedShellName({ GPTQ_AGENT_NAME: name }) === name;
+  } catch {
+    return false;
+  }
+}
+
 export async function bridgeMain(args: string[]): Promise<number> {
   if (args[0] === "--help") {
     console.log(usage);
@@ -330,8 +338,7 @@ export async function bridgeMain(args: string[]): Promise<number> {
     const allowedPeers = hasPeers ? parseAllowedPeersArg(peerCsv) : null;
     if (
       (args.length !== 3 && !(hasPeers && allowedPeers !== null)) ||
-      !name ||
-      !fixedShellName({ GPTQ_AGENT_NAME: name }) ||
+      !isValidBridgeName(name) ||
       !runtime ||
       !/^[!-~]{1,256}$/.test(runtime)
     ) {
@@ -348,8 +355,7 @@ export async function bridgeMain(args: string[]): Promise<number> {
     separator < 2 ||
     separator > 4 ||
     !runner ||
-    !name ||
-    !fixedShellName({ GPTQ_AGENT_NAME: name }) ||
+    !isValidBridgeName(name) ||
     !runtime ||
     !/^[!-~]{1,256}$/.test(runtime) ||
     (bin !== "gptqueue" && !bin.startsWith("/")) ||

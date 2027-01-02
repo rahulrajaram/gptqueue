@@ -127,7 +127,10 @@ const DEFAULT_BRIDGE_POLICY = Object.freeze(BridgePolicyBaseSchema.parse({}));
 
 export const BridgeConfigSchema = z.strictObject({
   version: z.literal(1),
-  name: roleMailboxNameSchema,
+  name: roleMailboxNameSchema.refine(
+    (value) => value.length <= 116,
+    { message: "Bridge name must be at most 116 characters so default wake_sender stays within 128 characters" },
+  ),
   state_dir: absolutePathSchema,
   local: z.strictObject({
     mailbox: agentMailboxNameSchema,
@@ -524,8 +527,20 @@ export const evaluateReconcile = (
         : base.pending_depth > 0 && reason !== pruned.blocked_reason;
     return block(reason, urgent);
   }
-  if (!snapshot || pruned.remote_state !== "ready") {
+  if (pruned.remote_state !== "ready") {
     return block("remote_disconnected", false);
+  }
+  if (!snapshot) {
+    // Local-only health refresh (e.g., from socket authorization): preserve remote blocked_reason.
+    const preserved =
+      pruned.blocked_reason === "local_offline" ||
+      pruned.blocked_reason === "local_archived" ||
+      pruned.blocked_reason === "local_identity_mismatch" ||
+      pruned.blocked_reason === "local_wake_unavailable" ||
+      pruned.blocked_reason === "remote_disconnected"
+        ? "none"
+        : pruned.blocked_reason;
+    return Object.freeze({ state: Object.freeze({ ...base, blocked_reason: preserved }), action: NOOP });
   }
   if (snapshot.depth === 0 || !snapshot.generation) {
     return Object.freeze({ state: Object.freeze({ ...base, oldest_pending_age_ms: null, wake: null }), action: NOOP });
